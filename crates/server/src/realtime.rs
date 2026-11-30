@@ -9215,6 +9215,36 @@ impl RealtimeState {
             .collect()
     }
 
+    /// First expiry in `list` that has not already passed (IST). A stale scrip
+    /// master keeps listing series that expired days ago (e.g. the just-matured
+    /// November contracts); picking `.first()` blindly then resolves an expired
+    /// leg that never quotes - the exact Paper Trade 1 symptom ("no live feed
+    /// LTP yet for entry") while Paper 2/3 (chain-expiry) kept working. Unknown
+    /// or unparseable forms fall back to the original first entry.
+    fn first_future_expiry(&self, list: &[String]) -> Option<String> {
+        if list.is_empty() {
+            return None;
+        }
+        let today = (crate::market::now_secs() + 19_800).div_euclid(86_400);
+        let mut any_known = false;
+        for e in list {
+            if let Some(d) = scrip::expiry_day(e) {
+                any_known = true;
+                if d >= today {
+                    return Some(e.clone());
+                }
+            }
+        }
+        // All known entries are in the past: return None so the caller reports
+        // "no tradeable expiry" instead of binding an expired contract. When no
+        // entry parses at all, keep the old behaviour.
+        if any_known {
+            None
+        } else {
+            list.first().cloned()
+        }
+    }
+
     /// Nearest F&O expiry for an underlying name / segment, or `None` when the
     /// scrip master cannot resolve it.
     fn nearest_fno_expiry(&self, name: &str, seg: &str) -> Option<String> {
@@ -9224,7 +9254,8 @@ impl RealtimeState {
             return None;
         }
         let exch = sc.fno_exch(seg, &prefix);
-        sc.expiries_for(&prefix, exch)?.first().cloned()
+        let list = sc.expiries_for(&prefix, exch)?;
+        self.first_future_expiry(&list)
     }
 
     /// One-time Leg Book scan for a Top-Movers underlying: scans the bound side
@@ -12766,9 +12797,9 @@ impl RealtimeState {
                         .map(|b| !b.is_empty())
                         .unwrap_or(false)
             });
-            usable.or_else(|| expiries.first().cloned())?
+            usable.or_else(|| self.first_future_expiry(&expiries))?
         } else {
-            expiries.first()?.clone()
+            self.first_future_expiry(&expiries)?
         };
         let bucket = sc.bucket(exch, &prefix, &expiry)?;
         if bucket.is_empty() {
@@ -12963,7 +12994,7 @@ impl RealtimeState {
         }
         let exch = sc.fno_exch(&strat.exchange_segment, &prefix);
         let Some(expiries) = sc.expiries_for(&prefix, exch) else { return vec![base] };
-        let Some(expiry) = expiries.first().cloned() else { return vec![base] };
+        let Some(expiry) = self.first_future_expiry(&expiries) else { return vec![base] };
         let Some(bucket) = sc.bucket(exch, &prefix, &expiry) else { return vec![base] };
         if bucket.is_empty() {
             return vec![base];
@@ -13132,7 +13163,7 @@ impl RealtimeState {
         }
         let exch = sc.fno_exch(&strat.exchange_segment, &prefix);
         let Some(expiries) = sc.expiries_for(&prefix, exch) else { return Vec::new() };
-        let Some(expiry) = expiries.first().cloned() else { return Vec::new() };
+        let Some(expiry) = self.first_future_expiry(&expiries) else { return Vec::new() };
         let Some(bucket) = sc.bucket(exch, &prefix, &expiry) else { return Vec::new() };
         if bucket.is_empty() {
             return Vec::new();

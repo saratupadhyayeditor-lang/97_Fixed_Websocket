@@ -221,6 +221,13 @@ fn normalize_expiry(expiry: &str) -> String {
     expiry.chars().take(10).collect()
 }
 
+/// Epoch-day (days since 1970-01-01) for an expiry string as stored in the
+/// scrip master (e.g. `2026-12-29`). Used to drop already-expired series a
+/// stale master keeps listing so the resolver never picks a dead contract.
+pub fn expiry_day(expiry: &str) -> Option<i64> {
+    bs::parse_ymd(&normalize_expiry(expiry))
+}
+
 /// Clamp a scrip-master tick to a value that is safe for an exchange price.
 ///
 /// The master's `SEM_TICK_SIZE` column is authoritative in production, but a
