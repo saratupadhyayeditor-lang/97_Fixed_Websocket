@@ -1,38 +1,35 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : a2dbb9f (latest fix commit)
-Version       : 0.1.54
+Source commit : 1fe0458 (latest fix commit)
+Version       : 0.1.55
 Created       : 2026-11-30
-Archive       : algodhan-rust-source-a2dbb9f.zip
+Archive       : algodhan-rust-source-1fe0458.zip
 
 What this release adds
 ----------------------
-- Stale scrip-master hardening (root cause of desktop loss vs preview):
-  scrip::load() no longer trusts a cache by mtime alone. It rejects a master with
-  no future-dated expiry, rejects error pages / truncated (<1MB) downloads via a
-  CSV header check, uses a 300s download + 30s connect timeout, and only uses the
-  cache as a last resort when it still lists a future expiry. diagnostics now
-  expose scripMaster.cacheAgeSecs / nearestExpiry / hasFutureExpiry.
-- Expired-contract resolution: scrip::nearest_expiry() no longer relaxes a missing
-  exact expiry onto an already-matured series (a dead leg never quotes, which is
-  what bound expired contracts from a stale master).
-- Segment-safe LTP: realtime::ltp_of() reads the segment-keyed quote cache first.
-  Security ids are unique only per segment (13 = NIFTY 50 IDX_I and ABB NSE_EQ;
-  25 = BANK NIFTY IDX_I and ADANIENT NSE_EQ), so the old sid-only map could seed
-  an equity price as an index spot (wrong ATM/strike/premium) and made live exits
-  REST-stale while paper read fresh ticks - the desktop-vs-preview divergence.
-- Entry integrity: open_entry() refuses the entry when option resolution fails
-  instead of booking the raw INDEX leg; the option chain no longer persists a
-  fabricated middle-strike as the index spot; scanner REST changePct now uses
-  previous close = last - net_change.
-- Windows: rebuilt algo-server.exe, zip, portable launcher and
-  AlgoTradingSetup.exe (v0.1.54) with all of the above.
+- Strict "+green" premium strike (root cause of the Paper3 spot-vs-premium
+  loss): a strike is +green ONLY when its premium is genuinely rising - positive,
+  above the previous close and the published change is not negative. An unknown
+  previous close, a flat print or a minus change is NEVER green. The cold-feed
+  fallback no longer bypasses the green filter, so when no strike is green the
+  entry is held instead of picking a minus (falling) strike.
+- Premium-chart double confirmation (new setting `premiumConfirmOn`, default
+  OFF): a spot-running option signal is re-checked on the traded contract's OWN
+  premium chart at the execution instant. With it ON an entry is only allowed
+  when the live FORMING premium candle is green (close > open) and, once a second
+  candle exists, above the previous close. It reads the concrete contract's own
+  candles, engages from the first premium tick (not one candle late) and fails
+  open on a missing / cold series so it never blocks trading on absent data.
+  Manual orders and premium-run legs are untouched.
+- Carried in from v0.1.54: stale scrip-master hardening, expired-contract
+  resolution, segment-safe LTP and the open_entry option-resolution guard
+  (the fixes that removed the desktop-vs-preview loss divergence).
 
 Contents
 --------
 All tracked source files of the Rust workspace, desktop app, web UI and build
-scripts as of the source commit above (236 files):
+scripts as of the source commit above (209 files):
 
   Cargo.toml, Cargo.lock, README.md, .cargo, .github, .gitignore
   ci/
@@ -48,29 +45,13 @@ Excluded on purpose
   backup/                       this backup folder itself (no recursion);
                                 prebuilt Windows binaries live in ../windows
 
-Historical source archives kept alongside this one
--------------------------------------------------
-  algodhan-rust-source-a2dbb9f.zip  (v0.1.54 stale-master + LTP/expiry fixes)
-  algodhan-rust-source-e2c1e97.zip  (v0.1.53 Paper1 expired-expiry fix)
-  algodhan-rust-source-16f427a.zip  (v0.1.53 desktop packaging fix)
-  algodhan-rust-source-92c384b.zip  (v0.1.53)
-  algodhan-rust-source-e7fa922.zip  (v0.1.52)
-  algodhan-rust-source-d774671.zip  (v0.1.51)
-  algodhan-rust-source-15a4ee2.zip  (v0.1.50)
-  algodhan-rust-source-041b57b.zip  (v0.1.49)
-  algodhan-rust-source-de5b350.zip  (v0.1.48)
-  algodhan-rust-source-fd9b993.zip  (v0.1.48 interim)
-  algodhan-rust-source-22d481c.zip  (v0.1.47)
-  algodhan-rust-source-af7bffb.zip  (v0.1.46)
-  algodhan-rust-source-765dc16.zip  (v0.1.45)
-  algodhan-rust-source-fc3ce9d.zip  (v0.1.44)
-
 Matching Windows build (../windows)
 -----------------------------------
-  AlgoTradingSetup.exe                       installer (v0.1.54)
+  AlgoTradingSetup.exe                       installer (v0.1.55)
   algo-server.exe                            backend server (x86_64-pc-windows-gnu)
   algo-desktop.exe                           desktop shell
   WebView2Loader.dll                         WebView2 loader
+  algo-server-windows-x86_64-1fe0458.zip     latest binary package (server + shell + UI)
   algo-desktop-windows-x86_64.zip            portable folder package
   algo-desktop-windows-x86_64-portable.exe   single-file portable launcher
   SHA256SUMS                                 checksums for all of the above
