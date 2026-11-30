@@ -918,7 +918,7 @@ pub async fn option_chain(
                 option_seg(exch),
                 req.security_id,
                 &req.expiry,
-                spot,
+                spot_in,
                 lot,
             )
             .await;
@@ -1118,7 +1118,7 @@ pub async fn option_chain_all(
                     option_seg(exch),
                     req.security_id,
                     expiry,
-                    spot,
+                    spot_in,
                     lot,
                 )
                 .await;

@@ -18,6 +18,12 @@ use algo_core::option as bs;
 
 const SCRIP_URL: &str = "https://images.dhan.co/api-data/api-scrip-master.csv";
 const SCRIP_TTL: Duration = Duration::from_secs(3600);
+/// The real CSV is ~26 MB. Anything far smaller is an error page (e.g. an
+/// S3/CDN `AccessDenied` XML body) or a truncated transfer - never cache it.
+const SCRIP_MIN_BYTES: usize = 1_000_000;
+/// 27 MB over a slow home/office link can take well over the old 120 s cap.
+const SCRIP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const SCRIP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `0` = still warming, `1` = ready, `2` = warm failed (never coming).
 const PENDING: u8 = 0;
@@ -213,6 +219,33 @@ pub fn contract_count() -> usize {
     get().map(|s| s.contract_ids().len()).unwrap_or(0)
 }
 
+/// Current IST epoch-day. Used to decide whether a master still carries a
+/// future-dated series (fresh) or only matured ones (stale/expired).
+fn ist_today() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    (secs + 19_800).div_euclid(86_400)
+}
+
+/// Age of the on-disk scrip-master cache in seconds (`None` when no file).
+pub fn cache_age_secs() -> Option<u64> {
+    let m = std::fs::metadata(cache_path()).ok()?;
+    let t = m.modified().ok()?;
+    SystemTime::now().duration_since(t).ok().map(|d| d.as_secs())
+}
+
+/// Nearest future expiry in the loaded master (`YYYY-MM-DD`), for diagnostics.
+pub fn nearest_expiry() -> Option<String> {
+    get()?.nearest_future_expiry(ist_today())
+}
+
+/// True when the loaded master still lists a not-yet-expired series.
+pub fn loaded_has_future_expiry() -> bool {
+    get().map(|s| s.has_future_expiry(ist_today())).unwrap_or(false)
+}
+
 pub fn strike_key(strike: f64) -> i64 {
     (strike * 100.0).round() as i64
 }
@@ -384,6 +417,43 @@ impl Scrip {
         self.contracts.keys().copied().collect()
     }
 
+    /// Nearest expiry (`YYYY-MM-DD`) on or after `today` (epoch-day, IST) across
+    /// option, stock-option and futures ladders. `None` means the master holds
+    /// no future-dated series at all - the signature of a stale/expired cache.
+    pub fn nearest_future_expiry(&self, today: i64) -> Option<String> {
+        let mut best: Option<(i64, String)> = None;
+        let mut put = |best: &mut Option<(i64, String)>, e: &str| {
+            if let Some(d) = expiry_day(e) {
+                if d >= today && best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
+                    *best = Some((d, e.to_string()));
+                }
+            }
+        };
+        for v in self.expiries.values() {
+            for e in v {
+                put(&mut best, e);
+            }
+        }
+        for v in self.stock_expiries.values() {
+            for e in v {
+                put(&mut best, e);
+            }
+        }
+        for v in self.fo_expiries.values() {
+            for e in v {
+                put(&mut best, e);
+            }
+        }
+        best.map(|(_, e)| e)
+    }
+
+    /// True when the master lists at least one not-yet-expired series. A stale
+    /// desktop cache that still shows the just-matured November contracts fails
+    /// this check, so it is never bound to a live order.
+    pub fn has_future_expiry(&self, today: i64) -> bool {
+        self.nearest_future_expiry(today).is_some()
+    }
+
     /// True when any option strikes exist for this prefix on this exchange.
     /// `None` when the master is empty (unverifiable).
     pub fn has_options(&self, prefix: &str, exch: &str) -> Option<bool> {
@@ -479,6 +549,7 @@ impl Scrip {
 
     fn nearest_expiry(&self, exch: &str, prefix: &str, expiry: &str, strike: f64, ot: &str) -> Option<String> {
         let req_days = bs::parse_ymd(&normalize_expiry(expiry))?;
+        let today = ist_today();
         let p = prefix.to_uppercase();
         let mut best: Option<(i64, String)> = None;
         for ((x, pp, e), b) in &self.oc {
@@ -499,6 +570,14 @@ impl Scrip {
                 continue;
             }
             if let Some(d) = bs::parse_ymd(e) {
+                // Never relax onto a matured series. A stale master still lists
+                // the just-expired expiry, and its leg never quotes, so picking
+                // it silently binds a dead contract (the loss bug this whole
+                // build fixes). Only a not-yet-expired series is a valid
+                // "nearest" replacement for a missing exact expiry.
+                if d < today {
+                    continue;
+                }
                 let diff = (d - req_days).abs();
                 if best.as_ref().map(|(bd, _)| diff < *bd).unwrap_or(true) {
                     best = Some((diff, e.clone()));
@@ -1056,52 +1135,96 @@ pub fn spawn_warm() {
 
 async fn load() -> Option<Scrip> {
     let path = cache_path();
+    let today = ist_today();
     let fresh = std::fs::metadata(&path)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .map(|d| d < SCRIP_TTL)
         .unwrap_or(false);
-    if !fresh {
-        if let Some(bytes) = download().await {
-            if let Err(e) = std::fs::write(&path, &bytes) {
-                tracing::warn!("scrip master cache write failed: {e}");
-            }
-        }
-    }
-    let p = path.clone();
-    let parsed = tokio::task::spawn_blocking(move || parse_file(&p))
-        .await
-        .ok()
-        .flatten();
-    if parsed.is_some() {
-        return parsed;
-    }
-    // A "fresh" cache that fails to parse is corrupt (truncated download, partial
-    // write). Force one re-download rather than repeating the same broken parse
-    // until the TTL window expires.
+
+    // (1) A fresh on-disk master is preferred, but a fresh timestamp alone is not
+    //     trusted: a manually copied / corrupted "fresh" file that only lists
+    //     matured contracts must still be rejected, not traded on.
     if fresh {
-        if let Some(bytes) = download().await {
-            if let Err(e) = std::fs::write(&path, &bytes) {
-                tracing::warn!("scrip master cache write failed: {e}");
+        if let Some(sc) = parse_cache(&path).await {
+            if sc.has_future_expiry(today) {
+                return Some(sc);
             }
-            let p2 = path.clone();
-            return tokio::task::spawn_blocking(move || parse_file(&p2))
-                .await
-                .ok()
-                .flatten();
+            tracing::warn!(
+                "scrip master cache is recent but lists NO future expiry; forcing re-download"
+            );
         }
+    }
+
+    // (2) Download and validate. Reject an error page (AccessDenied XML) or a
+    //     truncated 27 MB transfer instead of caching it as if it were real.
+    match download().await {
+        Some(bytes) => {
+            let header_ok = looks_like_scrip(&bytes);
+            if bytes.len() >= SCRIP_MIN_BYTES && header_ok {
+                if let Err(e) = std::fs::write(&path, &bytes) {
+                    tracing::warn!("scrip master cache write failed: {e}");
+                }
+                if let Some(sc) = parse_cache(&path).await {
+                    if sc.has_future_expiry(today) {
+                        return Some(sc);
+                    }
+                    tracing::warn!("downloaded scrip master lists no future expiry");
+                }
+            } else {
+                tracing::warn!(
+                    "scrip master download rejected ({} bytes, csv_header_ok={})",
+                    bytes.len(),
+                    header_ok
+                );
+            }
+        }
+        None => tracing::warn!("scrip master download failed"),
+    }
+
+    // (3) Last resort: use the cached copy ONLY if it still lists a future
+    //     series. A cache whose every expiry has matured (the just-passed
+    //     November series) is refused outright so no engine can bind a dead
+    //     contract - it stays in warm/retry state instead.
+    if let Some(sc) = parse_cache(&path).await {
+        if sc.has_future_expiry(today) {
+            tracing::warn!(
+                "using cached scrip master (download unavailable, cache still has future expiries)"
+            );
+            return Some(sc);
+        }
+        tracing::warn!("refusing cached scrip master: no future expiry (stale/expired)");
     }
     None
 }
 
+async fn parse_cache(path: &Path) -> Option<Scrip> {
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || parse_file(&p))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// True when the downloaded bytes look like the Dhan scrip-master CSV (and not a
+/// CDN error document). Checks the header row carries the two columns the parser
+/// depends on, within the first few KB.
+fn looks_like_scrip(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(8_192)];
+    let has = |needle: &[u8]| head.windows(needle.len()).any(|w| w == needle);
+    has(b"SEM_EXM_EXCH_ID") && has(b"SEM_EXPIRY_DATE")
+}
+
 async fn download() -> Option<Vec<u8>> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(SCRIP_DOWNLOAD_TIMEOUT)
+        .connect_timeout(SCRIP_CONNECT_TIMEOUT)
         .build()
         .ok()?;
     let resp = client.get(SCRIP_URL).send().await.ok()?;
     if !resp.status().is_success() {
+        tracing::warn!("scrip master HTTP status {}", resp.status());
         return None;
     }
     resp.bytes().await.ok().map(|b| b.to_vec())

@@ -198,6 +198,9 @@ pub async fn snapshot_json(dhan: &DhanState, rt: &RealtimeState) -> Value {
         "scripMaster": {
             "status": scrip::warm_status(),
             "contracts": scrip::contract_count(),
+            "cacheAgeSecs": scrip::cache_age_secs(),
+            "nearestExpiry": scrip::nearest_expiry(),
+            "hasFutureExpiry": scrip::loaded_has_future_expiry(),
         },
         "instrumentMasters": masters,
         "sharedMargin": shared_margin::snapshot_json(),
@@ -344,7 +347,10 @@ pub fn startup_self_check(dhan: &DhanState, rt: &RealtimeState) {
         clock.get("hostTz").and_then(|v| v.as_str()).unwrap_or("?")
     ));
     lines.push(format!("data dir: {}", data_dir().display()));
-    lines.push(format!("scrip master: {scrip_status} ({contracts} contracts)"));
+    lines.push(format!(
+        "scrip master: {scrip_status} ({contracts} contracts, nearest future expiry: {})",
+        scrip::nearest_expiry().unwrap_or_else(|| "none".to_string())
+    ));
     lines.push(format!("shared margin: paper cap Rs {paper_cap:.0}, realtime cap Rs {real_cap:.0}"));
     lines.push(format!("dhan connected: {}", rt_dhan_connected_hint(dhan)));
     for id in rt_engine_ids() {

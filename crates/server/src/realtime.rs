@@ -4358,16 +4358,29 @@ impl RealtimeState {
     }
 
     fn ltp_of(&self, sec_id: i64, exch: &str) -> f64 {
-        if let Some(v) = self.ltp.lock().ok().and_then(|m| m.get(&sec_id).copied()) {
-            if v > 0.0 {
-                return v;
-            }
-        }
+        // Segment-aware quote cache FIRST. The sid-only `self.ltp` map below is
+        // ambiguous: security ids are only unique per segment, and this app's
+        // catalog has real collisions (13 = NIFTY 50 IDX_I *and* ABB NSE_EQ,
+        // 25 = BANK NIFTY IDX_I *and* ADANIENT NSE_EQ). Reading the sid-only map
+        // first let an equity LTP seed the index spot, so ATM/strike/premium
+        // resolved off a stock price. On the live path it was also a 3s+ REST
+        // poll while paper read the fresh tick, which is exactly the
+        // desktop-loses / preview-profits divergence. The keyed cache is written
+        // by every tick and REST row, so it is both correct and fresh.
         if let Ok(q) = self.dhan.market.quotes.lock() {
             if let Some(v) = q.get(&crate::market::quote_key(sec_id, exch)) {
                 if let Some(p) = v.get("ltp").and_then(|x| x.as_f64()) {
-                    return p;
+                    if p > 0.0 {
+                        return p;
+                    }
                 }
+            }
+        }
+        // Fallback only when the keyed quote is absent (cold feed / unsubscribed
+        // leg). Kept for the REST-refreshed position cache.
+        if let Some(v) = self.ltp.lock().ok().and_then(|m| m.get(&sec_id).copied()) {
+            if v > 0.0 {
+                return v;
             }
         }
         0.0
@@ -6849,7 +6862,15 @@ impl RealtimeState {
                     self.dhan.note_data_ok();
                     for (seg, m) in resp.iter() {
                         for (sid, q) in m.iter() {
-                            let prev = q.ohlc.as_ref().map(|o| o.close).unwrap_or(0.0);
+                            // Previous close is `last - net_change` by definition.
+                            // The quote's `ohlc.close` is the day's close, not the
+                            // previous one, so using it as the denominator gave a
+                            // wrong changePct and mis-ranked the Top Movers list.
+                            let prev = if q.last_price > 0.0 {
+                                q.last_price - q.net_change
+                            } else {
+                                q.ohlc.as_ref().map(|o| o.close).unwrap_or(0.0)
+                            };
                             let pct = if prev > 0.0 { q.net_change / prev * 100.0 } else { 0.0 };
                             rows.push(json!({
                                 "securityId": sid.parse::<i64>().unwrap_or(0),
@@ -14713,6 +14734,16 @@ impl RealtimeState {
                         "no LTP for resolved option".into()
                     });
                 }
+            } else {
+                // Resolution failed: the strategy is still the raw INDEX leg.
+                // Never fall through and book the index/spot as if it were a
+                // tradeable option - that is an unbuyable instrument and the
+                // phantom-premium guard below (gated on option_strike_type)
+                // would not catch it. Refuse the entry instead.
+                return Err(format!(
+                    "option resolution failed for {} ({}) - not booking the raw index leg",
+                    strat.name, strat.trading_symbol
+                ));
             }
         }
         // Phantom-profit guard: a long option is never worth less than its
