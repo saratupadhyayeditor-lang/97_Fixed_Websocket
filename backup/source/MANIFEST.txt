@@ -1,54 +1,45 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : e2c1e97 (latest fix commit)
-Version       : 0.1.53
+Source commit : a2dbb9f (latest fix commit)
+Version       : 0.1.54
 Created       : 2026-11-30
-Archive       : algodhan-rust-source-e2c1e97.zip
+Archive       : algodhan-rust-source-a2dbb9f.zip
 
 What this release adds
 ----------------------
-- Paper Trade 1 expired-expiry fix: the stock F&O resolver used
-  `expiries_for().first()` on the local scrip master. A desktop running on a
-  stale master still listed the just-matured November series, so every stock
-  leg bound an expired contract that never quotes - "no live feed LTP yet for
-  entry" on every stock while Paper 2/3 (indices, chain-expiry path) traded.
-  Now expired series are skipped and the nearest non-expired expiry is chosen.
-  Rebuilt Windows server, zip, portable launcher and AlgoTradingSetup.exe.
-- Desktop packaging fix: the shipped portable and the Windows installer were
-  still carrying the OLD embedded/sidecar server, so the desktop app never
-  received the Paper Trade fixes and no tab executed. Rebuilt the portable
-  launcher (embedded server) and AlgoTradingSetup.exe (sidecar server) with the
-  new algo-server (8d1dfed). Also the Dhan session now rebuilds the data client
-  from the token's authoritative client-id and clears a stale REST data-gate
-  when a new token is connected.
-- Internet-restore auto-reconnect: a connectivity watchdog probes the broker
-  host every few seconds. While the socket is streaming it does nothing; the
-  moment a probe succeeds again after an offline spell (or the socket stays
-  down while the host is reachable) it clears the outage park and restarts the
-  feed, so a long internet drop no longer leaves the app "stuck disconnected"
-  until a manual Connect. A genuine Dhan rate-limit park is still respected and
-  it never fabricates a login. Status JSON now exposes `internetUp`.
-- Entry-quality fixes: the signal bar is no longer burned on a failed entry
-  (retried instead of dropped), and orders/sec is retried rather than dropped.
-- v0.1.52 (new token breaks out of a rate-limit park), v0.1.51 (pre-market /
-  closed-market rate-limit fix), v0.1.50 (Paper Trade 2 per-index trend
-  following, Auto-Trading-OFF survival, one-strike-per-underlying guard,
-  per-instrument sideways gate) and v0.1.49 (Dhan vs Algo P&L Match card, "Send
-  to Iceberg if limit crosses") are all included.
+- Stale scrip-master hardening (root cause of desktop loss vs preview):
+  scrip::load() no longer trusts a cache by mtime alone. It rejects a master with
+  no future-dated expiry, rejects error pages / truncated (<1MB) downloads via a
+  CSV header check, uses a 300s download + 30s connect timeout, and only uses the
+  cache as a last resort when it still lists a future expiry. diagnostics now
+  expose scripMaster.cacheAgeSecs / nearestExpiry / hasFutureExpiry.
+- Expired-contract resolution: scrip::nearest_expiry() no longer relaxes a missing
+  exact expiry onto an already-matured series (a dead leg never quotes, which is
+  what bound expired contracts from a stale master).
+- Segment-safe LTP: realtime::ltp_of() reads the segment-keyed quote cache first.
+  Security ids are unique only per segment (13 = NIFTY 50 IDX_I and ABB NSE_EQ;
+  25 = BANK NIFTY IDX_I and ADANIENT NSE_EQ), so the old sid-only map could seed
+  an equity price as an index spot (wrong ATM/strike/premium) and made live exits
+  REST-stale while paper read fresh ticks - the desktop-vs-preview divergence.
+- Entry integrity: open_entry() refuses the entry when option resolution fails
+  instead of booking the raw INDEX leg; the option chain no longer persists a
+  fabricated middle-strike as the index spot; scanner REST changePct now uses
+  previous close = last - net_change.
+- Windows: rebuilt algo-server.exe, zip, portable launcher and
+  AlgoTradingSetup.exe (v0.1.54) with all of the above.
 
 Contents
 --------
 All tracked source files of the Rust workspace, desktop app, web UI and build
-scripts as of the source commit above:
+scripts as of the source commit above (236 files):
 
   Cargo.toml, Cargo.lock, README.md, .cargo, .github, .gitignore
   ci/
-  crates/   (server, dhan, desktop support crates, static web UI)
+  crates/   (server, dhan, web, client, client-generator, static web UI)
   desktop/  (Windows desktop shell, installer script, icons, assets)
 
-The tracked `crates/server/data/*.json` files are the sample engine state
-shipped with the repo (not machine-specific logs) and are included so the
+The tracked `crates/server/data/*.json` sample engine state is included so the
 archive is a complete copy of the committed tree.
 
 Excluded on purpose
@@ -59,6 +50,7 @@ Excluded on purpose
 
 Historical source archives kept alongside this one
 -------------------------------------------------
+  algodhan-rust-source-a2dbb9f.zip  (v0.1.54 stale-master + LTP/expiry fixes)
   algodhan-rust-source-e2c1e97.zip  (v0.1.53 Paper1 expired-expiry fix)
   algodhan-rust-source-16f427a.zip  (v0.1.53 desktop packaging fix)
   algodhan-rust-source-92c384b.zip  (v0.1.53)
@@ -73,15 +65,14 @@ Historical source archives kept alongside this one
   algodhan-rust-source-765dc16.zip  (v0.1.45)
   algodhan-rust-source-fc3ce9d.zip  (v0.1.44)
 
-Windows executable backup
--------------------------
-The matching Windows build is in ../windows:
-
-  AlgoTradingSetup.exe                       installer (v0.1.53)
-  algo-server.exe                            backend server
+Matching Windows build (../windows)
+-----------------------------------
+  AlgoTradingSetup.exe                       installer (v0.1.54)
+  algo-server.exe                            backend server (x86_64-pc-windows-gnu)
   algo-desktop.exe                           desktop shell
   WebView2Loader.dll                         WebView2 loader
   algo-desktop-windows-x86_64.zip            portable folder package
+  algo-desktop-windows-x86_64-portable.exe   single-file portable launcher
   SHA256SUMS                                 checksums for all of the above
 
 Build from this source archive
@@ -91,9 +82,8 @@ Linux server:
   cd algodhan-rust-source
   cargo build --release -p algo-server
 
-Windows server and desktop (cross-compile from Linux with mingw-w64):
+Windows server (cross-compile from Linux with mingw-w64):
 
   cd algodhan-rust-source
   cargo build --release --target x86_64-pc-windows-gnu -p algo-server
-  cargo build --release --target x86_64-pc-windows-gnu --manifest-path desktop/Cargo.toml
   makensis -DSTAGE=<staged-files> -DOUTDIR=<output-dir> desktop/scripts/installer-windows.nsi
