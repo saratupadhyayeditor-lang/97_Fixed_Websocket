@@ -1,3 +1,3 @@
-4f91c7b3f519b5baf08cfd00bf06d31416ca54ca3d2e59a19f2800e53b4356f6  algo-server.exe
+d3bdea39608e07a26e4ce5dfddf6e361bb30ea443c8a000adb52213b70a821e7  algo-server.exe
 f1b0c44a214c896900c9924c167e254a0c8a499d488952afaec7a28dd867128e  algo-client.exe
 0b5afcc04a1f9547f2159b11c45b658e1b862e97cc52f05f34f3e00de5cec810  algo-client-generator.exe

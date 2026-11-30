@@ -4447,6 +4447,76 @@ impl RealtimeState {
         0.0
     }
 
+    /// Underlying spot for strike resolution with the same graceful fallback the
+    /// paper entry path uses: live tick first, then a bounded feed wait, then a
+    /// REST LTP (when the data gate is not holding), and finally the last candle
+    /// close. Previously paper stopped at the feed wait, so a desktop whose
+    /// websocket was not streaming the scanner's cash legs resolved `spot = 0`
+    /// and every strike lookup failed with "No CE/PE option premium".
+    async fn resolve_spot_ltp(&self, sec_id: i64, exch: &str, tf: &str) -> f64 {
+        let mut px = self.ltp_of(sec_id, exch);
+        if px > 0.0 {
+            return px;
+        }
+        if self.dhan.is_connected().await {
+            self.dhan
+                .subscribe_options(&[(sec_id, exch.to_string())])
+                .await;
+            px = self.wait_feed_ltp(sec_id, exch, FEED_LTP_WAIT_MS).await;
+            if px <= 0.0 && !self.dhan.rate_limited() {
+                if let Ok(v) = tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    self.fetch_ltp(sec_id, exch),
+                )
+                .await
+                {
+                    px = v;
+                }
+            }
+        }
+        if px <= 0.0 {
+            px = self.last_series_close(sec_id, exch, tf);
+        }
+        px
+    }
+
+    /// Paper-only: are none of the option strikes near ATM present in the live
+    /// quote cache? When true the feed is not streaming this contract ladder, so
+    /// the +green / fastest-rising filter (and the Leg Book that depends on it)
+    /// cannot resolve a strike. The paper path then falls back to the operator's
+    /// explicit strike mode (nearest ATM by default) and fills at REST LTP, so a
+    /// cold websocket never leaves Paper Trade 1 with zero trades.
+    fn paper_option_quotes_cold(
+        &self,
+        strat: &Strategy,
+        exch: &str,
+        expiry: &str,
+        strikes: &[f64],
+        atm_idx: usize,
+        ot: &str,
+    ) -> bool {
+        if !self.paper || strikes.is_empty() {
+            return false;
+        }
+        let Some(sc) = scrip::get() else { return false };
+        let seg = fno_segment(exch);
+        let lo = atm_idx.saturating_sub(15);
+        let hi = (atm_idx + 16).min(strikes.len());
+        let Ok(q) = self.dhan.market.quotes.lock() else { return false };
+        for s in &strikes[lo..hi] {
+            if let Some(r) = sc.resolve(&strat.trading_symbol, expiry, *s, ot, &strat.exchange_segment) {
+                if r.security_id > 0 {
+                    if let Some(v) = q.get(&crate::market::quote_key(r.security_id, seg)) {
+                        if v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0) > 0.0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Ask a background task to REST-seed one candle series. Deduplicated by
     /// `"{exch}:{sec}:{tf}"`, so a scan that finds the series still cold every
     /// 100ms queues exactly one fetch instead of one per pass. The fetch itself
@@ -10821,19 +10891,13 @@ impl RealtimeState {
                 // the execution leg regardless of which chart the entry rule ran on;
                 // trading the raw spot would book F&O-sized quantity at full notional
                 // and trip the margin gate.
-                let mut spot = self.ltp_of(strat.security_id, &strat.exchange_segment);
-                if spot <= 0.0 {
-                    // Make sure the underlying is streaming, then give the feed a
-                    // short bounded window to print its first tick (paper never
-                    // pays a REST quote for it).
-                    self.dhan
-                        .subscribe_options(&[(strat.security_id, strat.exchange_segment.clone())])
-                        .await;
-                    spot = self.wait_feed_ltp(strat.security_id, &strat.exchange_segment, FEED_LTP_WAIT_MS).await;
-                }
-                if spot <= 0.0 && !self.paper && !self.dhan.rate_limited() {
-                    spot = self.fetch_ltp(strat.security_id, &strat.exchange_segment).await;
-                }
+                let spot = self
+                    .resolve_spot_ltp(
+                        strat.security_id,
+                        &strat.exchange_segment,
+                        &strat.timeframe,
+                    )
+                    .await;
                 // Resolve the execution contracts from the operator's strike
                 // preferences (ATM / ITM / OTM / strike mode + Number of Strikes).
                 let side = self.desired_option_side(&settings, &strat);
@@ -12730,9 +12794,24 @@ impl RealtimeState {
             let sub = all_strikes[lo..hi].to_vec();
             (sub, full_idx - lo)
         } else {
-            (all_strikes, full_idx)
+            (all_strikes.clone(), full_idx)
         };
         let ot = self.target_option_side(strat, settings);
+        // Paper-only cold-feed fallback: if the live quote cache has no premium
+        // for any strike near ATM, the +green / Leg Book machinery cannot pick a
+        // leg (the desktop symptom: "No CE option premium ... skipping
+        // execution"). Fall through to the operator's explicit strike mode and
+        // let the paper entry fill at REST LTP / last candle close instead of
+        // holding the signal forever.
+        let cold_paper_options = !for_build
+            && self.paper_option_quotes_cold(
+                strat,
+                exch,
+                &expiry,
+                &all_strikes,
+                full_idx,
+                ot,
+            );
         // Picked-Strike wiring: the Leg Book freezes the strike each Top-Movers
         // underlying trades (the +green / fastest rising CE pick for a Top Gainer,
         // the PE pick for a Top Loser). While the book is live an F&O stock leg is
@@ -12751,7 +12830,10 @@ impl RealtimeState {
                 frozen.liquid_leg = strat.liquid_leg;
                 return Some(frozen);
             }
-            if self.leg_book_active(settings) && strat_category(strat) == StratCat::Fno {
+            if self.leg_book_active(settings)
+                && strat_category(strat) == StratCat::Fno
+                && !cold_paper_options
+            {
                 return None;
             }
         }
@@ -12771,7 +12853,7 @@ impl RealtimeState {
         // exactly what let a minus (red) strike get picked. Only when both
         // preferences are OFF does the operator's explicit Above/Below-ATM
         // choice apply directly on EVERY engine (not just Paper Trade 2).
-        let enforce_green = Self::enforce_green_filter(for_build, settings);
+        let enforce_green = Self::enforce_green_filter(for_build, settings) && !cold_paper_options;
         let strike_idx = if enforce_green {
             // Bound the execution walk to the operator's own ladder so a green
             // strike is never sourced several strikes from ATM (deep ITM). The
@@ -13614,24 +13696,9 @@ impl RealtimeState {
             Some(u) => (u.security_id, u.exchange_segment),
             None => (strat.security_id, strat.exchange_segment.clone()),
         };
-        let mut spot = self.ltp_of(spot_sid, &spot_seg);
-        if spot <= 0.0 {
-            // The underlying is not streaming yet. Subscribe it on the live feed
-            // (paper is REST-free by design) and give the socket a short bounded
-            // window to deliver its first tick. Previously paper returned `None`
-            // here immediately, so any scanner pick whose underlying had not been
-            // subscribed reported "no option contracts available" forever.
-            self.dhan
-                .subscribe_options(&[(spot_sid, spot_seg.clone())])
-                .await;
-            spot = self.wait_feed_ltp(spot_sid, &spot_seg, FEED_LTP_WAIT_MS).await;
-        }
-        if spot <= 0.0 && !self.paper && !self.dhan.rate_limited() {
-            // Live may pay one REST LTP call, but never while Dhan's data gate is
-            // holding after a 429 - that call would sleep the whole penalty inside
-            // the scan loop.
-            spot = self.fetch_ltp(spot_sid, &spot_seg).await;
-        }
+        let spot = self
+            .resolve_spot_ltp(spot_sid, &spot_seg, &strat.timeframe)
+            .await;
         if spot <= 0.0 {
             return None;
         }
@@ -13679,16 +13746,9 @@ impl RealtimeState {
             Some(u) => (u.security_id, u.exchange_segment),
             None => (strat.security_id, strat.exchange_segment.clone()),
         };
-        let mut spot = self.ltp_of(spot_sid, &spot_seg);
-        if spot <= 0.0 {
-            self.dhan
-                .subscribe_options(&[(spot_sid, spot_seg.clone())])
-                .await;
-            spot = self.wait_feed_ltp(spot_sid, &spot_seg, FEED_LTP_WAIT_MS).await;
-        }
-        if spot <= 0.0 && !self.paper && !self.dhan.rate_limited() {
-            spot = self.fetch_ltp(spot_sid, &spot_seg).await;
-        }
+        let spot = self
+            .resolve_spot_ltp(spot_sid, &spot_seg, &strat.timeframe)
+            .await;
         if spot <= 0.0 {
             return (Vec::new(), 0, false);
         }
