@@ -4412,6 +4412,41 @@ impl RealtimeState {
         0.0
     }
 
+    /// Last close from the tick-built (or background-seeded) candle series.
+    ///
+    /// Used as the final paper-entry fallback when neither the live websocket
+    /// tick nor a REST LTP is available for a leg. Tries the strategy's own
+    /// timeframe first, then the engine's default scan timeframes, so a
+    /// synthetic scanner leg (whose `timeframe` is blank) still resolves.
+    fn last_series_close(&self, sec_id: i64, exch: &str, tf: &str) -> f64 {
+        if sec_id <= 0 {
+            return 0.0;
+        }
+        let mut tfs: Vec<String> = Vec::new();
+        if !tf.trim().is_empty() {
+            tfs.push(tf.trim().to_string());
+        }
+        for d in ["1min", "5min", "15min"] {
+            if !tfs.iter().any(|t| t == d) {
+                tfs.push(d.to_string());
+            }
+        }
+        for t in tfs {
+            if let Some(c) = self
+                .dhan
+                .market
+                .live_bars_for(sec_id, exch, &t, Duration::from_secs(900))
+            {
+                if let Some(last) = c.last() {
+                    if last.close > 0.0 {
+                        return last.close;
+                    }
+                }
+            }
+        }
+        0.0
+    }
+
     /// Ask a background task to REST-seed one candle series. Deduplicated by
     /// `"{exch}:{sec}:{tf}"`, so a scan that finds the series still cold every
     /// 100ms queues exactly one fetch instead of one per pass. The fetch itself
@@ -14475,23 +14510,46 @@ impl RealtimeState {
 
         let mut strat = strat.clone();
         let mut exch = if strat.exchange_segment.is_empty() { "NSE_FNO".to_string() } else { strat.exchange_segment.clone() };
-        // Paper entries fill entirely from the shared live feed: never fall back
-        // to a Dhan REST quote. A cold cache just means the subscription's first
-        // tick has not landed yet, so wait for it briefly; only if it never
-        // arrives does the scan retry on its next pass (paper stays REST-free).
         let mut ltp = self.ltp_of(strat.security_id, &exch);
         if ltp <= 0.0 && self.paper {
-            // Paper fills need the live websocket tick. If Dhan is not logged in
-            // at all (e.g. just after a restart, before the header Connect),
-            // report that plainly instead of blaming "no live feed LTP" on every
-            // scan pass.
-            if !self.dhan.is_connected().await {
+            // Paper fills prefer the live websocket tick, but a partial / stalled
+            // feed (subscription limit, wedged socket, mid-reconnect) must never
+            // block every entry forever. Fall back, in order, to (1) a bounded
+            // wait for the tick, (2) the same REST LTP the live books use, and
+            // (3) the last close already held in the tick-built candle series.
+            // This is what lets Paper Trade 1 execute on a PC whose websocket is
+            // not streaming the scanner's cash-equity legs while REST is healthy.
+            let connected = self.dhan.is_connected().await;
+            if connected {
+                // Paper fills need the live websocket tick. If Dhan is not logged
+                // in at all (e.g. just after a restart, before the header
+                // Connect), report that plainly instead of blaming "no live feed
+                // LTP" on every scan pass.
+                self.dhan
+                    .subscribe_options(&[(strat.security_id, exch.clone())])
+                    .await;
+                ltp = self
+                    .wait_feed_ltp(strat.security_id, &exch, ENTRY_FEED_LTP_WAIT_MS)
+                    .await;
+                if ltp <= 0.0 {
+                    // Fallback 1: REST LTP (same source the live books use).
+                    if let Ok(v) = tokio::time::timeout(
+                        Duration::from_millis(2500),
+                        self.fetch_ltp(strat.security_id, &exch),
+                    )
+                    .await
+                    {
+                        ltp = v;
+                    }
+                }
+            }
+            if ltp <= 0.0 {
+                // Fallback 2: last close already in the candle series.
+                ltp = self.last_series_close(strat.security_id, &exch, &strat.timeframe);
+            }
+            if ltp <= 0.0 && !connected {
                 return Err("paper: Dhan not connected - header se Connect karo".into());
             }
-            self.dhan
-                .subscribe_options(&[(strat.security_id, exch.clone())])
-                .await;
-            ltp = self.wait_feed_ltp(strat.security_id, &exch, ENTRY_FEED_LTP_WAIT_MS).await;
         }
         if ltp <= 0.0 && !self.paper {
             ltp = self.fetch_ltp(strat.security_id, &exch).await;
@@ -14518,10 +14576,36 @@ impl RealtimeState {
                 ltp = if al > 0.0 {
                     al
                 } else if self.paper {
-                    if !self.dhan.is_connected().await {
+                    let connected = self.dhan.is_connected().await;
+                    let mut px = if connected {
+                        self.wait_feed_ltp(strat.security_id, &exch, ENTRY_FEED_LTP_WAIT_MS)
+                            .await
+                    } else {
+                        0.0
+                    };
+                    if px <= 0.0 && connected {
+                        // Same fallback chain as the underlying leg: REST LTP,
+                        // then the last known candle close.
+                        if let Ok(v) = tokio::time::timeout(
+                            Duration::from_millis(2500),
+                            self.fetch_ltp(strat.security_id, &exch),
+                        )
+                        .await
+                        {
+                            px = v;
+                        }
+                    }
+                    if px <= 0.0 {
+                        px = self.last_series_close(
+                            strat.security_id,
+                            &exch,
+                            &strat.timeframe,
+                        );
+                    }
+                    if px <= 0.0 && !connected {
                         return Err("paper: Dhan not connected - header se Connect karo".into());
                     }
-                    self.wait_feed_ltp(strat.security_id, &exch, ENTRY_FEED_LTP_WAIT_MS).await
+                    px
                 } else {
                     self.fetch_ltp(strat.security_id, &exch).await
                 };
