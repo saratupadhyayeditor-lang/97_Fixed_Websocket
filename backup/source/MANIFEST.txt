@@ -1,13 +1,20 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : 16f427a (latest fix commit)
+Source commit : e2c1e97 (latest fix commit)
 Version       : 0.1.53
 Created       : 2026-11-30
-Archive       : algodhan-rust-source-16f427a.zip
+Archive       : algodhan-rust-source-e2c1e97.zip
 
 What this release adds
 ----------------------
+- Paper Trade 1 expired-expiry fix: the stock F&O resolver used
+  `expiries_for().first()` on the local scrip master. A desktop running on a
+  stale master still listed the just-matured November series, so every stock
+  leg bound an expired contract that never quotes - "no live feed LTP yet for
+  entry" on every stock while Paper 2/3 (indices, chain-expiry path) traded.
+  Now expired series are skipped and the nearest non-expired expiry is chosen.
+  Rebuilt Windows server, zip, portable launcher and AlgoTradingSetup.exe.
 - Desktop packaging fix: the shipped portable and the Windows installer were
   still carrying the OLD embedded/sidecar server, so the desktop app never
   received the Paper Trade fixes and no tab executed. Rebuilt the portable
@@ -52,6 +59,7 @@ Excluded on purpose
 
 Historical source archives kept alongside this one
 -------------------------------------------------
+  algodhan-rust-source-e2c1e97.zip  (v0.1.53 Paper1 expired-expiry fix)
   algodhan-rust-source-16f427a.zip  (v0.1.53 desktop packaging fix)
   algodhan-rust-source-92c384b.zip  (v0.1.53)
   algodhan-rust-source-e7fa922.zip  (v0.1.52)
