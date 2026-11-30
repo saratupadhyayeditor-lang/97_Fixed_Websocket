@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client Login - Dhan Algo</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: #0b0f14; color: #e6edf3;
+  }
+  .card {
+    width: min(420px, 92vw); background: #131922; border: 1px solid #22303f;
+    border-radius: 14px; padding: 26px 24px; box-shadow: 0 12px 40px rgba(0,0,0,.45);
+  }
+  h1 { font-size: 19px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 20px; color: #8aa0b4; font-size: 13px; line-height: 1.5; }
+  label { display: block; font-size: 12px; color: #9fb3c8; margin: 14px 0 6px; }
+  input {
+    width: 100%; padding: 11px 12px; border-radius: 9px; border: 1px solid #2b3a4b;
+    background: #0d131b; color: #e6edf3; font-size: 14px; font-family: ui-monospace, Menlo, Consolas, monospace;
+  }
+  input:focus { outline: none; border-color: #3d7ea6; }
+  button {
+    width: 100%; margin-top: 20px; padding: 12px; border: 0; border-radius: 9px;
+    background: #2f81f7; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { background: #2b3a4b; cursor: default; }
+  .msg { margin-top: 16px; font-size: 13px; line-height: 1.5; min-height: 18px; }
+  .msg.err { color: #ff7b72; }
+  .msg.ok { color: #3fb950; }
+  .hint { margin-top: 18px; font-size: 12px; color: #6e8398; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <form class="card" id="form" autocomplete="off">
+    <h1>Connect this client</h1>
+    <p class="sub">Enter the client id and access token shown by your algo-client app. The server must have approved this pairing first.</p>
+    <label for="cid">Client ID</label>
+    <input id="cid" name="client_id" required spellcheck="false" placeholder="alg-...">
+    <label for="tok">Access Token</label>
+    <input id="tok" name="access_token" type="password" required spellcheck="false" placeholder="paste access token">
+    <button id="btn" type="submit">Connect</button>
+    <div class="msg" id="msg"></div>
+    <div class="hint">This page talks only to this algo server over the same origin. Your access token is never sent anywhere else.</div>
+  </form>
+<script>
+  (function () {
+    var params = new URLSearchParams(window.location.search);
+    var cid = params.get('cid');
+    if (cid) { document.getElementById('cid').value = cid; }
+    var form = document.getElementById('form');
+    var btn = document.getElementById('btn');
+    var msg = document.getElementById('msg');
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      msg.className = 'msg';
+      msg.textContent = 'Connecting...';
+      btn.disabled = true;
+      var body = {
+        client_id: document.getElementById('cid').value.trim(),
+        access_token: document.getElementById('tok').value.trim()
+      };
+      fetch('/api/client/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(body)
+      }).then(function (r) {
+        return r.json().then(function (j) { return { ok: r.ok, status: r.status, body: j }; });
+      }).then(function (res) {
+        if (res.ok && res.body && res.body.ok) {
+          msg.className = 'msg ok';
+          msg.textContent = 'Connected. Opening the app...';
+          window.location.replace('/');
+        } else {
+          var err = (res.body && res.body.error) || ('login failed (HTTP ' + res.status + ')');
+          msg.className = 'msg err';
+          msg.textContent = err + '. Check that this client is approved on the server and the token matches.';
+          btn.disabled = false;
+        }
+      }).catch(function (err) {
+        msg.className = 'msg err';
+        msg.textContent = 'Cannot reach the server: ' + err;
+        btn.disabled = false;
+      });
+    });
+  })();
+</script>
+</body>
+</html>

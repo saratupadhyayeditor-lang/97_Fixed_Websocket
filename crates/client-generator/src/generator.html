@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client Generator</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; background: #0b0f14; color: #e6edf3; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h1 span { color: #00d4aa; }
+  .sub { color: #8aa0b4; font-size: 13px; margin: 0 0 22px; line-height: 1.5; }
+  .card { background: #131922; border: 1px solid #22303f; border-radius: 12px; padding: 18px; margin-bottom: 18px; }
+  label { display: block; font-size: 12px; color: #9fb3c8; margin: 12px 0 6px; }
+  label:first-of-type { margin-top: 0; }
+  input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #2b3a4b; background: #0d131b; color: #e6edf3; font-size: 14px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  input:focus { outline: none; border-color: #3d7ea6; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .row { grid-template-columns: 1fr; } }
+  button { margin-top: 18px; padding: 11px 20px; border: 0; border-radius: 8px; background: #2f81f7; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  button.ghost { background: #1c2733; color: #c9d7e4; }
+  .msg { margin-top: 14px; font-size: 13px; min-height: 18px; }
+  .msg.err { color: #ff7b72; }
+  .msg.ok { color: #3fb950; }
+  .out { margin-top: 14px; background: #0d131b; border: 1px solid #1e2a37; border-radius: 8px; padding: 14px; font-size: 13px; display: none; }
+  .out.show { display: block; }
+  .out .k { color: #8aa0b4; font-size: 11px; text-transform: uppercase; letter-spacing: .4px; }
+  .out .cid { font-family: ui-monospace, Menlo, Consolas, monospace; color: #00d4aa; font-size: 14px; margin: 2px 0 12px; word-break: break-all; }
+  a.dl { display: inline-block; margin-top: 4px; padding: 10px 16px; background: #238636; color: #fff; border-radius: 8px; text-decoration: none; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #1c2733; }
+  th { color: #8aa0b4; font-size: 11.5px; font-weight: 600; }
+  td.mono { font-family: ui-monospace, Menlo, Consolas, monospace; color: #c9d7e4; }
+  .empty { color: #6e8398; font-size: 13px; padding: 10px 0; }
+  .pill { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid #2b3a4b; color: #9fb3c8; }
+  .hint { color: #6e8398; font-size: 11.5px; margin-top: 8px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Client <span>Generator</span></h1>
+  <p class="sub">Har click ek naya client app banata hai jisme ek <b>permanent client id</b> hota hai. User ko ZIP de do; wo apne Windows par chala kar access token generate karke algo se connect karega.</p>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <label for="server">Algo server URL</label>
+        <input id="server" value="{{SERVER}}" placeholder="https://algo.example.com" spellcheck="false">
+      </div>
+      <div>
+        <label for="key">Admin key (optional)</label>
+        <input id="key" placeholder="sirf tab jab server par ALGO_ADMIN_KEY set ho" spellcheck="false">
+      </div>
+    </div>
+    <label for="label">Label (optional)</label>
+    <input id="label" placeholder="e.g. Rakesh laptop">
+    <button id="gen">Generate Client</button>
+    <div class="msg" id="msg"></div>
+    <div class="hint">Client id server par pre-issue hota hai (token baad me client app generate karta hai). Isi folder me ZIP banta hai.</div>
+
+    <div class="out" id="out">
+      <div class="k">Permanent client id</div>
+      <div class="cid" id="outCid"></div>
+      <div class="k">Client app ZIP</div>
+      <a class="dl" id="outDl" href="#" download>Download ZIP</a>
+      <div class="hint" id="outPath"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <div class="k" style="color:#8aa0b4;font-size:11px;text-transform:uppercase;letter-spacing:.4px">Generated clients</div>
+      <button class="ghost" id="refresh" style="margin:0;padding:7px 14px;font-size:12px">Refresh</button>
+    </div>
+    <div id="list"><div class="empty">Loading...</div></div>
+    <div class="hint" id="outDir"></div>
+  </div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  function msg(kind, text) { const el = $("msg"); el.className = "msg" + (kind ? " " + kind : ""); el.textContent = text; }
+  function fmtSize(n) { if (n > 1048576) return (n / 1048576).toFixed(1) + " MB"; if (n > 1024) return Math.round(n / 1024) + " KB"; return n + " B"; }
+
+  async function loadList() {
+    const el = $("list");
+    try {
+      const r = await fetch("/api/list");
+      const j = await r.json();
+      $("outDir").textContent = j.out_dir ? ("Folder: " + j.out_dir) : "";
+      const items = j.clients || [];
+      if (!items.length) { el.innerHTML = '<div class="empty">Abhi koi client generate nahi hua.</div>'; return; }
+      const rows = items.map(c =>
+        "<tr><td class=\"mono\">" + c.client_id + "</td><td>" + fmtSize(c.size || 0) +
+        "</td><td><a class=\"dl\" style=\"padding:6px 12px;font-size:12px\" href=\"" + c.download + "\" download>Download</a></td></tr>"
+      ).join("");
+      el.innerHTML = "<table><thead><tr><th>Client ID</th><th>Size</th><th></th></tr></thead><tbody>" + rows + "</tbody></table>";
+    } catch (e) {
+      el.innerHTML = '<div class="empty">List load nahi hui: ' + e + "</div>";
+    }
+  }
+
+  async function generate() {
+    const server = $("server").value.trim();
+    const admin_key = $("key").value.trim();
+    const label = $("label").value.trim();
+    if (!server) { msg("err", "Server URL daalo."); return; }
+    const btn = $("gen");
+    btn.disabled = true;
+    msg("", "Generating client...");
+    $("out").classList.remove("show");
+    try {
+      const r = await fetch("/api/generate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ server, admin_key, label }),
+      });
+      const j = await r.json();
+      if (j.ok) {
+        msg("ok", "Client generate ho gaya.");
+        $("outCid").textContent = j.client_id;
+        $("outDl").setAttribute("href", j.download);
+        $("outDl").setAttribute("download", j.client_id + ".zip");
+        $("outPath").textContent = "Saved: " + (j.zip || "");
+        $("out").classList.add("show");
+        $("label").value = "";
+        loadList();
+      } else {
+        msg("err", j.error || "generate failed");
+      }
+    } catch (e) {
+      msg("err", "Server tak nahi pahuncha: " + e);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  $("gen").addEventListener("click", generate);
+  $("refresh").addEventListener("click", loadList);
+  loadList();
+</script>
+</body>
+</html>

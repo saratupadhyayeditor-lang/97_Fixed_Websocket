@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+ETF Paper Trading - Dhan Algo
+<link rel="stylesheet" href="./app.css?v=17">
+<style>
+  body { display: flex; flex-direction: column; height: 100%; }
+  .paper-banner {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 6px 10px; background: #102a20; border-bottom: 1px solid #2d7e5a;
+    font-size: 11px; color: #a9ffd0;
+  }
+  .paper-banner b { color: #d9ffe9; letter-spacing: .3px; }
+  .paper-banner span { color: #86c8a8; }
+  .tab-content { flex: 1 1 auto; height: auto; min-height: 0; display: block; }
+  #tab-realtime { overflow-y: auto; }
+  /* Bid/Ask spread: the Rs/% fields fade out when the checkbox is off, and
+     fade back in when it is on. Pure CSS driven by the checkbox state so the
+     gain is right even on a snapshot refresh that only sets `checked`. The
+     `.ba-off` class is a JS fallback for browsers without :has(). */
+  .rt-ba .rt-ba-f { transition: opacity .28s ease, filter .28s ease; }
+  .rt-ba:has(input[type="checkbox"]:not(:checked)) .rt-ba-f { opacity: .28; filter: grayscale(1); }
+  @supports not selector(:has(*)) {
+    .rt-ba.ba-off .rt-ba-f { opacity: .28; filter: grayscale(1); }
+  }
+</style>
+</head>
+<body data-tab="papertrade">
+<div class="paper-banner">
+  <b>ETF Paper Trading</b>
+  <span>Independent paper engine: sirf NSE cash ETF (spot) par trades, quantity units me (lot/option concept nahi). Scanner sabse liquid ETFs scan karta hai aur plus % wale rising ETFs ka top-N trade list banata hai. Apna alag settings, strategies, positions aur P&amp;L - koi data kisi doosre tab se share nahi hota. Koi strikes, option type, premium, indices ya commodities is tab me nahi hain. Koi real order nahi jata.</span>
+</div>
+<div class="tab-content" id="tab-realtime"></div>
+
+<script>
+  window.__EQUITY_ONLY__ = true;
+  window.__ETF_ONLY__ = true;
+  window.__PAPER__ = true;
+  window.__PAPER_BASE__ = "/api/etfpaper";
+  (function () {
+    const orig = window.fetch.bind(window);
+    window.fetch = function (u, o) {
+      if (typeof u === "string" && u.indexOf("/api/rt") === 0) {
+        u = "/api/etfpaper" + u.slice("/api/rt".length);
+      }
+      return orig(u, o);
+    };
+  })();
+  (function () {
+    const root = document.getElementById("tab-realtime");
+    const visible = function () {
+      const fe = window.frameElement;
+      if (!fe) return true;
+      return !!(fe.offsetParent && fe.clientHeight > 0);
+    };
+    const sync = function () { root.classList.toggle("active", visible()); };
+    setInterval(sync, 500);
+    sync();
+  })();
+  (function () {
+    try {
+      Object.defineProperty(window, "__chartSelection", {
+        configurable: true,
+        get: function () {
+          try { return window.parent && window.parent.__chartSelection; } catch (e) { return null; }
+        },
+      });
+    } catch (e) { /* non-fatal */ }
+    window.addEventListener("message", function (ev) {
+      if (ev.data && ev.data.type === "chartselection") {
+        window.dispatchEvent(new CustomEvent("chartselection"));
+      }
+    });
+  })();
+</script>
+<script type="module">
+  import { bootRealtime } from "./rt181.js?v=76";
+  import { bootTextSize } from "./textsize.js?v=3";
+  bootRealtime();
+  bootTextSize();
+  (function () {
+    const root = document.getElementById("tab-realtime");
+    const title = root && root.querySelector(".rt-strip .rt-title");
+    if (title) title.textContent = "ETF Paper Trading (Simulated)";
+    const panel = `
+      <div id="rtEtfPanel" style="margin:6px 0;padding:6px 8px;background:#12122a;border:1px solid #3d3d66;border-radius:5px;font-size:10px;color:#ccc">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <b style="color:#ffd700">ETF Scanner:</b>
+          <button type="button" class="btn-action" id="rtEtfScanNow" style="width:auto;padding:2px 10px;margin:0;font-size:10px">Scan now</button>
+          <label class="rtom-f" style="color:#ffd700" title="Kitne top rising ETFs trade aur list me dikhein (sirf plus % wale).">Trade + show top <input type="number" data-set="etfTopN" min="0" max="100" step="1" style="width:56px"></label>
+          <label class="rtom-f" style="color:#ffd700" title="STRICT: kal (pichhle din) buy kiye hue ETF sirf is time par square off honge. Aaj ke naye buys untouched; square off ke baad engine normal trading karta rahega (disarm nahi hota).">Next-day square off <input type="checkbox" data-set="nextDaySquareOffEnabled" style="accent-color:#ffd700"></label>
+          <label class="rtom-f" style="color:#ffd700" title="IST time jab carried (pichhle din ke) ETF positions square off honge.">at <input type="time" data-set="nextDaySquareOffTime" step="60" style="width:86px"></label>
+          <span id="rtEtfScanStatus" style="font-size:9px;color:#888"></span>
+        </div>
+        <div id="rtEtfRisers" style="margin-top:4px;font-size:9px;color:#b9f6ca">Abhi scan nahi hua - "Scan now" dabao (liquid ETFs + rising top list).</div>
+      </div>`;
+    const mount = function () {
+      if (!root) return;
+      if (!document.getElementById("rtEtfPanel")) root.insertAdjacentHTML("afterbegin", panel);
+      // Quantity wording for the cash ETF book (lot size 1 = units).
+      const lots = document.getElementById("rtEngLots");
+      if (lots) {
+        const lab = lots.closest("label");
+        if (lab && lab.childNodes && lab.childNodes.length) {
+          for (const n of lab.childNodes) {
+            if (n.nodeType === 3 && /lots/i.test(n.nodeValue)) n.nodeValue = n.nodeValue.replace(/lots/i, "Qty (units)");
+          }
+        }
+      }
+      // Auto-Lot / slicing are lot-based option qty helpers: hide them on the ETF book.
+      ["rtEngAutoLots", "rtEngAutoLotVolPct", "rtEngAutoLotOiPct", "rtEngSliceOn",
+       "rtEngSliceLotLimit", "rtEngSliceLots"].forEach(function (id) {
+        const el = document.getElementById(id);
+        const lab = el && el.closest(".rtom-f");
+        if (lab) lab.style.display = "none";
+      });
+      const topInp = document.querySelector('[data-set="etfTopN"]');
+      if (topInp && !topInp.dataset.bound) {
+        topInp.dataset.bound = "1";
+        topInp.addEventListener("change", function () {
+          const v = Math.max(0, Math.min(100, Math.round(Number(topInp.value) || 0)));
+          topInp.value = String(v);
+          fetch("/api/rt/settings", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ etfTopN: v }),
+          });
+        });
+      }
+      const ndOn = document.querySelector('[data-set="nextDaySquareOffEnabled"]');
+      const ndAt = document.querySelector('[data-set="nextDaySquareOffTime"]');
+      const syncNd = function (s) {
+        if (!s) return;
+        if (ndOn && document.activeElement !== ndOn) ndOn.checked = !!s.nextDaySquareOffEnabled;
+        if (ndAt && document.activeElement !== ndAt) ndAt.value = s.nextDaySquareOffTime || "09:16";
+      };
+      const postNd = function (body) {
+        fetch("/api/rt/settings", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (j) { syncNd(j && j.settings); })
+          .catch(function () {});
+      };
+      if (ndOn && ndOn.dataset.bound !== "1") {
+        ndOn.dataset.bound = "1";
+        ndOn.addEventListener("change", function () { postNd({ nextDaySquareOffEnabled: ndOn.checked }); });
+      }
+      if (ndAt && ndAt.dataset.bound !== "1") {
+        ndAt.dataset.bound = "1";
+        ndAt.addEventListener("change", function () {
+          if (ndAt.value) postNd({ nextDaySquareOffTime: ndAt.value });
+        });
+      }
+      fetch("/api/rt/snapshot")
+        .then(function (r) { return r.json(); })
+        .then(function (j) { syncNd(j && j.settings); })
+        .catch(function () {});
+      const btn = document.getElementById("rtEtfScanNow");
+      if (btn && !btn.dataset.bound) {
+        btn.dataset.bound = "1";
+        btn.addEventListener("click", function () {
+          btn.disabled = true;
+          const st = document.getElementById("rtEtfScanStatus");
+          if (st) st.textContent = "Scanning...";
+          fetch("/api/rt/liquid", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "scan" }) })
+            .catch(function () {})
+            .then(function () { setTimeout(function () { btn.disabled = false; }, 1500); });
+        });
+      }
+    };
+    let tries = 0;
+    const timer = setInterval(function () {
+      tries += 1;
+      if (!root || root.children.length === 0) { if (tries > 60) clearInterval(timer); return; }
+      mount();
+      clearInterval(timer);
+    }, 250);
+    const render = function () {
+      fetch("/api/rt/liquid").then(function (r) { return r.json(); }).then(function (p) {
+        const box = document.getElementById("rtEtfRisers");
+        const st = document.getElementById("rtEtfScanStatus");
+        if (!box) return;
+        if (st) st.textContent = p && p.at ? ("updated " + new Date(p.at).toLocaleTimeString()) : "";
+        const rows = (p && (p.risers || p.stocks)) || [];
+        if (!rows.length) {
+          box.innerHTML = (p && p.scheduled)
+            ? '<span style="color:#888">Scan scheduled ' + p.scheduled + ' IST - ya "Scan now" dabao.</span>'
+            : '<span style="color:#888">Koi rising ETF nahi mila - scan karo.</span>';
+          return;
+        }
+        box.innerHTML = rows.map(function (r) {
+          const chg = Number(r.changePct) || 0;
+          const col = chg >= 0 ? "#00e676" : "#ff5252";
+          return '<div style="padding:1px 0">+' + chg.toFixed(2) + '% <b style="color:#fff">' + (r.name || r.securityId) +
+            '</b> <span style="color:#888">LTP ' + (r.last || 0) + ' | turnover ' + (r.turnoverCr || 0) + ' cr</span></div>';
+        }).join("");
+      }).catch(function () {});
+    };
+    setInterval(render, 5000);
+    setTimeout(render, 1200);
+  })();
+</script>
+</body>
+</html>

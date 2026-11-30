@@ -1,0 +1,83 @@
+Algo Trading Rust application - complete source backup
+======================================================
+
+Source commit : 92c384b (latest fix commit)
+Version       : 0.1.53
+Created       : 2026-11-26
+Archive       : algodhan-rust-source-92c384b.zip
+
+What this release adds
+----------------------
+- Internet-restore auto-reconnect: a connectivity watchdog probes the broker
+  host every few seconds. While the socket is streaming it does nothing; the
+  moment a probe succeeds again after an offline spell (or the socket stays
+  down while the host is reachable) it clears the outage park and restarts the
+  feed, so a long internet drop no longer leaves the app "stuck disconnected"
+  until a manual Connect. A genuine Dhan rate-limit park is still respected and
+  it never fabricates a login. Status JSON now exposes `internetUp`.
+- Entry-quality fixes: the signal bar is no longer burned on a failed entry
+  (retried instead of dropped), and orders/sec is retried rather than dropped.
+- v0.1.52 (new token breaks out of a rate-limit park), v0.1.51 (pre-market /
+  closed-market rate-limit fix), v0.1.50 (Paper Trade 2 per-index trend
+  following, Auto-Trading-OFF survival, one-strike-per-underlying guard,
+  per-instrument sideways gate) and v0.1.49 (Dhan vs Algo P&L Match card, "Send
+  to Iceberg if limit crosses") are all included.
+
+Contents
+--------
+All tracked source files of the Rust workspace, desktop app, web UI and build
+scripts as of the source commit above:
+
+  Cargo.toml, Cargo.lock, README.md, .cargo, .github, .gitignore
+  ci/
+  crates/   (server, dhan, desktop support crates, static web UI)
+  desktop/  (Windows desktop shell, installer script, icons, assets)
+
+The tracked `crates/server/data/*.json` files are the sample engine state
+shipped with the repo (not machine-specific logs) and are included so the
+archive is a complete copy of the committed tree.
+
+Excluded on purpose
+-------------------
+  target/ and desktop/target/   build artifacts
+  backup/                       this backup folder itself (no recursion);
+                                prebuilt Windows binaries live in ../windows
+
+Historical source archives kept alongside this one
+-------------------------------------------------
+  algodhan-rust-source-92c384b.zip  (v0.1.53)
+  algodhan-rust-source-e7fa922.zip  (v0.1.52)
+  algodhan-rust-source-d774671.zip  (v0.1.51)
+  algodhan-rust-source-15a4ee2.zip  (v0.1.50)
+  algodhan-rust-source-041b57b.zip  (v0.1.49)
+  algodhan-rust-source-de5b350.zip  (v0.1.48)
+  algodhan-rust-source-fd9b993.zip  (v0.1.48 interim)
+  algodhan-rust-source-22d481c.zip  (v0.1.47)
+  algodhan-rust-source-af7bffb.zip  (v0.1.46)
+  algodhan-rust-source-765dc16.zip  (v0.1.45)
+  algodhan-rust-source-fc3ce9d.zip  (v0.1.44)
+
+Windows executable backup
+-------------------------
+The matching Windows build is in ../windows:
+
+  AlgoTradingSetup.exe                       installer (v0.1.53)
+  algo-server.exe                            backend server
+  algo-desktop.exe                           desktop shell
+  WebView2Loader.dll                         WebView2 loader
+  algo-desktop-windows-x86_64.zip            portable folder package
+  SHA256SUMS                                 checksums for all of the above
+
+Build from this source archive
+------------------------------
+Linux server:
+
+  cd algodhan-rust-source
+  cargo build --release -p algo-server
+
+Windows server and desktop (cross-compile from Linux with mingw-w64):
+
+  cd algodhan-rust-source
+  cargo build --release --target x86_64-pc-windows-gnu -p algo-server
+  cargo build --release --target x86_64-pc-windows-gnu --manifest-path desktop/Cargo.toml
+  makensis -DSTAGE=<staged-files> -DOUTDIR=<output-dir> desktop/scripts/installer-windows.nsi
