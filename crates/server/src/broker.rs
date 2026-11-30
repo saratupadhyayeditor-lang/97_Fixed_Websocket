@@ -2360,6 +2360,23 @@ impl DhanState {
         }
     }
 
+    /// A brand-new access token must not inherit the previous credential's
+    /// data-API 429 hold. A token swap already clears the feed park, but the
+    /// shared REST data gate kept its hold, so Paper Trade 1 (which needs REST
+    /// candles / LTP for its cash-equity underlyings) stayed blocked while the
+    /// index books kept ticking on the websocket. Clear the gate so the new
+    /// token can actually quote.
+    fn reset_data_gate(&self) {
+        if let Ok(mut h) = self.rate_hold.lock() {
+            h.hold_until = None;
+            h.penalty_secs = 0;
+            h.consecutive_limits = 0;
+            h.last_limit = None;
+            h.hold_started = None;
+            h.seen_in_hold = 0;
+        }
+    }
+
     /// The duration of the most recent park (for accurate log lines).
     fn current_park_secs(&self) -> u64 {
         self.health
@@ -2905,6 +2922,7 @@ pub async fn connect(
     // token try immediately. A retry with the SAME token still honours the park.
     if !same_token {
         st.reset_feed_park();
+        st.reset_data_gate();
     }
 
     // While Dhan is cooling down after a 429, a fresh login check is rejected
@@ -2965,6 +2983,19 @@ pub async fn connect(
             } else {
                 profile.dhan_client_id.clone()
             };
+            // `/profile` does NOT send the `client-id` header, so it proves the
+            // TOKEN only. Every data call (quotes, positions, orders, feed)
+            // DOES send `client-id`, and a typo'd/mismatched header value makes
+            // Dhan answer 401/808 "Client ID or Token invalid" on all of them
+            // even though Connect looked successful. Rebuild the client with the
+            // client id Dhan itself returned so the live session can never carry
+            // a bad header value.
+            if !client_id.eq(&id) {
+                tracing::warn!(
+                    "Dhan login: entered client id {client_id} != token client id {id}; using the token's id for data calls"
+                );
+            }
+            let client = DhanClient::new(id.clone(), access_token);
             // Mirror the header login into the shared Broker Settings store.
             // The multi-broker router and the Dhan order adapter read Dhan
             // credentials from there, so without this a Dhan entry routed

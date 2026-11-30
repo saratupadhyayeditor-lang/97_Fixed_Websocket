@@ -14616,7 +14616,13 @@ impl RealtimeState {
         }
         if ltp <= 0.0 {
             return Err(if self.paper {
-                "paper: no live feed LTP yet for entry".into()
+                let rl = self.dhan.rate_limited();
+                let fl = self.dhan.feed_live();
+                let conn = self.dhan.is_connected().await;
+                format!(
+                    "paper: no live feed LTP yet for entry (connected={conn} feed_live={fl} rate_limited={rl} sid={} seg={exch})",
+                    strat.security_id
+                )
             } else {
                 "no LTP available".into()
             });
