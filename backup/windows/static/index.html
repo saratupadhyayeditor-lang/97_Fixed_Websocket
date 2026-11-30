@@ -5,6 +5,33 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dhan Algo Trading System - Rust</title>
     <link rel="stylesheet" href="./app.css?v=20">
+    <style>
+      #tab-clientconnect { padding: 16px; }
+      #tab-clientconnect .cc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 1100px; }
+      #tab-clientconnect .cc-card { background: #131922; border: 1px solid #22303f; border-radius: 10px; padding: 16px; }
+      #tab-clientconnect h3 { font-size: 13px; margin: 0 0 4px; color: #00d4aa; text-transform: uppercase; letter-spacing: .4px; }
+      #tab-clientconnect p.cc-hint { margin: 0 0 6px; color: #8aa0b4; font-size: 12px; line-height: 1.5; }
+      #tab-clientconnect label { display: block; font-size: 12px; color: #9fb3c8; margin: 10px 0 5px; }
+      #tab-clientconnect input { width: 100%; padding: 9px 10px; border-radius: 7px; border: 1px solid #2b3a4b; background: #0d131b; color: #e6edf3; font-size: 13px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+      #tab-clientconnect input:focus { outline: none; border-color: #3d7ea6; }
+      #tab-clientconnect button { padding: 9px 14px; border: 0; border-radius: 7px; background: #2f81f7; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; }
+      #tab-clientconnect button.ghost { background: #1c2733; color: #c9d7e4; }
+      #tab-clientconnect button.danger { background: #b62324; }
+      #tab-clientconnect button.good { background: #238636; }
+      #tab-clientconnect button:disabled { opacity: .5; cursor: default; }
+      #tab-clientconnect .cc-msg { margin-top: 10px; font-size: 12.5px; min-height: 16px; }
+      #tab-clientconnect .cc-msg.err { color: #ff7b72; }
+      #tab-clientconnect .cc-msg.ok { color: #3fb950; }
+      #tab-clientconnect table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 8px; }
+      #tab-clientconnect th, #tab-clientconnect td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #1c2733; }
+      #tab-clientconnect th { color: #8aa0b4; font-size: 11.5px; }
+      #tab-clientconnect td.mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; }
+      #tab-clientconnect .cc-empty { color: #6e8398; font-size: 12.5px; padding: 10px 0; }
+      #tab-clientconnect .cc-pill { display: inline-block; font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid #2b3a4b; color: #9fb3c8; }
+      #tab-clientconnect .cc-pill.on { color: #3fb950; border-color: #2ea04366; }
+      #tab-clientconnect .cc-pill.off { color: #d29922; border-color: #d2992266; }
+      @media (max-width: 820px) { #tab-clientconnect .cc-grid { grid-template-columns: 1fr; } }
+    </style>
 </head>
 <body>
 <div class="app">
@@ -68,6 +95,7 @@
       <button class="tab-btn" data-tab="papertrade4" title="Equity Indicator Based Trade - independent paper engine that trades only liquid NSE cash EQUITY (spot/delivery) on BULLISH indicator filters; no options, strikes or premium">Equity Indicator Based Trade</button>
       <button class="tab-btn" data-tab="paperstats4" title="Equity Indicator Based Trade Stats - executed-trades report for the Equity Indicator Based Trade engine only (simulated fills)">Equity Trade Stats</button>
       <button class="tab-btn" data-tab="brokers" title="Broker Settings - sabhi supported brokers (Dhan, ICICI Breeze, Angel SmartAPI, Alice Blue, 5paisa, Fyers, Kotak Neo, Zerodha Kite, Upstox) ke API keys / tokens ek jagah, plus per-broker enable switch">Broker Settings</button>
+      <button class="tab-btn" data-tab="clientconnect" title="Client Connect - algo se client ko jodne/approve karne ka panel: client id + access token se connect karo, paired clients ko manage/revoke karo">Client Connect</button>
       <button class="tab-btn" data-tab="backup" title="Backup &amp; Restore - complete algo system backup (all tabs, engine settings, templates, strategies, P&amp;L records, monitor lists)">Backup &amp; Restore</button>
       <button class="tab-btn" data-tab="updater" title="App Update - manual GitHub Releases updater with live log and history (desktop app only)">App Update</button>
     </div>
@@ -313,6 +341,18 @@
     <div class="tab-content" id="tab-brokers">
       <iframe class="paper-frame" data-src="./brokers.html?v=4" title="Broker Settings"></iframe>
     </div>
+    <div class="tab-content" id="tab-clientconnect">
+      <div class="cc-card" style="max-width:560px">
+        <h3>Connect to a client</h3>
+        <p class="cc-hint">Client ID aur Access Token daalo (jo algo-client app ne dikhaya).</p>
+        <label for="ccConnectCid">Client ID</label>
+        <input id="ccConnectCid" placeholder="alg-..." spellcheck="false">
+        <label for="ccConnectTok">Access Token</label>
+        <input id="ccConnectTok" placeholder="access token" spellcheck="false">
+        <div style="margin-top:12px"><button id="ccConnectBtn" type="button">Connect</button></div>
+        <div class="cc-msg" id="ccConnectMsg"></div>
+      </div>
+    </div>
     <div class="tab-content" id="tab-backup">
       <div id="backupPanel" style="padding:14px;max-width:1080px">
         <h3 style="font-size:12px;color:#00d4aa;text-transform:uppercase;margin:0 0 4px;display:flex;align-items:center;gap:8px">
@@ -416,6 +456,7 @@
   import { bootTargetLab } from "./targetlab.js?v=12";
   import { bootEquityResearch } from "./equity.js?v=10";
   import { bootUpdater } from "./updater.js?v=9";
+  import { bootClientConnect } from "./clientconnect.js?v=1";
   import { bootTheme } from "./theme.js?v=4";
   import { bootTextSize } from "./textsize.js?v=3";
   import { bootIndGroup } from "./indgroup.js?v=5";
@@ -424,6 +465,7 @@
   bootConnection();
   mountSharedMarginHeader(document.getElementById("reconnectOnDisconnect"));
   bootUpdater();
+  bootClientConnect();
   bootTheme();
   bootTextSize();
   bootIndGroup();

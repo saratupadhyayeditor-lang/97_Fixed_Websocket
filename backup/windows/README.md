@@ -1,9 +1,30 @@
-# Windows build (v0.1.53)
+# Windows build (v0.1.55)
 
 Pre-built Windows x86_64 binaries for this repo, built from the exact source in
 this commit. Everything needed to install and run on Windows is here.
 
-Refresh (2026-11-26, v0.1.53):
+Refresh (2026-11-30, v0.1.55):
+
+- **Strict "+green" premium strike (new)**: "+green only" used to accept a
+  strike whose *previous* close was merely positive, so a premium that was
+  falling right now still counted as green. A strike is now green only when its
+  premium is genuinely rising (positive, above the previous close and the change
+  is non-negative). Unknown / flat / falling premium is never green, and the
+  cold-feed bypass no longer lets a non-green strike slip in - with no green
+  strike the entry is simply held.
+- **Premium-chart double confirmation (new)**: a new per-category setting
+  (`premiumConfirmOn`, off by default) double-checks a spot-running signal on the
+  traded option's OWN premium chart before the fill. With it ON, an entry is only
+  allowed when the live forming premium candle is green (and above the previous
+  close once a second candle exists), so a spot-only +green price rise that the
+  option premium is not confirming is skipped. It reads the concrete contract's
+  own candles, engages from the first premium tick, and fails open on a missing /
+  cold series so it never blocks trading on absent data.
+- **Entry quality fixes carried in** from v0.1.54/v0.1.53 (the signal bar is not
+  burned on a failed entry; orders/sec is retried rather than dropped;
+  internet-restore auto-reconnect).
+
+From v0.1.53:
 
 - **Internet-restore auto-reconnect (new)**: a device-level internet drop used
   to kill the Dhan socket, and if the outage lasted long enough the feed's

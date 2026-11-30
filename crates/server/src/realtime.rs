@@ -940,6 +940,19 @@ pub struct Settings {
     /// The colour is re-checked at the actual execution instant as well, so a
     /// candle that flips between the scan and the fill still blocks the trade.
     pub spot_candle_gate: bool,
+    /// "Premium chart double confirmation": when ON, an option entry whose
+    /// signal runs on the SPOT chart (run mode spot / both) is re-checked on the
+    /// traded contract's OWN option-premium chart at the execution instant. The
+    /// premium must be rising: the live FORMING premium candle green
+    /// (`close > open`) AND above the previous candle's close. This catches the
+    /// spot-vs-premium divergence (spot rising while the premium is flat / minus)
+    /// that spot-only signals otherwise buy into. The FORMING bar is used (not
+    /// the last closed bar) so a premium that lags the spot is confirmed as soon
+    /// as it ticks up, instead of one full candle late. A premium series that is
+    /// not warm / unavailable FAILS OPEN (entry allowed) so the gate never
+    /// hard-blocks trading on missing data. Manual orders and premium-run legs
+    /// (already premium-gated) are untouched. Default OFF.
+    pub premium_confirm_on: bool,
     /// "Trend check before entry": when ON, AFTER the indicator-filter condition
     /// has been met the engine performs one more check on the underlying (spot)
     /// chart before placing the order: the current trend must agree with the
@@ -1387,6 +1400,7 @@ impl Default for Settings {
             all_in_one: false,
             overall_dir: true,
             spot_candle_gate: false,
+            premium_confirm_on: false,
             entry_trend_check_on: false,
             closed_bar_compute: false,
             flip_trigger_on: false,
@@ -12905,7 +12919,11 @@ impl RealtimeState {
         // exactly what let a minus (red) strike get picked. Only when both
         // preferences are OFF does the operator's explicit Above/Below-ATM
         // choice apply directly on EVERY engine (not just Paper Trade 2).
-        let enforce_green = Self::enforce_green_filter(for_build, settings) && !cold_paper_options;
+        // Strict "+only": the cold-feed fallback must NEVER bypass the green
+        // filter when the operator asked for +green strikes. A cold / unknown
+        // premium is not green, so the signal is held instead of picking a minus
+        // (falling) strike off the explicit strike mode.
+        let enforce_green = Self::enforce_green_filter(for_build, settings);
         let strike_idx = if enforce_green {
             // Bound the execution walk to the operator's own ladder so a green
             // strike is never sourced several strikes from ATM (deep ITM). The
@@ -13427,41 +13445,31 @@ impl RealtimeState {
         None
     }
 
-    /// Pure sign decision for the "+green" scan. Given the live LTP, the previous
-    /// print's LTP and the published change, it returns the LTP's own plus sign
-    /// (tick-to-tick) and the change's plus sign. `None` when there is no usable
-    /// positive LTP. State-free so it is trivially testable.
+    /// Pure sign decision for the strict "+only" scan. Given the live LTP, the
+    /// previous print's LTP and the published change, it returns the LTP's own
+    /// plus sign (tick-to-tick) and the +green decision. `None` when there is no
+    /// usable positive LTP. State-free so it is trivially testable.
     ///
-    /// The LTP sign is *never* derived from a previous close: it compares the
-    /// current print against the previous print. Only when no previous print has
-    /// been observed yet does it fall back to the change's sign so the scan can
-    /// still decide on the very first evaluation.
-    ///
-    /// A strike whose change is not available (never seeded / genuinely flat, i.e.
-    /// `0`) leans on the live print for that half of the decision, so the scan
-    /// still works without a REST seed. A genuine minus change is never bought.
+    /// Strict rule: a strike is +green ONLY when it is genuinely above its
+    /// previous close AND its published change is not negative. An unknown
+    /// previous close, a flat print (`ltp == prev`) or a minus change is NEVER
+    /// green - a falling / minus premium must never be selected. This is
+    /// deliberately stricter than the old "unknown/dipped is still eligible"
+    /// behaviour, which is exactly how a minus / falling premium could slip
+    /// through.
     fn premium_signs_from(ltp: f64, prev_ltp: f64, change: f64) -> Option<(bool, bool)> {
         if ltp <= 0.0 {
             return None;
         }
-        // Option strikes are seeded lazily, so a live premium can arrive before
-        // its previous close / change is known. Calling that "not green" made
-        // every scanner skip execution ("No PE option premium...") and left
-        // paper trades without an LTP. Unknown is not red: let it through.
-        if prev_ltp <= 0.0 && change == 0.0 {
-            return Some((true, true));
-        }
-        let ltp_plus = if prev_ltp > 0.0 { ltp > prev_ltp } else { change > 0.0 };
-        let chg_plus = if change != 0.0 { change > 0.0 } else { ltp_plus };
+        let ltp_plus = prev_ltp > 0.0 && ltp > prev_ltp;
+        let chg_plus = ltp_plus && change >= 0.0;
         Some((ltp_plus, chg_plus))
     }
 
-    /// True when a strike's premium is "+green" the way the option chain shows it:
-    /// the published `change` versus the previous close is positive. The live
-    /// tick direction is consulted only when no change has been published yet
-    /// (`premium_signs_from` already substitutes it as `chg_plus`), so a +green
-    /// strike whose most recent print dipped is still eligible. A genuinely minus
-    /// change is never green, even if the last tick printed up.
+    /// True when a strike's premium is strictly "+green": it is above its
+    /// previous close and its published change is not negative. A flat print, a
+    /// minus change or an unknown previous close is never green - a falling /
+    /// minus premium is never selected.
     fn premium_is_green(ltp: f64, prev_ltp: f64, change: f64) -> bool {
         matches!(Self::premium_signs_from(ltp, prev_ltp, change), Some((_, true)))
     }
@@ -14308,6 +14316,66 @@ impl RealtimeState {
         None
     }
 
+    /// "Premium chart double confirmation" fill-edge gate.
+    ///
+    /// The signal is read on the SPOT chart (run mode spot / both), but the order
+    /// executes on the option PREMIUM. This gate re-reads the traded contract's
+    /// OWN premium chart at the execution instant and blocks the entry unless the
+    /// premium is actually rising: the live FORMING premium candle is green
+    /// (`close > open`) AND above the previous candle's close. Using the forming
+    /// bar (not the last closed one) confirms a premium that lags the spot as
+    /// soon as it ticks up, instead of one full candle late.
+    ///
+    /// Fail-open: a non-option / non-concrete leg, or a premium series that is
+    /// not warm / unavailable, is allowed through so this gate can never
+    /// hard-block trading on missing data. Manual orders and premium-run legs
+    /// (already premium-gated) are untouched. Returns `Some(reason)` to skip.
+    async fn premium_confirm_skip(&self, settings: &Settings, strat: &Strategy) -> Option<String> {
+        if !settings.premium_confirm_on || strat.manual {
+            return None;
+        }
+        // No premium chart to read unless the entry is a resolved option contract
+        // and the signal ran on spot - the exact spot-vs-premium divergence case.
+        if !is_concrete_option_contract(strat) {
+            return None;
+        }
+        let run_mode = run_mode_of(strat, settings);
+        if run_mode != "spot" && run_mode != "both" {
+            return None;
+        }
+        let tf = engine_tf(settings, strat);
+        let candles = match self
+            .live_candles(strat.security_id, &strat.exchange_segment, &strat.instrument, &tf)
+            .await
+        {
+            Ok(c) => c,
+            // Series unavailable: fail open, never block on missing premium data.
+            Err(_) => return None,
+        };
+        let Some(cur) = candles.last() else {
+            // No premium bar at all yet: fail open.
+            return None;
+        };
+        // Rising premium = the live FORMING candle is green AND (when a previous
+        // candle exists) its close is above that previous close. A single warm
+        // forming bar is enough to judge "green" so the gate engages from the
+        // very first premium tick instead of waiting for a second candle.
+        let green = cur.close > cur.open;
+        let above_prev = candles
+            .len()
+            .checked_sub(2)
+            .and_then(|i| candles.get(i))
+            .map(|p| cur.close > p.close)
+            .unwrap_or(true);
+        if green && above_prev {
+            return None;
+        }
+        Some(format!(
+            "premium not rising (forming {:.2} vs open {:.2})",
+            cur.close, cur.open
+        ))
+    }
+
     /// "Trend check before entry": after the indicator-filter condition is met,
     /// read the CURRENT trend on the underlying (spot) chart and refuse the entry
     /// unless it agrees with the leg's side. This is a pure pre-order filter - it
@@ -14804,6 +14872,12 @@ impl RealtimeState {
             // into a flat/opposite trend.
             if let Some(reason) = self.entry_trend_check_skip(&settings, &strat).await {
                 return Err(format!("trend check: {reason}"));
+            }
+            // Execution-instant premium-chart double confirmation: the signal ran
+            // on the spot chart, the order executes on the option premium - so
+            // require the traded contract's premium to be rising here too.
+            if let Some(reason) = self.premium_confirm_skip(&settings, &strat).await {
+                return Err(format!("premium confirm: {reason}"));
             }
         }
         // Execution-instant Indicator-filter re-check: the scan's gate ran on the
@@ -28567,6 +28641,9 @@ mod gate_tests {
         s.anti_fake_adx_min = 22.0;
         s.anti_fake_chop_max = 55.0;
         s.anti_fake_cooldown_bars = 4;
+        // Premium chart double confirmation must round-trip camelCase so the new
+        // checkbox persists through a generic settings save.
+        s.premium_confirm_on = true;
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["optionSide"], json!("CE"));
         assert_eq!(v["brainMode"], json!("auto"));
@@ -28586,6 +28663,7 @@ mod gate_tests {
         assert_eq!(v["antiFakeAdxMin"], json!(22.0));
         assert_eq!(v["antiFakeChopMax"], json!(55.0));
         assert_eq!(v["antiFakeCooldownBars"], json!(4));
+        assert_eq!(v["premiumConfirmOn"], json!(true));
         let back: Settings = serde_json::from_value(v).unwrap();
         assert_eq!(back.option_side, "CE");
         assert!(!back.call_manual && back.ai_pick && back.ai_pick_n == 3);
@@ -28593,6 +28671,7 @@ mod gate_tests {
         assert_eq!(back.scanner_exclude, vec![17818, 1234]);
         assert!(back.anti_fake_on && back.anti_fake_bars == 3);
         assert_eq!(back.anti_fake_cooldown_bars, 4);
+        assert!(back.premium_confirm_on);
     }
 
     #[test]
@@ -30616,16 +30695,16 @@ mod gate_tests {
     fn premium_signs_require_plus_on_both_ltp_and_change() {
         // Rising print + positive change -> plus on both (green).
         assert_eq!(RealtimeState::premium_signs_from(10.0, 9.5, 1.0), Some((true, true)));
-        // Falling print even though still up on the day -> minus LTP -> rejected.
-        assert_eq!(RealtimeState::premium_signs_from(10.0, 10.5, 1.0), Some((false, true)));
-        // Positive LTP tick but a minus change -> rejected.
+        // Falling print even though still up on the day -> rejected.
+        assert_eq!(RealtimeState::premium_signs_from(10.0, 10.5, 1.0), Some((false, false)));
+        // Above the previous close but a minus change -> rejected.
         assert_eq!(RealtimeState::premium_signs_from(10.0, 9.5, -0.5), Some((true, false)));
-        // No prior print yet: fall back to the change's sign.
-        assert_eq!(RealtimeState::premium_signs_from(10.0, 0.0, 0.5), Some((true, true)));
+        // No prior print yet: strict -> unknown is NOT green.
+        assert_eq!(RealtimeState::premium_signs_from(10.0, 0.0, 0.5), Some((false, false)));
         assert_eq!(RealtimeState::premium_signs_from(10.0, 0.0, -0.5), Some((false, false)));
         // A flat print is not a plus.
-        assert_eq!(RealtimeState::premium_signs_from(10.0, 10.0, 1.0), Some((false, true)));
-        // Not-yet-seeded / flat change leans on the live print (no REST needed).
+        assert_eq!(RealtimeState::premium_signs_from(10.0, 10.0, 1.0), Some((false, false)));
+        // Above the previous close with the change not yet published -> green.
         assert_eq!(RealtimeState::premium_signs_from(10.0, 9.5, 0.0), Some((true, true)));
         assert_eq!(RealtimeState::premium_signs_from(10.0, 10.5, 0.0), Some((false, false)));
         // No usable live LTP -> unknown.
@@ -30633,16 +30712,20 @@ mod gate_tests {
     }
 
     #[test]
-    fn only_positive_follows_published_change_not_last_tick() {
-        // +green on the day even though the last tick dipped -> still eligible.
-        assert!(RealtimeState::premium_is_green(10.0, 10.5, 1.0));
-        // Minus on the day even though the last tick printed up -> not eligible.
+    fn only_positive_requires_a_genuinely_rising_premium() {
+        // Above the previous close with a positive change -> green.
+        assert!(RealtimeState::premium_is_green(10.0, 9.5, 1.0));
+        // Below the previous close, even with a positive change -> not green.
+        assert!(!RealtimeState::premium_is_green(10.0, 10.5, 1.0));
+        // Minus change on the day -> not green even though the print is up.
         assert!(!RealtimeState::premium_is_green(10.0, 9.5, -0.5));
-        // No published change yet: fall back to the live tick direction.
+        // Above the previous close, change not published yet -> green.
         assert!(RealtimeState::premium_is_green(10.0, 9.5, 0.0));
         assert!(!RealtimeState::premium_is_green(10.0, 10.5, 0.0));
-        // A flat tick with a positive change is still +green.
-        assert!(RealtimeState::premium_is_green(10.0, 10.0, 1.0));
+        // A flat print is not +green.
+        assert!(!RealtimeState::premium_is_green(10.0, 10.0, 1.0));
+        // Unknown previous close -> never green.
+        assert!(!RealtimeState::premium_is_green(10.0, 0.0, 0.5));
         // No usable live LTP -> never green.
         assert!(!RealtimeState::premium_is_green(0.0, 9.0, 1.0));
     }
