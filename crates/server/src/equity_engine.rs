@@ -60,12 +60,14 @@ pub struct Settings {
     /// running profit. `0` disables it (only the fixed stop applies).
     pub trail_sl_on: bool,
     pub trail_sl_pct: f64,
-    /// Net Take-Profit: track the peak NET profit (delivery charges already
-    /// deducted) and exit once that peak gives back `net_tp_giveback_pct`
-    /// percent of itself. Only arms after the net profit crosses
-    /// `net_tp_min` rupees. `0` rupees (or the switch OFF) disables it.
+    /// Net Take-Profit (hard target): book the position the moment the NET
+    /// profit (delivery charges already deducted) reaches `net_tp_min` rupees.
+    /// It exits exactly on the configured target and never rides past it to give
+    /// a slice back. `0` rupees (or the switch OFF) disables it.
     pub net_tp_on: bool,
     pub net_tp_min: f64,
+    /// Deprecated: Net TP is now a hard target, so no give-back trailing stop is
+    /// applied. Kept only so older saved settings still load.
     pub net_tp_giveback_pct: f64,
     /// Daily square-off: exit EVERY open position at a fixed IST time each day
     /// so the freed margin is redeployed into the freshest, highest-probability
@@ -484,19 +486,11 @@ fn equity_breakeven_price(entry: f64, qty: i64) -> f64 {
     entry + charges / qty as f64
 }
 
-/// Net Take-Profit give-back floor: `None` until the peak NET profit has
-/// crossed the rupee floor (feature not armed). Otherwise `giveback_pct` below
-/// the peak, clamped to the floor so a locked trade never books below it.
-fn equity_net_tp_floor(net_peak: f64, min: f64, giveback_pct: f64) -> Option<f64> {
-    if min <= 0.0 || net_peak < min {
-        return None;
-    }
-    let gb = if giveback_pct > 0.0 && giveback_pct < 100.0 {
-        giveback_pct
-    } else {
-        25.0
-    };
-    Some((net_peak * (1.0 - gb / 100.0)).max(min))
+/// Net Take-Profit hard target: true the moment the live NET profit reaches the
+/// configured rupee target, so the trade books exactly on it instead of riding
+/// past it and giving a slice back. `target <= 0` disables the exit.
+fn equity_net_tp_hit(net_now: f64, target: f64) -> bool {
+    target > 0.0 && net_now >= target
 }
 
 /// Round-trip delivery charges for a long equity trade. Reuses the realtime
@@ -1593,18 +1587,13 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
             .and_then(|x| x.as_str())
             .unwrap_or("");
         let days = (today_ist() - (t.opened_at + 19_800) / 86_400).max(0);
-        // Net Take-Profit: only fires once the net peak has crossed the rupee
-        // floor AND the live net profit has given back the configured percent of
-        // that peak. The floor is recomputed here (not cached) so a settings
-        // change takes effect on the very next mark.
+        // Net Take-Profit: a hard target. Fire the moment the live net profit
+        // reaches the configured rupee target - never ride past it and give back
+        // a percentage of a higher peak.
         let net_now = round2(
             (px - t.entry_price) * t.qty as f64 - equity_charges(t.entry_price, px, t.qty),
         );
-        let net_peak = t.net_peak.max(net_now);
-        let hit_net_tp = settings.net_tp_on
-            && equity_net_tp_floor(net_peak, settings.net_tp_min, settings.net_tp_giveback_pct)
-                .map(|floor| net_now < floor)
-                .unwrap_or(false);
+        let hit_net_tp = settings.net_tp_on && equity_net_tp_hit(net_now, settings.net_tp_min);
         let hit_trail = t.trail_stop > 0.0 && px <= t.trail_stop;
         let reason = if daily_due && t.opened_date != today {
             Some("Daily square-off (scheduled)")
@@ -2141,20 +2130,14 @@ mod tests {
     }
 
     #[test]
-    fn net_tp_floor_needs_minimum_and_gives_back_pct() {
-        // Peak below the rupee floor -> feature not armed.
-        assert!(equity_net_tp_floor(500.0, 1_000.0, 25.0).is_none());
-        // Zero floor disables it entirely.
-        assert!(equity_net_tp_floor(5_000.0, 0.0, 25.0).is_none());
-        // Peak Rs 4000, give back 25% -> floor Rs 3000.
-        let floor = equity_net_tp_floor(4_000.0, 1_000.0, 25.0).unwrap();
-        assert!((floor - 3_000.0).abs() < 1e-9);
-        // Give-back is clamped to the floor so a locked trade cannot book below.
-        let clamped = equity_net_tp_floor(1_200.0, 1_000.0, 90.0).unwrap();
-        assert!((clamped - 1_000.0).abs() < 1e-9);
-        // Out-of-range give-back falls back to the built-in 25%.
-        let dflt = equity_net_tp_floor(4_000.0, 1_000.0, 0.0).unwrap();
-        assert!((dflt - 3_000.0).abs() < 1e-9);
+    fn net_tp_books_exactly_at_the_rupee_target() {
+        // Zero target disables it entirely.
+        assert!(!equity_net_tp_hit(5_000.0, 0.0));
+        // Below the target: hold.
+        assert!(!equity_net_tp_hit(999.0, 1_000.0));
+        // At or above the target: book immediately - no give-back trailing.
+        assert!(equity_net_tp_hit(1_000.0, 1_000.0));
+        assert!(equity_net_tp_hit(1_500.0, 1_000.0));
     }
 
     #[test]

@@ -394,19 +394,17 @@ pub struct Settings {
     /// the best price. Applied broker-side on real orders, simulated in paper.
     pub manual_point_trail_sl: bool,
     pub manual_point_trail_sl_points: f64,
-    /// Net Take-Profit: when ON, the engine tracks the peak NET profit (after
-    /// Dhan charges and paper slippage) and exits once that peak has been
-    /// reached and then given back `net_tp_giveback_pct` of itself. It only
-    /// arms after the net profit has crossed `net_tp_min` rupees. `0` rupees
-    /// (or the switch being OFF) disables it.
+    /// Net Take-Profit (hard target): when ON, the engine books the position the
+    /// moment the NET profit (after Dhan charges and paper slippage) reaches
+    /// `net_tp_min` rupees. It exits exactly on the configured target and never
+    /// rides past it to give a slice back. `0` rupees (or the switch being OFF)
+    /// disables it.
     pub net_tp_on: bool,
-    /// Activation floor for Net TP, in rupees of NET profit (charges and
-    /// slippage already deducted). The peak has to cross this before the exit
-    /// can fire, and the give-back floor is clamped to it so a locked trade can
-    /// never book below this number.
+    /// The rupee NET-profit target for Net TP. The position is booked as soon
+    /// as the live net profit reaches this number. `0` disables the exit.
     pub net_tp_min: f64,
-    /// Percent of the peak net profit given back before the exit fires.
-    /// `0` = use the built-in 25% default.
+    /// Deprecated: Net TP is now a hard target, so no give-back trailing stop is
+    /// applied. Kept only so older saved settings still load.
     pub net_tp_giveback_pct: f64,
     /// Target Lab auto-exit: when ON, a new entry attaches the cached research
     /// target for its underlying (index / commodity) and the position is cut as
@@ -1909,21 +1907,14 @@ fn compute_charges_for_trade(
     })
 }
 
-/// Net Take-Profit give-back floor. `None` until the peak net profit has
-/// crossed the operator's rupee floor (feature not armed). Once armed, the
-/// floor is `giveback_pct` below the peak, clamped to the minimum so a locked
-/// trade can never book below it. `giveback_pct <= 0` or `>= 100` falls back to
-/// the built-in 25%.
-fn net_tp_floor(net_peak: f64, min: f64, giveback_pct: f64) -> Option<f64> {
-    if min <= 0.0 || net_peak < min {
-        return None;
-    }
-    let gb = if giveback_pct > 0.0 && giveback_pct < 100.0 {
-        giveback_pct
-    } else {
-        25.0
-    };
-    Some((net_peak * (1.0 - gb / 100.0)).max(min))
+/// Net Take-Profit hard target. `target` is the NET profit in rupees (after
+/// Dhan charges and paper slippage) at which the trade must be booked. The
+/// trade fires the moment the live net profit reaches the target - it is never
+/// allowed to run past it and then give a slice back, so the realised net
+/// profit lands on the configured number instead of a give-back floor derived
+/// from a higher peak. `target <= 0` disables the exit.
+fn net_tp_hit(net_now: f64, target: f64) -> bool {
+    target > 0.0 && net_now >= target
 }
 
 /// Deterministic-per-seed PRNG (xorshift64*) for simulated paper outcomes, so a
@@ -4221,6 +4212,7 @@ impl RealtimeState {
 
     /// True while a previous resolve of this underlying + side failed recently
     /// enough that re-resolving on every 100ms scan tick would be pure waste.
+    #[allow(dead_code)]
     fn no_premium_cached(&self, sid: i64, side: &str) -> bool {
         let key = Self::no_premium_key(sid, side);
         let now = now_ms();
@@ -4233,6 +4225,7 @@ impl RealtimeState {
     /// Record that this underlying + side has no resolvable premium leg for the
     /// next [`NO_PREMIUM_CACHE_MS`], so the scan stops hammering the resolver
     /// (and the blocker panel stops inflating its count) until the timer lapses.
+    #[allow(dead_code)]
     fn mark_no_premium(&self, sid: i64, side: &str) {
         let key = Self::no_premium_key(sid, side);
         let now = now_ms();
@@ -4246,6 +4239,7 @@ impl RealtimeState {
 
     /// A resolve succeeded: forget any negative entry so the very next scan can
     /// re-resolve normally.
+    #[allow(dead_code)]
     fn clear_no_premium(&self, sid: i64, side: &str) {
         let key = Self::no_premium_key(sid, side);
         if let Ok(mut m) = self.no_premium_until.lock() {
@@ -4651,7 +4645,10 @@ impl RealtimeState {
                 "Dhan data gate is holding after a rate limit; no live series yet".into(),
             ));
         } else {
-            // Cold series: ask for a BACKGROUND seed and report warming this pass.
+            // Cold series: queue a BACKGROUND seed and let the caller synthesize
+            // premium from the live/REST LTP this pass. The seed is NOT awaited
+            // inline: blocking the shared scan path on a multi-second REST fetch
+            // per cold series serialized the whole scanner and triggered Dhan 429s.
             self.request_candle_seed(sec_id, exch, inst, tf);
             return Err(dhan_hq::DhanError::Message(
                 "candle series is warming from a background seed".into(),
@@ -4696,6 +4693,25 @@ impl RealtimeState {
             }
         }
         (0.0, 0.0)
+    }
+
+    /// Live bid/ask midpoint for a security, read from the segment-keyed quote
+    /// cache. Option strikes trade sparsely, so their last-traded LTP can sit
+    /// unchanged for tens of seconds while the live bid/ask keeps moving; marking
+    /// the displayed LTP/PnL to this midpoint lets open positions track the
+    /// market between trades. Returns `None` when depth is absent (cold feed /
+    /// unsubscribed leg), so the caller falls back to last-traded LTP.
+    fn quote_mid(&self, sec_id: i64, exch: &str) -> Option<f64> {
+        let key = crate::market::quote_key(sec_id, exch);
+        let q = self.dhan.market.quotes.lock().ok()?;
+        let v = q.get(&key)?;
+        let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if bid > 0.0 && ask > 0.0 && ask >= bid {
+            Some((bid + ask) / 2.0)
+        } else {
+            None
+        }
     }
 
     /// Whether this engine books Dhan broker charges against realized P&L.
@@ -6294,6 +6310,55 @@ impl RealtimeState {
                 })
                 .unwrap_or_default();
             if !open.is_empty() {
+                // Fast freshness: the websocket pushes option depth only every few
+                // seconds on thin strikes (MCX commodities especially), so a
+                // cache-only mark makes the executed-trade LTP/PnL jump in fits
+                // and starts. Poll Dhan's quote REST for the open legs on a short
+                // cadence and fold the fresh LTP + bid/ask into the shared cache;
+                // `fetch_rest_quotes` reuses rows younger than ~2s, so a
+                // fast-ticking leg never spends the data slot and only a stale
+                // (sparse) one is re-quoted. The mid-based snapshot mark below then
+                // updates every second like a live terminal. Skipped while the
+                // operator is using the data slot, so chart/option-chain clicks
+                // keep priority.
+                let now = now_ms();
+                if now - self.last_ltp.load(Ordering::Relaxed) >= 1200 && !self.dhan.user_active() {
+                    self.last_ltp.store(now, Ordering::Relaxed);
+                    let jobs: Vec<(i64, String)> = open
+                        .iter()
+                        .filter(|(sid, exch)| *sid > 0 && !exch.is_empty())
+                        .cloned()
+                        .collect();
+                    if !jobs.is_empty() && self.dhan.is_connected().await {
+                        self.dhan.dhan_throttle().await;
+                        if let Some(rows) = self.dhan.fetch_rest_quotes(&jobs).await {
+                            for (k, mut v) in rows {
+                                // A REST row omits a depth side when it is zero;
+                                // never let that erase a good cached bid/ask the
+                                // mid mark relies on. Carry the old side forward.
+                                if v.get("bid").is_none() || v.get("ask").is_none() {
+                                    let old = self
+                                        .dhan
+                                        .market
+                                        .quotes
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.get(&k).cloned());
+                                    if let Some(old) = old {
+                                        for side in ["bid", "ask"] {
+                                            if v.get(side).is_none() {
+                                                if let Some(x) = old.get(side) {
+                                                    v[side] = x.clone();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                self.dhan.market.set_quote(k, v);
+                            }
+                        }
+                    }
+                }
                 let marks: Vec<(i64, f64)> = {
                     match self.dhan.market.quotes.lock() {
                         Ok(q) => open
@@ -10492,71 +10557,41 @@ impl RealtimeState {
             }
             if want_premium {
                 let side = self.desired_option_side(&settings, &strat);
-                if self.no_premium_cached(strat.security_id, &side) {
-                    // A recent resolve failed for this underlying + side. Skip the
-                    // whole resolution instead of re-walking the option chain on
-                    // every 100ms tick; the cache lapses on its own. The blocker is
-                    // still refreshed so the panel keeps naming the live reason.
-                    if run_mode == "premium" {
-                        self.note_blocker(
-                            "warn",
-                            "no-premium",
-                            &strat.name,
-                            &format!("{} - no {side} option contracts available (premium leg missing, retrying in {})", strat.name, (NO_PREMIUM_CACHE_MS / 1000)),
-                        );
-                        continue;
-                    }
-                } else {
+                {
+                    // No 90s "no premium" negative cache: every pass re-resolves
+                    // and re-fetches the premium so a transient miss can never black
+                    // out a whole side. A cold ladder simply retries next pass.
                     let (pairs, resolved_legs, spot_ready) = self.premium_candles_all(&strat, &settings).await;
                     if pairs.is_empty() {
-                        // A resolved contract with no candles yet is WARMING, not
-                        // "no premium". Caching that as a 90s failure used to skip
-                        // the whole resolution (and the execution leg) even though
-                        // the strike existed, which is why entries stalled for long
-                        // stretches whenever the ATM ladder rotated to a
-                        // freshly-subscribed strike.
-                        let warming = spot_ready && resolved_legs > 0;
-                        if warming {
-                            self.clear_no_premium(strat.security_id, &side);
+                        // A resolved contract whose candles are still seeding is
+                        // WARMING, not "no premium" - it becomes tradable within the
+                        // next pass once the seed lands. A genuinely unresolvable
+                        // leg is a soft note that is retried next pass, never cached.
+                        let _ = (resolved_legs, spot_ready);
+                        let why = if spot_ready && resolved_legs > 0 {
+                            format!("{side} premium chart warming (contract seeding)")
                         } else {
-                            self.mark_no_premium(strat.security_id, &side);
-                        }
-                        let why = if warming {
-                            format!("{side} premium chart warming (contracts resolved, candles not ready yet)")
-                        } else {
-                            format!("{side} option leg missing")
+                            format!("{side} option leg resolving (chain not ready)")
                         };
                         if run_mode == "premium" {
                             self.note_blocker(
-                                "warn",
+                                "info",
                                 "no-premium",
                                 &strat.name,
                                 &format!("{} - {}", strat.name, why),
                             );
-                            self.log_throttled(
-                                &format!("skip-premium:{}:{side}", strat.id),
-                                60_000,
-                                "warn",
-                                &format!("Premium unavailable for {} - skipping ({})", strat.name, why),
-                            );
+                            // Hold (do not skip permanently): retry next pass.
                             continue;
                         }
                         if run_mode == "both" {
                             self.note_blocker(
-                                "warn",
+                                "info",
                                 "no-premium",
                                 &strat.name,
                                 &format!("{} - dual run needs spot + premium, {}", strat.name, why),
                             );
-                            self.log_throttled(
-                                &format!("skip-both:{}:{side}", strat.id),
-                                60_000,
-                                "warn",
-                                &format!("Premium unavailable for {} - skipping (dual run: {})", strat.name, why),
-                            );
                         }
                     } else {
-                        self.clear_no_premium(strat.security_id, &side);
                         premium_strikes = pairs;
                     }
                 }
@@ -10967,29 +11002,19 @@ impl RealtimeState {
                 // Resolve the execution contracts from the operator's strike
                 // preferences (ATM / ITM / OTM / strike mode + Number of Strikes).
                 let side = self.desired_option_side(&settings, &strat);
-                let legs = if self.no_premium_cached(strat.security_id, &side) {
-                    Vec::new()
-                } else {
-                    let legs = self.resolve_option_strategies(&strat, spot, &settings, false, false);
-                    if legs.is_empty() {
-                        self.mark_no_premium(strat.security_id, &side);
-                    } else {
-                        self.clear_no_premium(strat.security_id, &side);
-                    }
-                    legs
-                };
+                // No negative cache: re-resolve every time so a strike that is now
+                // resolvable (chain/sid just refreshed) is picked immediately.
+                let legs = self.resolve_option_strategies(&strat, spot, &settings, false, false);
                 if legs.is_empty() {
+                    // Chain not ready / contract not resolvable THIS instant. Hold
+                    // and retry on the next scan - never a hard skip, never a
+                    // condition-log error. The premium is fetched as soon as the
+                    // chain supplies a concrete contract.
                     self.note_blocker(
-                        "warn",
+                        "info",
                         "no-premium",
                         &strat.name,
-                        &format!("{} - no {side} option premium resolved for execution (strike/expiry unavailable or all strikes red)", strat.name),
-                    );
-                    self.log_throttled(
-                        &format!("no-premium:{}:{side}", strat.id),
-                        60_000,
-                        "warn",
-                        &format!("No {side} option premium for {} - skipping execution", strat.name),
+                        &format!("{} - {side} execution contract still resolving from the option chain", strat.name),
                     );
                     continue;
                 }
@@ -11557,7 +11582,6 @@ impl RealtimeState {
                 target_min_confidence,
                 net_tp_on,
                 net_tp_min,
-                net_tp_giveback_pct,
                 slip_bps,
                 spread,
                 net_deduct_charges,
@@ -11606,7 +11630,6 @@ impl RealtimeState {
                     d.settings.target_min_confidence,
                     d.settings.net_tp_on,
                     d.settings.net_tp_min,
-                    d.settings.net_tp_giveback_pct,
                     d.settings.paper_slippage_bps,
                     PaperSpread::from(&d.settings),
                     // Charges are a real cost on every engine: real Dhan trades
@@ -11967,8 +11990,7 @@ impl RealtimeState {
                     }
                 }
             };
-            let net_tp_floor = net_tp_floor(net_peak, net_tp_min, net_tp_giveback_pct);
-            let hit_net_tp = net_tp_on && net_tp_floor.map(|f| net_now < f).unwrap_or(false);
+            let hit_net_tp = net_tp_on && net_tp_hit(net_now, net_tp_min);
             let reason = if hit_tp {
                 "TARGET"
             } else if hit_trend_target {
@@ -13784,10 +13806,16 @@ impl RealtimeState {
         let c = self
             .live_candles(res.security_id, &res.exchange_segment, &res.instrument, &res.timeframe)
             .await
-            .ok()?;
-        if c.len() < 3 {
-            return None;
-        }
+            .ok();
+        // Seed the exact series on first sight, then fall back to a synthetic
+        // premium series built from the live/REST/close price when the tick-built
+        // chart is not ready yet. A brand-new strike is therefore tradable on its
+        // very first appearance instead of being dropped for lacking bars.
+        self.request_candle_seed(res.security_id, &res.exchange_segment, &res.instrument, &res.timeframe);
+        let c = match c {
+            Some(c) if c.len() >= 3 => c,
+            _ => self.synthetic_premium_series(&res).await?,
+        };
         Some((res, c))
     }
 
@@ -13810,13 +13838,32 @@ impl RealtimeState {
             .resolve_spot_ltp(spot_sid, &spot_seg, &strat.timeframe)
             .await;
         if spot <= 0.0 {
-            return (Vec::new(), 0, false);
+            // Spot cold: still resolve + subscribe a concrete contract so the
+            // paper leg is warming for the next pass instead of going fully cold.
+            // Reported as "warming", never as a hard "missing" skip.
+            let legs = match underlying_strategy(strat) {
+                Some(u) => self.resolve_option_strategies(&u, 0.0, settings, false, false),
+                None => Vec::new(),
+            };
+            if self.paper {
+                let subs: Vec<(i64, String)> = legs
+                    .iter()
+                    .map(|l| (l.security_id, l.exchange_segment.clone()))
+                    .collect();
+                if !subs.is_empty() {
+                    self.dhan.subscribe_options(&subs).await;
+                }
+            }
+            return (Vec::new(), legs.len(), false);
         }
         let legs = match underlying_strategy(strat) {
             Some(u) => self.resolve_option_strategies(&u, spot, settings, false, false),
             None => self.resolve_option_strategies(strat, spot, settings, false, false),
         };
         let resolved = legs.len();
+        // Subscribe EVERY resolved paper leg so its premium ticks arrive over the
+        // websocket from the first scan (push-based pre-warm), removing the
+        // "warming / <3 candles" wait.
         if self.paper {
             let subs: Vec<(i64, String)> = legs
                 .iter()
@@ -13828,12 +13875,21 @@ impl RealtimeState {
         }
         let mut out: Vec<(Strategy, Vec<Candle>)> = Vec::with_capacity(legs.len());
         for leg in legs {
+            // Ask for a background REST seed of this exact series on first sight so
+            // the premium chart is never empty just because the contract is new.
+            self.request_candle_seed(leg.security_id, &leg.exchange_segment, &leg.instrument, &leg.timeframe);
             let c = match self
                 .live_candles(leg.security_id, &leg.exchange_segment, &leg.instrument, &leg.timeframe)
                 .await
             {
                 Ok(c) if c.len() >= 3 => c,
-                _ => continue,
+                // Fewer than 3 tick-built bars (a brand-new strike): do NOT drop
+                // the leg. Synthesise a minimal series from the live/REST/close
+                // premium so the leg is tradable immediately.
+                _ => match self.synthetic_premium_series(&leg).await {
+                    Some(c) => c,
+                    None => continue,
+                },
             };
             out.push((leg, c));
         }
@@ -13841,6 +13897,44 @@ impl RealtimeState {
             self.record_strat_leg(&strat.id, "run", first);
         }
         (out, resolved, true)
+    }
+
+    /// Build a minimal (>= 3 bar) premium series for a freshly resolved leg whose
+    /// tick-built candle series is not ready yet. It uses the live premium (cache,
+    /// then REST LTP, then last known close) as the forming/last bar and stamps
+    /// two flat prior bars from the same price, so the indicator gate has a series
+    /// to read on the strike's very first appearance (no multi-candle warm-up).
+    /// Returns `None` only when there is genuinely no premium price at all.
+    async fn synthetic_premium_series(&self, leg: &Strategy) -> Option<Vec<Candle>> {
+        let mut px = {
+            let key = crate::market::quote_key(leg.security_id, &leg.exchange_segment);
+            self.dhan
+                .market
+                .quotes
+                .lock()
+                .ok()
+                .and_then(|q| q.get(&key).and_then(|v| v.get("ltp").and_then(|x| x.as_f64())))
+                .unwrap_or(0.0)
+        };
+        if px <= 0.0 && self.dhan.is_connected().await && !self.dhan.rate_limited() {
+            if let Ok(v) = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.fetch_ltp(leg.security_id, &leg.exchange_segment),
+            )
+            .await
+            {
+                px = v;
+            }
+        }
+        if px <= 0.0 {
+            px = self.last_series_close(leg.security_id, &leg.exchange_segment, &leg.timeframe);
+        }
+        if px <= 0.0 {
+            return None;
+        }
+        let now = crate::market::now_secs();
+        let tick = Candle { time: now, open: px, high: px, low: px, close: px, volume: 0.0 };
+        Some(vec![tick.clone(), tick.clone(), tick])
     }
 
     /// Single-instrument LTP straight from Dhan's `/marketfeed/ltp`.
@@ -14092,6 +14186,30 @@ impl RealtimeState {
         let me = self.clone();
         let id = id.to_string();
         let strat = strat.clone();
+        // Warm the premium DURING the delay window (concurrently with the sleep)
+        // so the fill at the deadline can use a cached price instead of blocking
+        // on the feed's first tick or a REST round-trip after the delay is over.
+        {
+            let warm = me.clone();
+            let sid = strat.security_id;
+            let ex = strat.exchange_segment.clone();
+            tokio::spawn(async move {
+                if sid > 0 && warm.ltp_of(sid, &ex) <= 0.0 && warm.dhan.is_connected().await {
+                    if let Ok(v) = tokio::time::timeout(
+                        Duration::from_millis(900),
+                        warm.fetch_ltp(sid, &ex),
+                    )
+                    .await
+                    {
+                        if v > 0.0 {
+                            if let Ok(mut m) = warm.ltp.lock() {
+                                m.insert(sid, v);
+                            }
+                        }
+                    }
+                }
+            });
+        }
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms.max(0.0) as u64)).await;
             let ready = me
@@ -14141,7 +14259,26 @@ impl RealtimeState {
                     );
                     return;
                 }
-                let entry_result = me.open_entry(&strat, true, Some(id.as_str())).await;
+                // Hard deadline: if a price is already cached when the configured
+                // delay elapses, fill immediately on it - never wait and turn a
+                // 200ms delay into 1.4s. If the premium still is not available at
+                // the deadline, fall back to the normal (bounded) resolution so the
+                // trade is NOT silently dropped (dropping it here consumes the
+                // once-per-bar signal and stops trading for the whole bar).
+                let mut deadline_px = me.ltp_of(strat.security_id, &strat.exchange_segment);
+                if deadline_px <= 0.0 {
+                    deadline_px = me.last_series_close(
+                        strat.security_id,
+                        &strat.exchange_segment,
+                        &strat.timeframe,
+                    );
+                }
+                let entry_result = if deadline_px > 0.0 {
+                    me.open_entry_inner(&strat, true, Some(id.as_str()), Some(deadline_px))
+                        .await
+                } else {
+                    me.open_entry(&strat, true, Some(id.as_str())).await
+                };
                 if !me.paper {
                     me.dhan.kick_positions();
                 }
@@ -14314,66 +14451,6 @@ impl RealtimeState {
             });
         }
         None
-    }
-
-    /// "Premium chart double confirmation" fill-edge gate.
-    ///
-    /// The signal is read on the SPOT chart (run mode spot / both), but the order
-    /// executes on the option PREMIUM. This gate re-reads the traded contract's
-    /// OWN premium chart at the execution instant and blocks the entry unless the
-    /// premium is actually rising: the live FORMING premium candle is green
-    /// (`close > open`) AND above the previous candle's close. Using the forming
-    /// bar (not the last closed one) confirms a premium that lags the spot as
-    /// soon as it ticks up, instead of one full candle late.
-    ///
-    /// Fail-open: a non-option / non-concrete leg, or a premium series that is
-    /// not warm / unavailable, is allowed through so this gate can never
-    /// hard-block trading on missing data. Manual orders and premium-run legs
-    /// (already premium-gated) are untouched. Returns `Some(reason)` to skip.
-    async fn premium_confirm_skip(&self, settings: &Settings, strat: &Strategy) -> Option<String> {
-        if !settings.premium_confirm_on || strat.manual {
-            return None;
-        }
-        // No premium chart to read unless the entry is a resolved option contract
-        // and the signal ran on spot - the exact spot-vs-premium divergence case.
-        if !is_concrete_option_contract(strat) {
-            return None;
-        }
-        let run_mode = run_mode_of(strat, settings);
-        if run_mode != "spot" && run_mode != "both" {
-            return None;
-        }
-        let tf = engine_tf(settings, strat);
-        let candles = match self
-            .live_candles(strat.security_id, &strat.exchange_segment, &strat.instrument, &tf)
-            .await
-        {
-            Ok(c) => c,
-            // Series unavailable: fail open, never block on missing premium data.
-            Err(_) => return None,
-        };
-        let Some(cur) = candles.last() else {
-            // No premium bar at all yet: fail open.
-            return None;
-        };
-        // Rising premium = the live FORMING candle is green AND (when a previous
-        // candle exists) its close is above that previous close. A single warm
-        // forming bar is enough to judge "green" so the gate engages from the
-        // very first premium tick instead of waiting for a second candle.
-        let green = cur.close > cur.open;
-        let above_prev = candles
-            .len()
-            .checked_sub(2)
-            .and_then(|i| candles.get(i))
-            .map(|p| cur.close > p.close)
-            .unwrap_or(true);
-        if green && above_prev {
-            return None;
-        }
-        Some(format!(
-            "premium not rising (forming {:.2} vs open {:.2})",
-            cur.close, cur.open
-        ))
     }
 
     /// "Trend check before entry": after the indicator-filter condition is met,
@@ -14576,6 +14653,13 @@ impl RealtimeState {
     /// removed by the origin id - otherwise the ENTRY TIMING DIAGNOSTICS row is
     /// never produced. `None` (manual orders) falls back to the leg's own id.
     async fn open_entry(&self, strat: &Strategy, guard_duplicates: bool, origin_id: Option<&str>) -> Result<(), String> {
+        self.open_entry_inner(strat, guard_duplicates, origin_id, None).await
+    }
+
+    /// Same as [`open_entry`] but a delayed paper fill may pass a price captured
+    /// at the delay deadline so the fill never blocks on the feed's first tick or
+    /// a REST round-trip after the configured delay has already elapsed.
+    async fn open_entry_inner(&self, strat: &Strategy, guard_duplicates: bool, origin_id: Option<&str>, preset_px: Option<f64>) -> Result<(), String> {
         let (settings, method, auto_lots, cfg, route_map) = {
             let Some(d) = self.doc() else { return Err("state lock".into()) };
             (
@@ -14690,7 +14774,12 @@ impl RealtimeState {
 
         let mut strat = strat.clone();
         let mut exch = if strat.exchange_segment.is_empty() { "NSE_FNO".to_string() } else { strat.exchange_segment.clone() };
-        let mut ltp = self.ltp_of(strat.security_id, &exch);
+        // A price captured at the delay deadline lets a delayed paper fill book at
+        // exactly that instant. Ignore it for index/spot legs, which are resolved
+        // to an option contract below and must not treat the spot as a premium.
+        let is_index_leg = strat.instrument.eq_ignore_ascii_case("INDEX") || exch.eq_ignore_ascii_case("IDX_I");
+        let preset = if is_index_leg { None } else { preset_px.filter(|p| *p > 0.0) };
+        let mut ltp = preset.unwrap_or_else(|| self.ltp_of(strat.security_id, &exch));
         if ltp <= 0.0 && self.paper {
             // Paper fills prefer the live websocket tick, but a partial / stalled
             // feed (subscription limit, wedged socket, mid-reconnect) must never
@@ -14873,12 +14962,6 @@ impl RealtimeState {
             if let Some(reason) = self.entry_trend_check_skip(&settings, &strat).await {
                 return Err(format!("trend check: {reason}"));
             }
-            // Execution-instant premium-chart double confirmation: the signal ran
-            // on the spot chart, the order executes on the option premium - so
-            // require the traded contract's premium to be rising here too.
-            if let Some(reason) = self.premium_confirm_skip(&settings, &strat).await {
-                return Err(format!("premium confirm: {reason}"));
-            }
         }
         // Execution-instant Indicator-filter re-check: the scan's gate ran on the
         // forming bar, but the paper execution delay and the option-feed LTP
@@ -15022,15 +15105,22 @@ impl RealtimeState {
         let side = if strat.side.eq_ignore_ascii_case("SELL") { "SELL" } else { "BUY" };
         let underlying = underlying_of(&strat.trading_symbol, &exch);
         let is_buy_entry = side.eq_ignore_ascii_case("BUY");
-        // Reference price the RISK LEVELS are attached to. In paper mode the
-        // booked fill already crosses half the bid/ask spread and then pays
-        // slippage, so the entry reference must be that fill - not the mid LTP.
-        // Anchoring SL/TP to the mid charged the entry-side cost a second time
-        // against every target and made a "TP hit" book a loss whenever the
-        // spread was ON (all trades red). Live mode keeps the mid LTP because
-        // the real fill is not known before the order is sent.
+        // Paper entries price off the LIVE bid/ask midpoint, never the
+        // last-traded LTP. An option's last print can sit outside the current
+        // bid/ask for tens of seconds (sparse trades), so filling at that stale
+        // print bakes in a phantom entry-side loss against the mid the PnL is
+        // marked with. Pricing the fill at the mid (falling back to last-traded
+        // only when depth is absent) keeps the booked entry, the displayed LTP
+        // and the PnL on one consistent basis. The bid/ask spread is still
+        // charged once, at exit (`paper_exec_fill`); only slippage hits entry.
+        let entry_mark = self
+            .quote_mid(strat.security_id, &exch)
+            .filter(|m| *m > 0.0)
+            .unwrap_or(ltp);
+        // Live mode keeps the mid LTP because the real fill is not known before
+        // the order is sent.
         let exec_ref = if self.paper {
-            paper_entry_fill(ltp, is_buy_entry, &settings)
+            paper_entry_fill(entry_mark, is_buy_entry, &settings)
         } else {
             ltp
         };
@@ -22501,7 +22591,24 @@ fn snap_of(rt: &RealtimeState) -> Value {
     // below while the lock is already held.
     let real_available = if rt.paper { 0.0 } else { rt.available_funds().unwrap_or(0.0) };
     let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
-    let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
+    let mut ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
+    // The `ltp` sid-map is only refreshed on the main engine loop, so a long
+    // scanner pass (or any REST await on that loop) makes it trail the live
+    // tick. Overlay the tick-native, segment-keyed quote cache for every open
+    // position so the executed-trade LTP / PnL shown here is always as fresh as
+    // the websocket, never a scan cycle behind. `ltp_of` reads the same cache
+    // `manage_positions` marks the ledger with, and is segment-correct (a bare
+    // sid can collide between an index and a stock).
+    for p in &d.positions {
+        let sid = ji(p, "securityId");
+        if sid <= 0 {
+            continue;
+        }
+        let live = rt.ltp_of(sid, &js(p, "exchangeSegment"));
+        if live > 0.0 {
+            ltp_map.insert(sid, live);
+        }
+    }
     let positions: Vec<Value> = d
         .positions
         .iter()
@@ -22510,8 +22617,16 @@ fn snap_of(rt: &RealtimeState) -> Value {
             let entry = jf(p, "fillPrice").max(jf(p, "entry"));
             let qty = ji(p, "qty");
             let is_buy = js(p, "side") == "BUY";
-            let ltp = ltp_map.get(&sid).copied().filter(|v| *v > 0.0).unwrap_or_else(|| jf(p, "ltp"));
-            let ltp = if ltp > 0.0 { ltp } else { entry };
+            let last = ltp_map.get(&sid).copied().filter(|v| *v > 0.0).unwrap_or_else(|| jf(p, "ltp"));
+            let last = if last > 0.0 { last } else { entry };
+            // Mark the DISPLAYED LTP/PnL to the live bid/ask midpoint so the
+            // executed-trade row keeps moving between an option's sparse trades.
+            // Exit triggers (SL/TP/trailing) still read `ltp_of` (last-traded) so
+            // this display mark never changes when a stop actually fires.
+            let ltp = rt
+                .quote_mid(sid, &js(p, "exchangeSegment"))
+                .filter(|m| *m > 0.0)
+                .unwrap_or(last);
             let pnl = if is_buy { (ltp - entry) * qty as f64 } else { (entry - ltp) * qty as f64 };
             let mut v = p.clone();
             v["ltp"] = json!(round2(ltp));
@@ -25872,6 +25987,62 @@ mod gate_tests {
     }
 
     #[tokio::test]
+    async fn delayed_entry_uses_the_deadline_preset_price_without_waiting() {
+        // A delayed paper fill must book at the price captured when the configured
+        // delay elapsed, never block on a feed tick or REST warm-up. With NO quote
+        // cached and no live Dhan session, a normal open_entry would fail ("Dhan
+        // not connected") - a preset price must still book instantly.
+        let market = crate::market::MarketState::new();
+        let dhan = crate::broker::DhanState::new(market);
+        let rt = RealtimeState::new_paper3(dhan);
+        let _allot_guard = crate::shared_margin::TEST_ALLOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::shared_margin::set_total_for_test("paper", 5_000_000.0);
+        crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
+        let strat = Strategy {
+            id: "scan:777001:CE".into(),
+            name: "DELAYLEG".into(),
+            category: "BULLISH".into(),
+            timeframe: "5m".into(),
+            security_id: 777_001,
+            exchange_segment: "NSE_EQ".into(),
+            instrument: "EQUITY".into(),
+            trading_symbol: "DELAYLEG".into(),
+            side: "BUY".into(),
+            synthetic: false,
+            lot: 1.0,
+            ..Default::default()
+        };
+        if let Some(mut d) = rt.doc() {
+            d.positions.clear();
+            d.entry_timing.clear();
+            d.settings.paper_reject_pct = 0.0;
+            d.settings.spot_candle_gate = false;
+        }
+        // Precondition: the feed has no cached price for this leg.
+        assert!(
+            rt.ltp_of(777_001, "NSE_EQ") <= 0.0,
+            "precondition: no cached price"
+        );
+        let t0 = now_ms();
+        let res = rt.open_entry_inner(&strat, true, None, Some(100.0)).await;
+        let elapsed = now_ms() - t0;
+        assert!(res.is_ok(), "preset-price delayed fill should book: {res:?}");
+        assert!(
+            elapsed < 1000,
+            "must not block on the feed/REST after the deadline (took {elapsed}ms)"
+        );
+        let d = rt.doc().unwrap();
+        assert_eq!(d.positions.len(), 1, "one simulated position opened");
+        let entry = d.positions[0]["entry"].as_f64().unwrap_or(0.0);
+        assert!(entry >= 99.99, "fill uses the preset price (got {entry})");
+        drop(d);
+        crate::shared_margin::clear_allot_for_test("paper3");
+        crate::shared_margin::set_total_for_test("paper", 0.0);
+    }
+
+    #[tokio::test]
     async fn one_side_guard_detects_the_opposite_leg_of_the_same_underlying() {
         let market = crate::market::MarketState::new();
         let dhan = crate::broker::DhanState::new(market);
@@ -28452,26 +28623,23 @@ mod gate_tests {
     }
 
     #[test]
-    fn net_tp_arms_only_after_the_rupee_floor_and_gives_back_25_pct() {
-        // Below the floor: never armed, even if the profit is falling.
-        assert_eq!(net_tp_floor(499.0, 500.0, 0.0), None);
-        // Peak crossed the floor: 25% give-back by default.
-        assert_eq!(net_tp_floor(4000.0, 500.0, 0.0), Some(3000.0));
-        // A custom give-back is honoured.
-        assert_eq!(net_tp_floor(4000.0, 500.0, 10.0), Some(3600.0));
-        // The floor is clamped to the minimum, so a small peak never exits below it.
-        assert_eq!(net_tp_floor(600.0, 500.0, 25.0), Some(500.0));
-        // Nonsense give-back values fall back to 25%.
-        assert_eq!(net_tp_floor(4000.0, 500.0, 150.0), Some(3000.0));
+    fn net_tp_books_exactly_at_the_rupee_target() {
+        // Off / zero target: never fires.
+        assert!(!net_tp_hit(10_000.0, 0.0));
+        // Below the target: hold.
+        assert!(!net_tp_hit(499.0, 500.0));
+        // At or above the target: book immediately - no give-back trailing.
+        assert!(net_tp_hit(500.0, 500.0));
+        assert!(net_tp_hit(600.0, 500.0));
     }
 
     #[test]
-    fn net_tp_hit_triggers_only_on_a_drop_through_the_floor() {
-        let floor = net_tp_floor(4000.0, 500.0, 0.0).unwrap();
-        let exits = |net_now: f64| net_now < floor;
-        assert!(!exits(3001.0), "still above the 25% give-back floor");
-        assert!(!exits(3500.0), "a shallow dip must hold");
-        assert!(exits(2999.0), "a break below the floor must exit");
+    fn net_tp_does_not_wait_for_a_higher_peak_then_give_back() {
+        // The old bug: set 300, let it run to 600, then exit at 600 - 50% = 300.
+        // The hard target fires the first time net profit touches 300, so the
+        // trade never rides up to 600 at all.
+        assert!(!net_tp_hit(299.0, 300.0));
+        assert!(net_tp_hit(300.0, 300.0), "must book at the set target");
     }
 
     #[test]

@@ -47,15 +47,15 @@
       <input type="number" id="sTrailPct" min="0" max="95" step="1" placeholder="25">
     </div>
     <label class="eq-check" title="ON hone par profit peak ke hisaab se trailing stop lagega (fixed Stop ke upar, jo bhi tight ho wo chalega)."><input type="checkbox" id="sTrailOn"> Percentage trailing stop</label>
-    <div class="eq-field" title="Net Take-Profit arms only after net profit (after delivery charges) crosses this rupee amount. 0 = band.">
-      <label>Net TP min (Rs)</label>
+    <div class="eq-field" title="Net Take-Profit (hard target): book the position the moment net profit (after delivery charges) reaches this rupee amount. It exits exactly on the target, never rides past it to give back. 0 = band.">
+      <label>Net TP target (Rs)</label>
       <input type="number" id="sNetTpMin" min="0" step="100" placeholder="0">
     </div>
-    <div class="eq-field" title="Peak net profit ka kitna % wapas jaane par exit ho. Default 25%.">
+    <div class="eq-field" style="display:none" title="Deprecated: Net TP ab hard target hai, give-back use nahi hota.">
       <label>Net TP give-back %</label>
       <input type="number" id="sNetTpGb" min="0" max="99" step="1" placeholder="25">
     </div>
-    <label class="eq-check" title="Net profit (delivery charges ke baad) ka peak track karke, peak se give-back % girawat par position exit kar dega."><input type="checkbox" id="sNetTpOn"> Net Take-Profit (give-back)</label>
+    <label class="eq-check" title="Net profit (delivery charges ke baad) set target ko touch karte hi position book ho jayegi - target se upar ride karke give-back nahi hota."><input type="checkbox" id="sNetTpOn"> Net Take-Profit (hard target)</label>
     <label class="eq-check" title="ON hone par har din diye gaye time par SAARE open positions square off ho jaayenge (jo us din khareede gaye hain wo chhod kar - CNC delivery same day sellable nahi hoti). Exit hote hi margin free hoga aur engine usi cycle me sabse zyada expected-return wale stocks kharid lega. Purane stocks dobara buy ho sakte hain."><input type="checkbox" id="sDailyExitOn"> Daily square-off all positions</label>
     <div class="eq-field" title="IST time (HH:MM). Is time ke baad pehle hi cycle me square-off chalega - din me sirf ek baar. NSE session 09:15-15:30 ke andar rakhein.">
       <label>Daily exit time (IST)</label>
