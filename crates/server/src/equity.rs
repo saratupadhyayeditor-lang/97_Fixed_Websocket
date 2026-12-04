@@ -2390,6 +2390,132 @@ fn buy_call(
     })
 }
 
+/// Short-horizon TRADING plan derived from current price action only. The
+/// research `total`/`buy_call` answers "is this a good 12-month investment?" -
+/// that is the wrong question for a book that opens today and exits on a
+/// 2-10 day ATR target/stop. This scores the actual trade setup (trend
+/// structure, momentum, a non-overbought pullback/breakout entry, volume &
+/// delivery confirmation) and yields a near-term target/stop whose reward:risk
+/// and EV are measured on the trade's own horizon, not on a 12-month forecast.
+///
+/// Returns `(trade_score 0..100, trade_plan object)`. Fundamentals do NOT drive
+/// the score here; they are used by the engine only as a pass/fail quality
+/// filter, so a strong short-term setup is ranked by what actually moves it in
+/// the next few sessions.
+fn trade_plan(t: &Value, total: f64, price: f64) -> (f64, Value) {
+    let g = |k: &str| t.get(k).and_then(|x| x.as_f64());
+    let last = if price > 0.0 { price } else { g("price").unwrap_or(0.0) };
+    let e20 = g("ema20").unwrap_or(0.0);
+    let e50 = g("ema50").unwrap_or(0.0);
+    let e200 = g("ema200").unwrap_or(0.0);
+    let rsi14 = g("rsi").unwrap_or(50.0);
+    let atr_pct = g("atrPct").unwrap_or(0.0);
+    let ret1m = g("ret1m").unwrap_or(0.0);
+    let ret3m = g("ret3m").unwrap_or(0.0);
+    let rs6 = g("rs6m").unwrap_or(0.0);
+    let vol_ratio = g("volRatio").unwrap_or(1.0);
+    let from_high = g("fromHighPct").unwrap_or(-50.0);
+    let deliv = g("deliveryPct").unwrap_or(0.0);
+    let breakout = t.get("breakout20").and_then(|x| x.as_bool()).unwrap_or(false);
+    let base = t.get("base").cloned().unwrap_or_else(|| json!({}));
+    let base_breakout = base.get("breakout26w").and_then(|x| x.as_bool()).unwrap_or(false);
+    let stage2 = base.get("stage2").and_then(|x| x.as_bool()).unwrap_or(false);
+    let updown = base.get("updownVol").and_then(|x| x.as_f64()).unwrap_or(1.0);
+
+    // --- Trend structure (the backbone of a swing setup) ---
+    let mut score = 0.0;
+    score += if e20 > 0.0 && last > e20 { 12.0 } else { 0.0 };
+    score += if e50 > 0.0 && last > e50 { 10.0 } else { 0.0 };
+    score += if e20 > 0.0 && e50 > 0.0 && e20 > e50 { 10.0 } else { 0.0 };
+    score += if e200 > 0.0 && e50 > e200 { 8.0 } else { 0.0 };
+    // Momentum that is still constructive, not exhausted.
+    score += scale(ret1m, -8.0, 15.0, 8.0);
+    score += scale(ret3m, -10.0, 30.0, 7.0);
+    score += scale(rs6, -10.0, 25.0, 8.0);
+    // Entry quality: a pullback near the rising EMA20/50 is better than a
+    // vertical extension; near a breakout of the 52w high is also good.
+    let ext = if e20 > 0.0 { (last / e20 - 1.0) * 100.0 } else { 0.0 };
+    score += if (-2.0..=6.0).contains(&ext) { 8.0 } else if ext > 12.0 { 1.0 } else { 4.0 };
+    score += scale(from_high, -20.0, 0.0, 5.0);
+    // Volume / delivery confirmation.
+    score += if breakout || base_breakout { 8.0 } else { 0.0 };
+    score += scale(vol_ratio, 0.9, 1.8, 6.0);
+    score += scale(deliv, 30.0, 60.0, 5.0);
+    score += if stage2 { 4.0 } else { 0.0 };
+    score += scale(updown, 1.0, 1.8, 3.0);
+    // RSI: reward the sweet spot, penalise overbought (mean-reversion risk) and
+    // deeply oversold (falling knife). This is the key "don't buy extended" gate.
+    score += if (45.0..=68.0).contains(&rsi14) {
+        8.0
+    } else if rsi14 > 78.0 {
+        0.0
+    } else if rsi14 < 35.0 {
+        1.0
+    } else {
+        5.0
+    };
+    // A little weight from the long-term quality of the name, but small: this is
+    // a trade, not an investment thesis.
+    score += scale(total, 40.0, 85.0, 5.0);
+    let score = score.clamp(0.0, 100.0);
+
+    // --- Near-term target/stop on the trade's own horizon ---
+    // Stop ~2x daily ATR (min 4%, max 12%). Target ~2.2R so the plan only passes
+    // when the reward genuinely pays for the risk after costs.
+    let stop_dist_pct = if atr_pct > 0.0 {
+        (atr_pct * 2.0).clamp(4.0, 12.0)
+    } else {
+        7.0
+    };
+    let edge_mult = if score >= 70.0 {
+        2.6
+    } else if score >= 60.0 {
+        2.2
+    } else {
+        1.8
+    };
+    let target_dist_pct = (stop_dist_pct * edge_mult).min(30.0);
+    let stop = if last > 0.0 { last * (1.0 - stop_dist_pct / 100.0) } else { 0.0 };
+    let target = if last > 0.0 { last * (1.0 + target_dist_pct / 100.0) } else { 0.0 };
+    let rr = if stop_dist_pct > 0.0 { target_dist_pct / stop_dist_pct } else { 0.0 };
+    // Trade EV in R: probability proxy is the trade score itself (a relative
+    // ranking of setup quality), so EV = p*rr - (1-p). Only positive-EV plans
+    // are worth an entry.
+    let p = (score / 100.0).clamp(0.02, 0.98);
+    let ev = p * rr - (1.0 - p);
+
+    let plan = json!({
+        "score": nv(Some(score)),
+        "target": nv(Some(round2(target))),
+        "stop": nv(Some(round2(stop))),
+        "riskPct": nv(Some(round2(stop_dist_pct))),
+        "rewardPct": nv(Some(round2(target_dist_pct))),
+        "rr": nv(Some(round2(rr))),
+        "evR": nv(Some(round2(ev))),
+        "horizonDays": 7,
+        "entryOk": score >= 60.0 && rr >= 1.6 && ev > 0.0,
+    });
+    (score, plan)
+}
+
+/// Trade-plan expected value in R, used to rank BOTH the research cache's
+/// engine rows and the auto-push list. Falls back to the long-term
+/// `row_expected_return` only when a row predates the trade plan.
+pub fn row_trade_ev(row: &Value) -> f64 {
+    row.get("trade")
+        .and_then(|tp| tp.get("evR"))
+        .and_then(|x| x.as_f64())
+        .unwrap_or_else(|| row_expected_return(row))
+}
+
+fn round2(x: f64) -> f64 {
+    if x.is_finite() {
+        (x * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
 fn count_outcome(entries: &[Value], name: &str) -> usize {
     entries
         .iter()
@@ -3432,6 +3558,7 @@ async fn scan(dhan: &DhanState) -> Result<(), String> {
             * 100.0;
 
         let call = buy_call(total, conf, tsnap, &cached, &flags, u.price);
+        let (trade_score, trade) = trade_plan(tsnap, total, u.price);
         for back in [63usize, 84, 105, 126, 147, 168, 189, 252] {
             let Some(cs) = series.get(&u.symbol) else {
                 continue;
@@ -3583,8 +3710,10 @@ async fn scan(dhan: &DhanState) -> Result<(), String> {
                 "liquidity": nv(Some(lscore)),
                 "total": nv(Some(total)),
                 "confidence": nv(Some(conf)),
+                "trade": nv(Some(trade_score)),
             },
             "call": call,
+            "trade": trade,
             "strategies": strategies,
             "tags": tags,
             "flags": flags,
@@ -3843,16 +3972,24 @@ async fn scan(dhan: &DhanState) -> Result<(), String> {
     // names the engines have not already been given pushes just those NEW names,
     // so a re-scan of the same screen sends nothing. The push is recorded in the
     // persisted filter state so a restart neither repeats it nor loses it.
+    // "Auto send scanned stocks to trading engines": push the CURRENT best
+    // trade setups, not "the next names we have not sent yet". The old logic
+    // walked further down the score list on every re-scan (top 50, then the
+    // next 50, ...), so the engines were steadily fed the tail of the universe.
+    // Now each scan sends the highest trade-EV names that pass a real trade
+    // gate; re-sending the same strong name is harmless (the engine dedupes and
+    // only buys it once), and the tail is never promoted just for being unsent.
     let mut pushed_now: Vec<String> = Vec::new();
     if c.filters.auto_push {
-        let known: std::collections::HashSet<String> = c
-            .filters
-            .pushed_symbols
-            .iter()
-            .map(|x| x.to_uppercase())
-            .collect();
-        for row in &c.rows {
-            if pushed_now.len() >= 50 {
+        // Rank a COPY by current trade EV so the best setups surface first.
+        let mut ranked: Vec<&Value> = c.rows.iter().collect();
+        ranked.sort_by(|a, b| {
+            row_trade_ev(b)
+                .partial_cmp(&row_trade_ev(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for row in ranked {
+            if pushed_now.len() >= 40 {
                 break;
             }
             let sym = row
@@ -3861,27 +3998,41 @@ async fn scan(dhan: &DhanState) -> Result<(), String> {
                 .unwrap_or("")
                 .trim()
                 .to_uppercase();
-            // A row without a price cannot be bought, so it is not a candidate.
             let px = row
                 .get("price")
                 .and_then(|x| x.as_f64())
                 .or_else(|| row.get("lastPrice").and_then(|x| x.as_f64()))
                 .unwrap_or(0.0);
-            if sym.is_empty() || known.contains(&sym) || px <= 0.0 {
+            // Only a genuine, positive-EV trade setup is worth pushing; this is
+            // what stops the "unsent tail" from leaking into the engines.
+            let entry_ok = row
+                .get("trade")
+                .and_then(|tp| tp.get("entryOk"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if sym.is_empty() || px <= 0.0 || !entry_ok {
+                continue;
+            }
+            // Same liquidity / delivery floors the engine enforces for a trade
+            // (a pushed name is force-bought, so it must clear them here too).
+            let turnover = row
+                .get("turnoverLacs")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0);
+            let deliv = row
+                .get("deliveryPct")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0);
+            if turnover > 0.0 && turnover < 100.0 {
+                continue;
+            }
+            if deliv > 0.0 && deliv < 25.0 {
                 continue;
             }
             if pushed_now.iter().any(|x| x == &sym) {
                 continue;
             }
             pushed_now.push(sym);
-        }
-        for sym in &pushed_now {
-            c.filters.pushed_symbols.push(sym.clone());
-        }
-        // Keep the ledger bounded; it only needs to remember recent names.
-        let over = c.filters.pushed_symbols.len().saturating_sub(2_000);
-        if over > 0 {
-            c.filters.pushed_symbols.drain(0..over);
         }
     }
     DONE_AT.store(c.finished_at, Ordering::Relaxed);
@@ -4041,6 +4192,27 @@ pub fn row_expected_return(row: &Value) -> f64 {
 /// exchanges must never be fetched twice) and then ordered by risk-adjusted
 /// expected value in R (see `row_expected_return`), best first, so both equity
 /// books present the same opportunity list.
+/// Sector label for a symbol in the current research cache, used by the trade
+/// engines to enforce a per-sector concentration cap. Returns `None` when the
+/// symbol is not in the cache (e.g. a name pushed by hand).
+pub fn sector_for_symbol(symbol: &str) -> Option<String> {
+    let want = symbol.trim().to_uppercase();
+    if want.is_empty() {
+        return None;
+    }
+    let c = cache().lock().ok()?;
+    c.rows.iter().find_map(|r| {
+        let sym = r.get("symbol").and_then(|x| x.as_str())?;
+        if !sym.eq_ignore_ascii_case(&want) {
+            return None;
+        }
+        r.get("sector")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
 pub fn engine_snapshot() -> (String, Vec<Value>) {
     let c = cache().lock().ok();
     match c.as_ref() {
@@ -4064,8 +4236,8 @@ pub fn engine_snapshot() -> (String, Vec<Value>) {
                 .cloned()
                 .collect();
             rows.sort_by(|a, b| {
-                row_expected_return(b)
-                    .partial_cmp(&row_expected_return(a))
+                row_trade_ev(b)
+                    .partial_cmp(&row_trade_ev(a))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             (c.as_of.clone(), rows)

@@ -32,6 +32,18 @@
     <div class="eq-field"><label>Min confidence</label><input type="number" id="sConf" min="0" max="100" step="1"></div>
     <div class="eq-field"><label>Min upside %</label><input type="number" id="sUp" min="0" max="300" step="1"></div>
     <div class="eq-field"><label>Max holding days</label><input type="number" id="sDays" min="1" max="1000" step="1"></div>
+    <div class="eq-field" title="Ek hi sector me max kitne open positions. Correlated names ek saath girte hain, isliye cap se book ek sector ka bet nahi banta. 0 = no cap.">
+      <label>Max per sector</label>
+      <input type="number" id="sSector" min="0" max="50" step="1" placeholder="2">
+    </div>
+    <div class="eq-field" title="Trade entry ke liye minimum turnover (lacs). Patla stock gap hota hai aur fill kharab milta hai. 0 = no floor.">
+      <label>Min turnover (lacs)</label>
+      <input type="number" id="sTurnover" min="0" step="10" placeholder="100">
+    </div>
+    <div class="eq-field" title="Trade entry ke liye minimum delivery %. Kam delivery spike aksar intraday punt hota hai jo agle session me fizzle ho jaata hai. 0 = no floor.">
+      <label>Min delivery %</label>
+      <input type="number" id="sDeliv" min="0" max="100" step="1" placeholder="25">
+    </div>
     <div class="eq-field"><label>Quantity (0 = auto)</label><input type="number" id="sQty" min="0" step="1"></div>
     <div class="eq-field"><label>Only these symbols (comma, blank = all)</label><input type="text" id="sWatch" style="width:250px" placeholder="e.g. ITC, TCS, BEL"></div>
     <div class="eq-field" title="Equity Research ke 'Auto send scanned stocks' se aaye hue symbols jo abhi slot ya shared margin ka wait kar rahe hain. Buy hote hi list se hat jaate hain.">
@@ -89,7 +101,7 @@
       <tbody id="eqOpen"><tr><td colspan="14" class="eq-empty">No open positions.</td></tr></tbody>
     </table>
   </div>
-  <h3 class="eq-h">Closed trades</h3>
+  <h3 class="eq-h">Closed trades <span class="dim" id="eqClosedNote" style="font-weight:400;font-size:12px;"></span></h3>
   <div class="eq-table-wrap">
     <table class="eq-t">
       <thead><tr><th>Symbol</th><th>Status</th><th>Entry</th><th>Exit</th><th>Qty</th><th>P&amp;L</th><th>P&amp;L %</th><th>Charges</th><th>Net P&amp;L</th><th>Days</th><th>Exit date</th><th>Reason</th></tr></thead>
@@ -100,7 +112,7 @@
   <div class="eq-log" id="eqLog"><div class="dim">Waiting for the engine...</div></div>
 </div>
 <script type="module">
-  import { bootEqEngine } from "./eqengine.js?v=20";
+  import { bootEqEngine } from "./eqengine.js?v=21";
   bootEqEngine();
 </script>
 </body>

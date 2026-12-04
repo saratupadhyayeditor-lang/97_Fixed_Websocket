@@ -333,7 +333,7 @@ fn option_seg(exch: &str) -> &'static str {
 async fn register_chain(
     st: &DhanState,
     rows: &[bs::ChainRow],
-    under_exch: &str,
+    _under_exch: &str,
     opt_seg: &str,
     under: i64,
     expiry: &str,
@@ -355,18 +355,10 @@ async fn register_chain(
     if spot > 0.0 {
         set_index_spot(under, spot);
     }
+    // Websocket-only: subscribe the whole chain in Full mode and let the live
+    // feed publish LTP / change / OI / bid-ask. No REST quote seed - rows fill
+    // as their ticks land on the socket.
     st.subscribe_options(&secs).await;
-    // Immediately publish authoritative LTP / change / prev-close / volume / OI /
-    // bid-ask / greeks for the whole chain in one batched REST call, in the
-    // background so the chain response itself stays instant. Skipped during a
-    // Dhan rate-limit cooldown so it cannot deepen the limit.
-    if !cooldown_active() {
-        let seed_st = st.clone();
-        let under_exch = under_exch.to_string();
-        tokio::spawn(async move {
-            seed_st.seed_chain_quotes(secs, under, &under_exch).await;
-        });
-    }
 }
 
 /// True when `sid` is a strike of a chain that has been registered, so the live

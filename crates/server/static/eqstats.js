@@ -6,6 +6,12 @@ const fmt = (v, d = 2) => (Number.isFinite(Number(v)) ? Number(v).toLocaleString
 const inr = (v) => "Rs " + fmt(v, 0);
 const pct = (v) => (Number.isFinite(Number(v)) ? (Number(v) >= 0 ? "+" : "") + fmt(v, 2) + "%" : "-");
 const cls = (v) => (Number(v) > 0 ? "up" : Number(v) < 0 ? "down" : "dim");
+// IST calendar date (YYYY-MM-DD) for a given epoch-ms, matching the engine's
+// `exitDate` stamp. Used so "closed trades - last trading day" resets itself at
+// the IST day boundary without any extra server state.
+function istDateKey(ms) {
+  return new Date(Number(ms) + 19800000).toISOString().slice(0, 10);
+}
 let timer = null;
 let busy = false;
 
@@ -68,7 +74,14 @@ function renderEngine(prefix, v) {
           <td>${fmt(t.qty, 0)}</td><td class="${cls(pnl)}">${inr(pnl)}</td><td class="${cls(pp)}">${pct(pp)}</td><td>${days}</td></tr>`;
       }).join("")
     : `<tr><td colspan="7" class="eq-empty">No open positions.</td></tr>`;
-  const closed = (v.trades || []).filter((t) => t.exitedAt);
+  // Closed ledger: only the CURRENT IST trading day's closes. `exitDate` is the
+  // IST date stamped on each exit, so when a new trading day starts this filter
+  // naturally drops the previous day's rows and the section resets itself. The
+  // full historical ledger is still reachable from the engine's stored book.
+  const istToday = istDateKey(Date.now());
+  const closed = (v.trades || [])
+    .filter((t) => t.exitedAt && t.exitDate === istToday)
+    .sort((a, b) => (Number(b.exitedAt) || 0) - (Number(a.exitedAt) || 0));
   $("st" + prefix + "Closed").innerHTML = closed.length
     ? closed.map((t) => `<tr><td class="sym">${esc(t.symbol)}</td><td>${fmt(t.entryPrice)}</td><td>${fmt(t.exitPrice)}</td>
         <td class="${cls(t.pnl)}">${inr(t.pnl)}</td><td class="${cls(t.pnlPct)}">${pct(t.pnlPct)}</td><td>${t.days || 0}</td>

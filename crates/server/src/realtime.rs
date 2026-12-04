@@ -346,6 +346,15 @@ pub struct Settings {
     /// never fills it minutes later at a worse price. Default OFF (legacy retry,
     /// which releases the edge and lets the same signal fill once margin frees).
     pub skip_on_margin_block: bool,
+    /// STRICT ENTRY SLA. When ON, an entry is executed ONLY if it can be placed
+    /// within `strict_entry_sla_secs` seconds of the moment its condition first
+    /// held. If the option resolve / feed warm-up / margin work pushes the fill
+    /// past that deadline, the entry is SKIPPED (edge consumed, not retried) just
+    /// before the order would be sent - so a stale signal never fills minutes
+    /// later at a chased price. Default ON with a 3s deadline.
+    pub strict_entry_sla_on: bool,
+    /// Strict entry-SLA deadline in seconds (see `strict_entry_sla_on`).
+    pub strict_entry_sla_secs: f64,
     pub sl_auto: bool,
     pub tf_1min: bool,
     pub tf_5min: bool,
@@ -660,11 +669,9 @@ pub struct Settings {
     /// last closed candle (green = bullish, red = bearish) instead of the windowed
     /// net move; when OFF the normal `nifty_trend_slope_len` window read is used.
     pub nifty_trend_color: bool,
-    /// "No trade on sideways trend": when ON, every trend-following engine
-    /// (NIFTY, per-index and per-commodity) refuses NEW entries while the
-    /// underlying chart is range-bound. Sideways is a composite read of ADX,
-    /// choppiness, EMA slope and range compression. Running positions are never
-    /// closed by this switch - they keep their SL / target / trail.
+    /// "No trade on sideways trend" checkbox state. UI-ONLY: the backend block was
+    /// removed on every engine, so ticking this has NO effect on scanning or
+    /// entries. Kept solely so the operator's UI checkbox round-trips/persists.
     pub no_trade_sideways: bool,
     /// "Slope from N bars (all indicator filters)" ON/OFF. When ON, every
     /// straight-line indicator FILTER in the Bullish / Bearish "Indicator filters"
@@ -829,6 +836,17 @@ pub struct Settings {
     /// leg.
     pub comm_trend_on: bool,
     pub comm_trend_conf_inds: Vec<String>,
+    /// "Stock Trend Following" (Paper Trade 1 / Realtime Trading 1 only): when ON,
+    /// every Top Gainer / Top Loser / Liquid F&O stock is analysed on its OWN chart
+    /// with the operator's confirmation indicators, and only the side that stock's
+    /// own trend resolves is traded (gainer = CE/bullish, loser = PE/bearish).
+    /// While NIFTY Trend Following is ALSO ON, BOTH reads must agree before a leg
+    /// arms/fills (strict double confirmation). OFF keeps the previous behaviour
+    /// (NIFTY side when armed, otherwise the per-side indicator filters).
+    pub stock_trend_on: bool,
+    /// Confirmation indicators the per-stock trend read uses (each stock's own
+    /// chart). Empty => the NIFTY confirmation set, else the Auto-Trading preset.
+    pub stock_trend_conf_inds: Vec<String>,
     /// Underlying security ids the operator removed from the scanner picks
     /// (Top Movers gainers/losers). An excluded id never enters the
     /// scanner universe, so it is not ranked, not resolved to an option leg and
@@ -923,6 +941,14 @@ pub struct Settings {
     pub exit_on_regime_flip: bool,
     /// Exit if the entry filter that armed the trade stops holding.
     pub exit_on_filter_flip: bool,
+    /// Opt-in: when a trend-following section (Commodities / Indices) commits a
+    /// CONFIRMED side flip on the closed-candle latch, square off the OPEN
+    /// positions that were opened on the OLD side of that same underlying.
+    /// Default OFF: a flip only stops new opposite-side entries and leaves every
+    /// running trade to its own SL / trail / target - nothing is force-closed and
+    /// no flip-driven exit reason is written. The exit uses the neutral
+    /// TREND_EXIT reason, never a "trend flip" tag.
+    pub exit_on_trend_flip: bool,
     /// Seconds of the day (IST) before which no entry is allowed (opening
     /// noise guard). 0 = no guard.
     pub entry_no_trade_before_min: f64,
@@ -1367,6 +1393,8 @@ impl Default for Settings {
             index_trend_conf_inds: Vec::new(),
             comm_trend_on: false,
             comm_trend_conf_inds: Vec::new(),
+            stock_trend_on: false,
+            stock_trend_conf_inds: Vec::new(),
             scanner_exclude: Vec::new(),
             filter_mode: true,
             equity_only: false,
@@ -1394,6 +1422,7 @@ impl Default for Settings {
             exit_time_stop_min: 0.0,
             exit_on_regime_flip: true,
             exit_on_filter_flip: false,
+            exit_on_trend_flip: false,
             entry_no_trade_before_min: 0.0,
             all_in_one: false,
             overall_dir: true,
@@ -1465,6 +1494,8 @@ impl Default for Settings {
             paper_bid_ask_pct: 0.0,
             paper_exec_delay_on: false,
             paper_exec_delay_ms: 500.0,
+            strict_entry_sla_on: true,
+            strict_entry_sla_secs: 3.0,
             paper_exit_delay_on: false,
             paper_exit_delay_ms: 600.0,
             fno_limit_order: false,
@@ -2346,6 +2377,10 @@ fn sanitize_indices_commodities(s: &mut Settings) {
     // Trade 1) - strip it here so a saved file, import or settings POST can
     // never arm it on an indices/commodities book.
     s.liquid_on = false;
+    // The per-stock (Top Movers / Liquid) trend following belongs to the same
+    // full-engine stock universe - inert wherever that universe is stripped.
+    s.stock_trend_on = false;
+    s.stock_trend_conf_inds.clear();
     s.liquid_gainers = 0;
     s.liquid_losers = 0;
     s.liquid_gainer = 0;
@@ -2389,8 +2424,11 @@ fn sanitize_indices_only(s: &mut Settings) {
     s.comm_trend_conf_inds.clear();
     // Paper Trade 2 follows EACH added index on its OWN chart: the per-instrument
     // Indices Trend Following section is the tab's trend engine (bullish = CE,
-    // bearish = PE), so it is pinned ON and seeded with a usable read.
-    s.index_trend_on = true;
+    // bearish = PE). The ON/OFF master is the OPERATOR's choice and is deliberately
+    // NOT pinned here: this sanitizer runs on every save / import / POST, so
+    // forcing it ON made the toggle flip itself back ON the moment it was switched
+    // OFF. The saved value (ON or OFF) is passed through untouched; we only seed a
+    // usable default read so switching it ON always has an indicator to follow.
     if s.index_trend_conf_inds.is_empty() {
         s.index_trend_conf_inds = AUTO_TRADE_CONF_INDS.iter().map(|x| x.to_string()).collect();
     }
@@ -2398,6 +2436,7 @@ fn sanitize_indices_only(s: &mut Settings) {
     // single direction. Strip the whole pipeline so a saved file, import or
     // settings POST can never re-arm it here.
     strip_nifty_trend(s);
+    s.stock_trend_on = false;
 }
 
 /// Paper Trade 3 is a **commodities only** book. On top of
@@ -2412,6 +2451,7 @@ fn sanitize_commodities_only(s: &mut Settings) {
     s.index_trend_conf_inds.clear();
     // Commodities-only books have no NIFTY section at all.
     strip_nifty_trend(s);
+    s.stock_trend_on = false;
 }
 
 /// Equity Indicator Based Trade (Paper Trade 4) is a **liquid NSE cash equity
@@ -2440,6 +2480,8 @@ fn sanitize_equity_indicators(s: &mut Settings) {
     s.nifty_trend_on = false;
     s.nifty_trend_pct_on = false;
     s.nifty_trend_conf_inds.clear();
+    s.stock_trend_on = false;
+    s.stock_trend_conf_inds.clear();
     s.bbpct_pane_on = false;
     s.bbpct_zone_on = false;
     s.bbpct_trend_on = false;
@@ -2519,6 +2561,15 @@ pub struct RealtimeState {
     /// Stored so `save()` persists each independent engine to its own file.
     state_file: &'static str,
     doc: Arc<Mutex<RtDoc>>,
+    /// Fully-rendered snapshot JSON plus the instant it was built, so the 1s UI
+    /// poll and every extra tab share ONE build instead of each blocking a tokio
+    /// worker for seconds (which starved the feed task and froze every tab).
+    /// Served stale-while-revalidate: a stale copy is returned immediately while
+    /// a single background build refreshes it.
+    snap_cache: Arc<Mutex<Option<(std::time::Instant, Arc<Value>)>>>,
+    /// Single-flight guard: at most one snapshot build runs per engine at a time,
+    /// so N open tabs never fan out into N concurrent heavy builds.
+    snap_building: Arc<std::sync::atomic::AtomicBool>,
     /// Universal saved-template pool shared by all engine tabs.
     template_pool: TemplatePool,
     ltp: Arc<Mutex<HashMap<i64, f64>>>,
@@ -2526,7 +2577,6 @@ pub struct RealtimeState {
     broker_holdings: Arc<Mutex<Vec<Value>>>,
     funds: Arc<Mutex<Value>>,
     last_funds: Arc<AtomicI64>,
-    last_ltp: Arc<AtomicI64>,
     /// Last broker fill-reconciliation poll (ms), so the order book is not
     /// fetched every 100ms loop tick.
     last_fills: Arc<AtomicI64>,
@@ -2730,6 +2780,19 @@ pub struct RealtimeState {
     comm_trend_candle: Arc<Mutex<HashMap<i64, i64>>>,
     /// Throttle (ms clock) for the per-instrument trend refresh.
     last_inst_trend: Arc<AtomicI64>,
+    /// Per-stock trend following (Paper Trade 1 / Realtime 1): cached
+    /// `(at_ms, [{securityId, side}])` for every Top Gainer / Top Loser / Liquid
+    /// stock whose OWN confirmation-indicator trend resolved a committed side.
+    stock_trend_picks: Arc<Mutex<(i64, Value)>>,
+    /// Per-stock trend readout for the UI: `[{securityId, name, trend, leg,
+    /// flipped, ...}]` including neutral reads. Published by `refresh_stock_trends`.
+    stock_trend_status: Arc<Mutex<Value>>,
+    /// Last committed leg + last flip time per stock (CE<->PE flip detection).
+    stock_trend_last: Arc<Mutex<HashMap<i64, (String, i64, String)>>>,
+    /// Last CLOSED candle time already applied per stock (decide once per close).
+    stock_trend_candle: Arc<Mutex<HashMap<i64, i64>>>,
+    /// Throttle (ms clock) for the per-stock trend refresh.
+    last_stock_trend: Arc<AtomicI64>,
     /// Last NIFTY trend-change signal: `{from,to,at,seq}` where `from`/`to` are
     /// 0 / +1 / -1. Bumped the instant the assigned straight-line indicators flip,
     /// so running strategies can switch leg + strikes without waiting for a bar.
@@ -2808,6 +2871,15 @@ pub struct RealtimeState {
     /// Entry-timing diagnostics: strategy id -> `(metAt_ms, orders_at_meet)` for
     /// the currently-armed filter-alignment episode.
     et_pending: Arc<Mutex<HashMap<String, (i64, i64)>>>,
+    /// Permanent option-contract resolve cache. key =
+    /// `<seg>|<prefix>|<expiry>|<strike*100>|<CE/PE>` -> (security_id,
+    /// trading_symbol, exchange_segment, instrument). Avoids re-walking the
+    /// scrip master on every scan/fill for the same strike.
+    contract_cache: Arc<Mutex<HashMap<String, (i64, String, String, String)>>>,
+    /// Throttle + re-entrancy guard for the all-engine entry warm loop that
+    /// pre-resolves and subscribes the ATM +/- window before signals fire.
+    last_warm: Arc<AtomicI64>,
+    warm_busy: Arc<AtomicBool>,
     /// Whole-engine counter of AST orders placed, used for the entry-timing
     /// "orders placed in this window" column.
     et_placed: Arc<AtomicI64>,
@@ -2956,6 +3028,51 @@ fn inst_trend_status_row_votes(
         Some((side.to_string(), flipped_at, flip_from.to_string()))
     };
     (row, next)
+}
+
+/// Overlay the strict mover pin onto a per-stock trend status row.
+///
+/// `pin` is the mover bucket: `+1` = Top Gainer (CE only), `-1` = Top Loser
+/// (PE only), `0` = pinned by nothing (Liquid "added" / operator pick, so the
+/// own read decides). `own_dir` is the stock's own chart direction.
+///
+/// The engine's trade side (`tradeSide` / `leg`) is FIXED by the bucket, so a
+/// Top Gainer can never read or arm a PE leg no matter what its own chart says.
+/// The own read is exposed separately (`ownSide`) and can only confirm
+/// (`confirmed`) or block (`blocked`) the pinned leg; it never flips it.
+fn overlay_mover_pin(row: &mut Value, pin: i64, own_dir: i64) {
+    let side_of = |d: i64| {
+        if d > 0 {
+            "CE"
+        } else if d < 0 {
+            "PE"
+        } else {
+            ""
+        }
+    };
+    let trade_dir = if pin != 0 { pin } else { own_dir };
+    let sideways = row
+        .get("sideways")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    row["pinDir"] = json!(pin);
+    row["pinnedSide"] = json!(side_of(pin));
+    row["ownSide"] = json!(side_of(own_dir));
+    row["ownTrend"] = row["trend"].clone();
+    if sideways {
+        // The strict sideways detector wins: no leg is armed, so the displayed
+        // trade side is blank and the row is neither "confirmed" nor "blocked"
+        // in the own-trend sense - it is simply no-trade.
+        row["tradeSide"] = json!("");
+        row["confirmed"] = json!(false);
+        row["blocked"] = json!(false);
+        row["leg"] = json!("");
+        return;
+    }
+    row["tradeSide"] = json!(side_of(trade_dir));
+    row["confirmed"] = json!(pin == 0 || own_dir == pin);
+    row["blocked"] = json!(pin != 0 && own_dir != 0 && own_dir != pin);
+    row["leg"] = json!(side_of(trade_dir));
 }
 
 /// Composite range-regime read used by the "No trade on sideways trend"
@@ -4009,13 +4126,14 @@ impl RealtimeState {
             paper,
             state_file,
             doc: Arc::new(Mutex::new(doc)),
+            snap_cache: Arc::new(Mutex::new(None)),
+            snap_building: Arc::new(AtomicBool::new(false)),
             template_pool: Arc::new(Mutex::new(BTreeMap::new())),
             ltp: Arc::new(Mutex::new(HashMap::new())),
             broker_positions: Arc::new(Mutex::new(Vec::new())),
             broker_holdings: Arc::new(Mutex::new(Vec::new())),
             funds: Arc::new(Mutex::new(json!({}))),
             last_funds: Arc::new(AtomicI64::new(0)),
-            last_ltp: Arc::new(AtomicI64::new(0)),
             last_fills: Arc::new(AtomicI64::new(0)),
             last_super: Arc::new(AtomicI64::new(0)),
             last_reconnect: Arc::new(AtomicI64::new(0)),
@@ -4076,6 +4194,11 @@ impl RealtimeState {
             index_trend_candle: Arc::new(Mutex::new(HashMap::new())),
             comm_trend_candle: Arc::new(Mutex::new(HashMap::new())),
             last_inst_trend: Arc::new(AtomicI64::new(0)),
+            stock_trend_picks: Arc::new(Mutex::new((0, Value::Null))),
+            stock_trend_status: Arc::new(Mutex::new(Value::Null)),
+            stock_trend_last: Arc::new(Mutex::new(HashMap::new())),
+            stock_trend_candle: Arc::new(Mutex::new(HashMap::new())),
+            last_stock_trend: Arc::new(AtomicI64::new(0)),
             nifty_flip: Arc::new(Mutex::new(Value::Null)),
             nifty_seq: Arc::new(AtomicI64::new(0)),
             last_nifty_flip: Arc::new(AtomicI64::new(0)),
@@ -4097,6 +4220,9 @@ impl RealtimeState {
             picked_strikes: Arc::new(Mutex::new((0, Vec::new()))),
             strat_legs: Arc::new(Mutex::new(HashMap::new())),
             et_pending: Arc::new(Mutex::new(HashMap::new())),
+            contract_cache: Arc::new(Mutex::new(HashMap::new())),
+            last_warm: Arc::new(AtomicI64::new(0)),
+            warm_busy: Arc::new(AtomicBool::new(false)),
             et_placed: Arc::new(AtomicI64::new(0)),
             blockers: Arc::new(Mutex::new(HashMap::new())),
             log_throttle: Arc::new(Mutex::new(HashMap::new())),
@@ -5020,7 +5146,30 @@ impl RealtimeState {
     /// leg id already matches) falls back to the leg's own id.
     fn take_entry_timing(&self, leg_id: &str, origin_id: Option<&str>) -> Option<(i64, i64)> {
         let key = origin_id.unwrap_or(leg_id);
-        self.et_pending.lock().ok().and_then(|mut m| m.remove(key))
+        let Ok(mut m) = self.et_pending.lock() else { return None };
+        if let Some(v) = m.remove(key) {
+            return Some(v);
+        }
+        // Delayed multi-strike ladder: the caller's key is `<id>::<k>` but the
+        // scan stamped the episode under the bare `<id>`. Return (peek, do NOT
+        // remove) so every strike of the ladder records the same episode; the
+        // base stamp is cleared when the signal edge resets.
+        key.split("::").next().and_then(|base| m.get(base).copied())
+    }
+
+    /// PEEK at the entry-timing stamp without consuming it, so the strict
+    /// entry-SLA gate can measure the wait before the fill and still let
+    /// `take_entry_timing` record the row on a successful open.
+    fn entry_met_at(&self, leg_id: &str, origin_id: Option<&str>) -> Option<i64> {
+        let key = origin_id.unwrap_or(leg_id);
+        let Ok(m) = self.et_pending.lock() else { return None };
+        if let Some(v) = m.get(key) {
+            return Some(v.0);
+        }
+        // A delayed multi-strike ladder is queued under `<id>::<k>` but the scan
+        // stamped the episode under the bare `<id>`. Fall back to the base id so
+        // the strict SLA still measures the real wait for every strike.
+        key.split("::").next().and_then(|base| m.get(base).map(|v| v.0))
     }
 
     /// Record a "why didn't this entry fire" reason.
@@ -5948,6 +6097,10 @@ impl RealtimeState {
                     self.refresh_nifty_scan().await;
                     self.refresh_commodity_picked().await;
                     self.refresh_index_comm_trends().await;
+                    self.refresh_stock_trends().await;
+                    // Permanent latency fix: keep the ATM window of every driver
+                    // warmed on the websocket before a signal fires.
+                    self.warm_entry_candidates().await;
                     self.scanner_heartbeat.store(now_ms(), Ordering::Relaxed);
                     self.scanner_busy.store(false, Ordering::Release);
                 }
@@ -6310,55 +6463,12 @@ impl RealtimeState {
                 })
                 .unwrap_or_default();
             if !open.is_empty() {
-                // Fast freshness: the websocket pushes option depth only every few
-                // seconds on thin strikes (MCX commodities especially), so a
-                // cache-only mark makes the executed-trade LTP/PnL jump in fits
-                // and starts. Poll Dhan's quote REST for the open legs on a short
-                // cadence and fold the fresh LTP + bid/ask into the shared cache;
-                // `fetch_rest_quotes` reuses rows younger than ~2s, so a
-                // fast-ticking leg never spends the data slot and only a stale
-                // (sparse) one is re-quoted. The mid-based snapshot mark below then
-                // updates every second like a live terminal. Skipped while the
-                // operator is using the data slot, so chart/option-chain clicks
-                // keep priority.
-                let now = now_ms();
-                if now - self.last_ltp.load(Ordering::Relaxed) >= 1200 && !self.dhan.user_active() {
-                    self.last_ltp.store(now, Ordering::Relaxed);
-                    let jobs: Vec<(i64, String)> = open
-                        .iter()
-                        .filter(|(sid, exch)| *sid > 0 && !exch.is_empty())
-                        .cloned()
-                        .collect();
-                    if !jobs.is_empty() && self.dhan.is_connected().await {
-                        self.dhan.dhan_throttle().await;
-                        if let Some(rows) = self.dhan.fetch_rest_quotes(&jobs).await {
-                            for (k, mut v) in rows {
-                                // A REST row omits a depth side when it is zero;
-                                // never let that erase a good cached bid/ask the
-                                // mid mark relies on. Carry the old side forward.
-                                if v.get("bid").is_none() || v.get("ask").is_none() {
-                                    let old = self
-                                        .dhan
-                                        .market
-                                        .quotes
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.get(&k).cloned());
-                                    if let Some(old) = old {
-                                        for side in ["bid", "ask"] {
-                                            if v.get(side).is_none() {
-                                                if let Some(x) = old.get(side) {
-                                                    v[side] = x.clone();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                self.dhan.market.set_quote(k, v);
-                            }
-                        }
-                    }
-                }
+                // Open-leg LTP/PnL is marked straight from the live websocket
+                // quote cache below. The old timed REST quote poll is gone: it
+                // ran on a fixed 1.2s cadence, was skipped whenever the operator
+                // touched the chart/option chain (`user_active`), and competed
+                // for Dhan's single data slot - the executed-trade LTP/PnL then
+                // froze and caught up in jumps.
                 let marks: Vec<(i64, f64)> = {
                     match self.dhan.market.quotes.lock() {
                         Ok(q) => open
@@ -6404,49 +6514,10 @@ impl RealtimeState {
             return;
         }
         let now = now_ms();
-        let last_ltp = self.last_ltp.load(Ordering::Relaxed);
-        if now - last_ltp >= 3000 {
-            self.last_ltp.store(now, Ordering::Relaxed);
-            let open: Vec<(i64, String)> = {
-                self.doc()
-                    .map(|d| {
-                        d.positions
-                            .iter()
-                            .map(|p| (ji(p, "securityId"), js(p, "exchangeSegment")))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            if !open.is_empty() {
-                let mut req: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-                for (sid, seg) in open {
-                    if sid > 0 {
-                        req.entry(seg).or_default().push(sid);
-                    }
-                }
-                if let Some(client) = self.dhan.session_client().await {
-                    self.dhan.dhan_throttle().await;
-                    match client.market_feed_ltp(&req).await {
-                        Ok(resp) => {
-                            if let Ok(mut m) = self.ltp.lock() {
-                                for (_seg, legs) in resp {
-                                    for (sid, e) in legs {
-                                        if let Ok(id) = sid.parse::<i64>() {
-                                            if e.last_price > 0.0 {
-                                                m.insert(id, e.last_price);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = e;
-                        }
-                    }
-                }
-            }
-        }
+        // Open-leg LTP/PnL is marked from the websocket quote cache (`ltp_of`),
+        // not a timed REST snapshot. The old 3s `/marketfeed/ltp` poll froze the
+        // executed-trade mark whenever the operator was active (and queued behind
+        // the shared data slot), which is what made the live PnL lag and jump.
 
         let last_funds = self.last_funds.load(Ordering::Relaxed);
         if now - last_funds >= 30000 {
@@ -6749,9 +6820,6 @@ impl RealtimeState {
         if dir == 0 {
             return None;
         }
-        if settings.no_trade_sideways && self.nifty_sideways.load(Ordering::Relaxed) {
-            return None;
-        }
         if !self.nifty_strict_side_ok(settings, dir > 0) {
             return None;
         }
@@ -6848,7 +6916,6 @@ impl RealtimeState {
     /// has not streamed yet. Logs when a scan comes back empty.
     async fn quote_rows(&self, univ: &[(i64, String)]) -> Vec<Value> {
         let mut rows: Vec<Value> = Vec::new();
-        let mut missing: Vec<(i64, String)> = Vec::new();
         {
             let cache = self.dhan.market.quotes.lock().ok();
             for (id, seg) in univ {
@@ -6885,106 +6952,21 @@ impl RealtimeState {
                         continue;
                     }
                 }
-                missing.push((*id, seg.clone()));
             }
         }
-        if missing.is_empty() {
-            if rows.is_empty() {
-                self.log_throttled(
-                    "scanner-quote-empty-cache",
-                    15_000,
-                    "warn",
-                    &format!("scanner quote empty for {} ids (feed cache)", univ.len()),
-                );
-            }
-            self.seed_ltp_from_rows(&rows);
-            return rows;
-        }
-        // When the live websocket is NOT streaming the feed cache is empty and
-        // this fallback would REST-fetch the whole universe on every ~100ms tick
-        // - the loop that keeps Dhan rate-limited and makes the disconnect stick.
-        // Allow only an occasional seed while the socket is down, and never while
-        // the account is parked or already rate-limited.
-        if !self.dhan.feed_live() || self.dhan.rate_limited() {
-            if self.dhan.park_active() || self.dhan.rate_limited() {
-                return rows;
-            }
-            let now = now_ms();
-            let last = self.last_scan_rest.load(Ordering::Relaxed);
-            if last != 0 && now - last < 15_000 {
-                return rows;
-            }
-            self.last_scan_rest.store(now, Ordering::Relaxed);
-        }
-        let Some(client) = self.dhan.session_client().await else {
-            self.log_throttled("scanner-quote-nosession", 15_000, "warn", "scanner quote: no Dhan session client");
-            return rows;
-        };
-        for chunk in missing.chunks(100) {
-            // A chunk may have charged the adaptive gate a `429` hold. Stop the
-            // pass instead of paying the hold again for every remaining chunk.
-            if self.dhan.rate_limited() {
-                break;
-            }
-            let mut req: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-            for (id, seg) in chunk {
-                if *id > 0 {
-                    req.entry(seg.to_uppercase()).or_default().push(*id);
-                }
-            }
-            if req.is_empty() {
-                continue;
-            }
-            self.dhan.dhan_throttle().await;
-            match client.market_feed_quote(&req).await {
-                Ok(resp) => {
-                    self.dhan.note_data_ok();
-                    for (seg, m) in resp.iter() {
-                        for (sid, q) in m.iter() {
-                            // Previous close is `last - net_change` by definition.
-                            // The quote's `ohlc.close` is the day's close, not the
-                            // previous one, so using it as the denominator gave a
-                            // wrong changePct and mis-ranked the Top Movers list.
-                            let prev = if q.last_price > 0.0 {
-                                q.last_price - q.net_change
-                            } else {
-                                q.ohlc.as_ref().map(|o| o.close).unwrap_or(0.0)
-                            };
-                            let pct = if prev > 0.0 { q.net_change / prev * 100.0 } else { 0.0 };
-                            rows.push(json!({
-                                "securityId": sid.parse::<i64>().unwrap_or(0),
-                                "segment": seg,
-                                "last": q.last_price,
-                                "changePct": pct,
-                                "volume": q.volume,
-                            }));
-                        }
-                    }
-                }
-                Err(e) => {
-                    if e.is_rate_limit() {
-                        self.dhan.note_rate_limited();
-                    }
-                    self.log_throttled(
-                        "scanner-quote-failed",
-                        15_000,
-                        "warn",
-                        &format!("scanner quote failed ({} ids): {e}", chunk.len()),
-                    )
-                }
-            }
-        }
+        // Websocket-only: every scanner universe is subscribed in Ticker mode
+        // (watch_scanner_now) before this call, so the shared quote cache is the
+        // single source of truth. No REST fallback - an id that has not ticked
+        // yet is simply absent this pass and fills on the next websocket packet
+        // instead of charging the shared Dhan data gate.
         if rows.is_empty() {
             self.log_throttled(
-                "scanner-quote-empty",
+                "scanner-quote-empty-cache",
                 15_000,
                 "warn",
-                &format!("scanner quote empty for {} ids", univ.len()),
+                &format!("scanner quote empty for {} ids (feed cache)", univ.len()),
             );
         }
-        // Seed the engine LTP cache from the poll we just paid for, so the entry
-        // path reads the underlying's price here instead of making another
-        // throttled quote call before it can resolve the option leg.
         self.seed_ltp_from_rows(&rows);
         rows
     }
@@ -7900,14 +7882,13 @@ impl RealtimeState {
         }
     }
 
-    /// Refresh the NIFTY range-regime flag used by "No trade on sideways
-    /// trend". Throttled to 1s; reads the live (tick-advanced) series, never a
-    /// REST call. When the switch is OFF the flag is forced false so it can never
-    /// block anything. When ON and the series is unavailable the flag is forced
-    /// TRUE (fail closed) - an unreadable regime must not allow a new trend
-    /// entry.
+    /// Refresh the NIFTY range-regime flag used by the reversal guard. Throttled
+    /// to 1s; reads the live (tick-advanced) series, never a REST call. The
+    /// "No trade on sideways trend" switch is UI-only now (its backend block was
+    /// removed), so this flag is only computed while the reversal guard is ON;
+    /// otherwise it is forced false.
     fn refresh_nifty_sideways(&self, s: &Settings, tf: &str) {
-        if !s.no_trade_sideways && !s.reversal_guard_on {
+        if !s.reversal_guard_on && !s.no_trade_sideways {
             self.nifty_sideways.store(false, Ordering::Relaxed);
             if let Ok(mut g) = self.nifty_sideways_read.lock() {
                 *g = json!({ "on": false, "sideways": false });
@@ -8084,10 +8065,19 @@ impl RealtimeState {
         // Candle-close read: judge the last CLOSED bar (offset 1), never the
         // forming bar, so the trend only changes once per closed candle.
         let closed_time = c[c.len() - 2].time;
+        // Strict sideways detector (the "No trade on sideways trend" switch).
+        // When the switch is ON, a range-bound instrument reports SIDEWAYS and
+        // direction 0 so it is never armed on any trend side - this is the
+        // per-instrument source of truth for the readout and the entry barrier.
+        if s.no_trade_sideways {
+            if let Some(reg) = sideways_read(&c) {
+                if reg.sideways {
+                    return (0, Vec::new(), true, closed_time);
+                }
+            }
+        }
         let (_, _, net, votes) = nifty_indicator_read(&c, conf, 5, false, 1, s);
-        let sideways = s.no_trade_sideways
-            && sideways_read(&c).map(|r| r.sideways).unwrap_or(false);
-        (if sideways { 0 } else { net.signum() }, votes, sideways, closed_time)
+        (net.signum(), votes, false, closed_time)
     }
 
     /// Instrument trend across the engine timeframe. `both` requires the 1 min
@@ -8124,22 +8114,27 @@ impl RealtimeState {
     /// the instrument has not ticked for longer than that, the entry fails
     /// closed (blocked) instead of fetching over REST; the background resync in
     /// `live_candles` heals the series and the entry retries on a later pass.
-    async fn strict_trend_read_one(&self, sid: i64, seg: &str, _inst: &str, tf: &str, conf: &[String], s: &Settings) -> Result<i64, String> {
-        let raw = self
+    async fn strict_trend_read_one(&self, sid: i64, seg: &str, inst: &str, tf: &str, conf: &[String], s: &Settings) -> Result<i64, String> {
+        // Guaranteed fetch: prefer the fresh tick-native series, then any quiet
+        // but still-valid series, and finally a bounded inline REST fetch when
+        // the shared data gate is free. A missing/stale series must never turn a
+        // valid signal into a failed entry - the trend is always fetched under any
+        // condition. Only a genuine fetch failure after this chain fails closed.
+        let mut raw = self
             .dhan
             .market
             .live_bars_for(sid, seg, tf, STRICT_TREND_TTL)
-            .ok_or_else(|| format!("no fresh {tf} live series - trend cannot be confirmed"))?;
+            .or_else(|| self.dhan.market.live_bars_for(sid, seg, tf, Duration::from_secs(900)));
+        let too_short = raw.as_ref().map(|c| c.len() < 35).unwrap_or(true);
+        if too_short {
+            if let Some(fetched) = self.rest_candles_bounded(sid, seg, inst, tf).await {
+                raw = Some(fetched);
+            }
+        }
+        let raw = raw.ok_or_else(|| format!("{tf} trend series unavailable after REST fetch"))?;
         let c = apply_engine_chart(raw, s);
         if c.len() < 35 {
             return Err(format!("only {} {tf} candles - not enough to confirm trend", c.len()));
-        }
-        if s.no_trade_sideways {
-            match sideways_read(&c) {
-                Some(r) if r.sideways => return Err(format!("{} on {tf} - no trade", r.reason())),
-                Some(_) => {}
-                None => return Err(format!("{tf} regime unavailable - no trade")),
-            }
         }
         let (_, _, net, _) = nifty_indicator_read(&c, conf, 5, false, 1, s);
         Ok(net.signum())
@@ -8338,8 +8333,11 @@ impl RealtimeState {
                 let pending = self.nifty_pending_dir.load(Ordering::Relaxed);
                 let tied = self.nifty_zero_since.load(Ordering::Relaxed) != 0;
                 let line_ok = self.nifty_line_side_ok(s, want > 0);
-                let sideways = s.no_trade_sideways && self.nifty_sideways.load(Ordering::Relaxed);
-                nifty_trend_entry_gate(want, dir, pending, tied, line_ok, sideways)?;
+                let sideways = false;
+                nifty_trend_entry_gate(want, dir, pending, tied, line_ok, sideways, false)?;
+                if let Some(reason) = self.live_reversal_block(under.security_id, &under.exchange_segment, &tf, want) {
+                    return Err(reason);
+                }
                 return Ok(Some(json!({
                     "source": "nifty-index",
                     "side": want,
@@ -8358,6 +8356,19 @@ impl RealtimeState {
                 // armed from the candle-latched read, so keep honouring that held
                 // pick. Only a committed opposite side blocks the entry.
                 let committed = self.committed_pick_dir(&self.index_trend_picks, under.security_id);
+                // STRICT side ownership: a leg on the opposite side of the
+                // committed (candle-latched) trend must NEVER enter, even if the
+                // live forming read happens to agree with it. The scan only arms
+                // the committed side; this re-checks at the fill instant so a
+                // stale/racing leg can never slip through as an opposite trade.
+                if committed != 0 && committed != want {
+                    return Err(format!(
+                        "{} committed trend {} vs entry {} - opposite entry strictly blocked",
+                        under.trading_symbol,
+                        nifty_dir_label(committed),
+                        nifty_dir_label(want)
+                    ));
+                }
                 if dir != want && !(dir == 0 && committed == want) {
                     return Err(format!(
                         "{} trend now {} vs entry {} - old-side entry blocked",
@@ -8365,6 +8376,9 @@ impl RealtimeState {
                         nifty_dir_label(dir),
                         nifty_dir_label(want)
                     ));
+                }
+                if let Some(reason) = self.live_reversal_block(under.security_id, &under.exchange_segment, &tf, want) {
+                    return Err(reason);
                 }
                 self.anti_fake_entry_ok(under.security_id, &under.exchange_segment, &under.instrument, &tf, want > 0, s).await?;
                 gated = Some(json!({ "source": "index", "side": want, "dir": dir, "underlying": under.trading_symbol, "checkedAt": checked_at }));
@@ -8376,6 +8390,16 @@ impl RealtimeState {
                 // Same rule for commodities: a neutral bar does not override the
                 // latched side the scanner is still holding.
                 let committed = self.committed_pick_dir(&self.comm_trend_picks, under.security_id);
+                // STRICT side ownership (commodities): never fill the opposite of
+                // the committed trend side.
+                if committed != 0 && committed != want {
+                    return Err(format!(
+                        "{} committed trend {} vs entry {} - opposite entry strictly blocked",
+                        under.trading_symbol,
+                        nifty_dir_label(committed),
+                        nifty_dir_label(want)
+                    ));
+                }
                 if dir != want && !(dir == 0 && committed == want) {
                     return Err(format!(
                         "{} trend now {} vs entry {} - old-side entry blocked",
@@ -8384,27 +8408,74 @@ impl RealtimeState {
                         nifty_dir_label(want)
                     ));
                 }
+                if let Some(reason) = self.live_reversal_block(under.security_id, &under.exchange_segment, &tf, want) {
+                    return Err(reason);
+                }
                 self.anti_fake_entry_ok(under.security_id, &under.exchange_segment, &under.instrument, &tf, want > 0, s).await?;
                 gated = Some(json!({ "source": "commodity", "side": want, "dir": dir, "underlying": under.trading_symbol, "checkedAt": checked_at }));
             }
             return Ok(gated);
         }
-        // NIFTY trend owns the side of every F&O-stock leg it armed.
-        if nifty_dir_feature_on(s) && strat_category(strat) == StratCat::Fno {
+        // NIFTY Trend Following owns every F&O-stock leg's side, and the per-stock
+        // "Stock Trend Following" switch independently requires that the STOCK's
+        // OWN trend agree. With BOTH ON a stock leg only fills when both reads
+        // point at the same side (strict double confirmation); with only one ON
+        // that one decides; with neither ON this block stays inert.
+        if (nifty_dir_feature_on(s) || s.stock_trend_on) && strat_category(strat) == StratCat::Fno {
+            // 1) The stock's OWN trend (per-stock trend following) - strict.
+            if s.stock_trend_on {
+                let Some(u) = underlying_strategy(strat) else {
+                    return Err("underlying not resolved - stock trend cannot be confirmed".into());
+                };
+                let conf = stock_trend_conf_inds(s);
+                let sdir = self
+                    .strict_instrument_trend(u.security_id, &u.exchange_segment, &u.instrument, &tf, &conf, s)
+                    .await?;
+                if sdir != want {
+                    return Err(format!(
+                        "{} own trend {} vs entry {} - stock trend following blocked",
+                        u.trading_symbol,
+                        nifty_dir_label(sdir),
+                        nifty_dir_label(want)
+                    ));
+                }
+            }
+            // 2) The NIFTY side lock (only when the NIFTY master is ON).
             let dir = self.nifty_dir.load(Ordering::Relaxed);
             let pending = self.nifty_pending_dir.load(Ordering::Relaxed);
-            let tied = self.nifty_zero_since.load(Ordering::Relaxed) != 0;
-            let line_ok = self.nifty_line_side_ok(s, want > 0);
-            let sideways = s.no_trade_sideways && self.nifty_sideways.load(Ordering::Relaxed);
-            nifty_trend_entry_gate(want, dir, pending, tied, line_ok, sideways)?;
-            // Anti-fake gate on the traded underlying's own candles: a stock leg
-            // riding a small fake breakout / reversal is blocked even though the
-            // NIFTY side itself still reads valid.
+            let sideways = false;
+            if nifty_dir_feature_on(s) {
+                let tied = self.nifty_zero_since.load(Ordering::Relaxed) != 0;
+                let line_ok = self.nifty_line_side_ok(s, want > 0);
+                nifty_trend_entry_gate(want, dir, pending, tied, line_ok, sideways, false)?;
+                // Double confirmation: with the per-stock switch ALSO ON, the
+                // committed NIFTY side must still match at fill (direction-level).
+                if s.stock_trend_on && dir.signum() != want {
+                    return Err(format!(
+                        "NIFTY side {} vs stock-trend entry {} - double confirmation blocked",
+                        nifty_dir_label(dir),
+                        nifty_dir_label(want)
+                    ));
+                }
+            }
+            // 3) Anti-fake gate on the traded underlying's own candles: a stock
+            // leg riding a small fake breakout / reversal is blocked even when the
+            // armed trend still reads valid.
             if let Some(u) = underlying_strategy(strat) {
+                if let Some(reason) = self.live_reversal_block(u.security_id, &u.exchange_segment, &tf, want) {
+                    return Err(reason);
+                }
                 self.anti_fake_entry_ok(u.security_id, &u.exchange_segment, &u.instrument, &tf, want > 0, s).await?;
             }
+            let source = if s.stock_trend_on && nifty_dir_feature_on(s) {
+                "stock+nifty"
+            } else if s.stock_trend_on {
+                "stock"
+            } else {
+                "nifty"
+            };
             return Ok(Some(json!({
-                "source": "nifty",
+                "source": source,
                 "side": want,
                 "dir": dir,
                 "pending": pending,
@@ -8413,6 +8484,59 @@ impl RealtimeState {
             })));
         }
         Ok(None)
+    }
+
+    /// Execution-time LIVE reversal veto.
+    ///
+    /// The scan's trend is latched to the last CLOSED candle, so during the
+    /// (multi-second) entry delay the live price can cross back through that bar
+    /// while the candle read still shows the old side. That is what let a signal
+    /// first meet on the prior trend, then fill into the opposite move. Compare
+    /// the current websocket price with the close of the bar the trend was read
+    /// on: if it has already moved against the intended side by more than a small
+    /// buffer, drop the (stale) entry and let the next scan arm a fresh one.
+    ///
+    /// Fails OPEN when there is no live price or series (never turns a feed gap
+    /// into a blocked entry) - the closed-candle trend gate already handles the
+    /// cold case.
+    fn live_reversal_block(&self, sid: i64, seg: &str, tf: &str, want: i64) -> Option<String> {
+        if want == 0 || sid <= 0 {
+            return None;
+        }
+        let cur = self.ltp_of(sid, seg);
+        if cur <= 0.0 {
+            return None;
+        }
+        let tf_read = if tf.eq_ignore_ascii_case("both") { "1min" } else { tf };
+        let bars = self
+            .dhan
+            .market
+            .live_bars_for(sid, seg, tf_read, Duration::from_secs(900))?;
+        if bars.len() < 2 {
+            return None;
+        }
+        let ref_close = bars[bars.len() - 2].close;
+        if ref_close <= 0.0 {
+            return None;
+        }
+        // Ignore sub-10bps noise; only a real cross back through the trend bar's
+        // close counts as an opposite move.
+        let buf = (ref_close * 0.001).max(0.01);
+        if want > 0 && cur < ref_close - buf {
+            return Some(format!(
+                "live price {} below trend-bar close {} - bullish entry already reversed",
+                round2(cur),
+                round2(ref_close)
+            ));
+        }
+        if want < 0 && cur > ref_close + buf {
+            return Some(format!(
+                "live price {} above trend-bar close {} - bearish entry already reversed",
+                round2(cur),
+                round2(ref_close)
+            ));
+        }
+        None
     }
 
     /// Paper Trade 2 per-instrument trend following. Unlike the NIFTY-trend
@@ -8424,6 +8548,209 @@ impl RealtimeState {
     /// `CE` builds the call leg only and `PE` builds the put leg only, so the
     /// trend can never trade the opposite side. Only runs on the Paper Trade 2
     /// engine.
+    /// Opt-in trend-flip exit. Called only after a CONFIRMED (closed-candle
+    /// latched) side flip, with the OLD side of that underlying. When the
+    /// `exit_on_trend_flip` setting is OFF (default) this is a no-op, so a flip
+    /// only stops new opposite-side entries and every running trade keeps its
+    /// own SL / trail / target. When ON, the still-open positions that were
+    /// opened on the old side are squared off through the normal exit path with
+    /// the neutral TREND_EXIT reason (never a "trend flip" tag). A held/neutral
+    /// read never reaches here, so a wobble cannot churn the book.
+    async fn exit_positions_on_trend_flip(&self, underlying: &str, old_side: i64) {
+        if old_side == 0 || underlying.is_empty() {
+            return;
+        }
+        let ids: Vec<(String, f64)> = {
+            let Some(d) = self.doc() else { return };
+            if !d.settings.exit_on_trend_flip {
+                return;
+            }
+            d.positions
+                .iter()
+                .filter(|p| !js(p, "status").eq_ignore_ascii_case("closing"))
+                .filter(|p| {
+                    let u = {
+                        let raw = js(p, "underlying");
+                        if raw.is_empty() {
+                            underlying_of(&js(p, "trading_symbol"), &js(p, "exchangeSegment"))
+                        } else {
+                            raw
+                        }
+                    };
+                    u.trim().eq_ignore_ascii_case(underlying.trim())
+                        && option_exposure_dir(&js(p, "side"), &js(p, "trading_symbol")) as i64 == old_side
+                })
+                .map(|p| (js(p, "id"), jf(p, "ltp")))
+                .collect()
+        };
+        for (id, ltp) in ids {
+            let _ = self.close_position(&id, "TREND_EXIT", ltp).await;
+        }
+    }
+
+    /// Per-stock trend following (Paper Trade 1 / Realtime 1). Each stock in the
+    /// live Top Movers / Liquid F&O universe is read on its OWN chart with the
+    /// operator's confirmation indicators; the committed side is cached so
+    /// `scanner_targets` can require it (and, when NIFTY trend is also ON, combine
+    /// it with the NIFTY side for strict double confirmation). Runs on the scanner
+    /// task with the same cadence / candle latch as the per-instrument engine.
+    async fn refresh_stock_trends(&self) {
+        let now = now_ms();
+        // Only the full stock engines (Realtime 1 / Paper Trade 1) carry a Top
+        // Movers + Liquid F&O option universe.
+        if self.indices_commodities_only() || self.equity_indicators_only() {
+            return;
+        }
+        let s = match self.doc() {
+            Some(d) => d.settings.clone(),
+            None => return,
+        };
+        if !s.stock_trend_on {
+            if let Ok(mut g) = self.stock_trend_picks.lock() {
+                *g = (now, Value::Null);
+            }
+            if let Ok(mut g) = self.stock_trend_status.lock() {
+                *g = Value::Null;
+            }
+            return;
+        }
+        if now - self.last_stock_trend.load(Ordering::Relaxed) < 2_500 {
+            return;
+        }
+        self.last_stock_trend.store(now, Ordering::Relaxed);
+        if !self.dhan.is_connected().await || self.dhan.user_active() {
+            return;
+        }
+        // Universe = the stocks actually in play: live Top Movers gainers/losers
+        // plus Liquid F&O gainers/losers/added and the operator's explicit picks.
+        let mut wanted: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        if s.movers_on {
+            let p = self.movers_cache.lock().map(|g| g.1.clone()).unwrap_or(Value::Null);
+            for key in ["gainers", "losers"] {
+                for r in jarr(&p, key) {
+                    let id = ji(&r, "securityId");
+                    if id > 0 {
+                        wanted.insert(id);
+                    }
+                }
+            }
+        }
+        if s.liquid_on {
+            let p = self.liquid_cache.lock().map(|g| g.1.clone()).unwrap_or(Value::Null);
+            for key in ["gainers", "losers", "added"] {
+                for r in jarr(&p, key) {
+                    let id = ji(&r, "securityId");
+                    if id > 0 {
+                        wanted.insert(id);
+                    }
+                }
+            }
+            for id in &s.liquid_list {
+                if *id > 0 {
+                    wanted.insert(*id);
+                }
+            }
+            if s.liquid_gainer > 0 {
+                wanted.insert(s.liquid_gainer);
+            }
+            if s.liquid_loser > 0 {
+                wanted.insert(s.liquid_loser);
+            }
+        }
+        let ids: Vec<i64> = wanted.into_iter().take(80).collect();
+        // Strict side pin: a stock's leg is decided by its mover bucket, never by
+        // its own chart read. +1 = Top Gainer (CE only), -1 = Top Loser (PE
+        // only). Liquid F&O fills gaps but never overrides a Top Movers pick;
+        // "added" / operator picks stay unpinned (own trend decides). This same
+        // map is what the UI shows as the trade side, so a gainer can never read
+        // "Side: PE" again - the own trend can only confirm or block it.
+        let mut pinned: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        if s.movers_on {
+            if let Ok(g) = self.movers_cache.lock() {
+                for r in jarr(&g.1, "gainers") {
+                    let id = ji(&r, "securityId");
+                    if id > 0 {
+                        pinned.insert(id, 1);
+                    }
+                }
+                for r in jarr(&g.1, "losers") {
+                    let id = ji(&r, "securityId");
+                    if id > 0 {
+                        pinned.insert(id, -1);
+                    }
+                }
+            }
+        }
+        if s.liquid_on {
+            if let Ok(g) = self.liquid_cache.lock() {
+                for r in jarr(&g.1, "gainers") {
+                    let id = ji(&r, "securityId");
+                    if id > 0 {
+                        pinned.entry(id).or_insert(1);
+                    }
+                }
+                for r in jarr(&g.1, "losers") {
+                    let id = ji(&r, "securityId");
+                    if id > 0 {
+                        pinned.entry(id).or_insert(-1);
+                    }
+                }
+            }
+        }
+        if let Ok(mut g) = self.stock_trend_last.lock() {
+            g.retain(|id, _| ids.contains(id));
+        }
+        if let Ok(mut g) = self.stock_trend_candle.lock() {
+            g.retain(|id, _| ids.contains(id));
+        }
+        let tf = nifty_timeframe(&s);
+        let conf = stock_trend_conf_inds(&s);
+        let mut rows: Vec<Value> = Vec::new();
+        let mut status: Vec<Value> = Vec::new();
+        for id in ids {
+            let Some((name, seg, inst)) =
+                crate::market::equity_meta(id).or_else(|| crate::market::symbol_meta(id))
+            else {
+                continue;
+            };
+            let prev = self.stock_trend_last.lock().ok().and_then(|g| g.get(&id).cloned());
+            let (raw_dir, votes, sideways, closed_time) =
+                self.instrument_trend(id, &seg, &inst, &tf, &conf, &s).await;
+            let latched = latch_trend_to_candle(&self.stock_trend_candle, id, raw_dir, closed_time, prev.as_ref());
+            let dir = if sideways { 0 } else { latched };
+            let (mut row, next) =
+                inst_trend_status_row_votes(id, &name, dir, prev.as_ref(), now, &conf, &votes);
+            if sideways {
+                row["sideways"] = json!(true);
+                row["trend"] = json!("SIDEWAYS");
+            }
+            // Overlay the strict mover pin onto the readout. `ownSide` is the
+            // stock's own chart read (used only as confirmation); `tradeSide` is
+            // the side the engine will actually arm its leg on. For a pinned
+            // mover the trade side is fixed by the bucket, so the own trend can
+            // only confirm it or block it - never flip it.
+            let pin = pinned.get(&id).copied().unwrap_or(0);
+            overlay_mover_pin(&mut row, pin, dir);
+            if let Some(v) = next {
+                if let Ok(mut g) = self.stock_trend_last.lock() {
+                    g.insert(id, v);
+                }
+            }
+            status.push(row);
+            // The gate keeps reading the OWN direction: it confirms that the
+            // pinned side is backed by the stock's chart and blocks otherwise.
+            if dir != 0 {
+                rows.push(json!({ "securityId": id, "side": if dir > 0 { "CE" } else { "PE" } }));
+            }
+        }
+        if let Ok(mut g) = self.stock_trend_picks.lock() {
+            *g = (now, json!(rows));
+        }
+        if let Ok(mut g) = self.stock_trend_status.lock() {
+            *g = json!(status);
+        }
+    }
+
     async fn refresh_index_comm_trends(&self) {
         if !self.indices_commodities_only() {
             return;
@@ -8443,6 +8770,10 @@ impl RealtimeState {
         let tf = nifty_timeframe(&s);
         let mut index_rows: Vec<Value> = Vec::new();
         let mut index_status: Vec<Value> = Vec::new();
+        // Opt-in exit-on-trend-flip: (underlying name, COMMITTED side) collected
+        // this refresh. Consumed AFTER the status locks are released so the exit
+        // never runs while a mutex is held.
+        let mut trend_side_keep: Vec<(String, i64)> = Vec::new();
         if self.allows_indices() && s.index_trend_on && !s.index_trend_conf_inds.is_empty() {
             if let Ok(mut g) = self.index_trend_last.lock() {
                 g.retain(|id, _| s.movers_indices.contains(id));
@@ -8467,6 +8798,9 @@ impl RealtimeState {
                     if let Ok(mut g) = self.index_trend_last.lock() {
                         g.insert(id, v);
                     }
+                }
+                if s.exit_on_trend_flip && dir != 0 {
+                    trend_side_keep.push((name.clone(), dir));
                 }
                 index_status.push(row);
                 if dir != 0 {
@@ -8507,6 +8841,9 @@ impl RealtimeState {
                         g.insert(id, v);
                     }
                 }
+                if s.exit_on_trend_flip && dir != 0 {
+                    trend_side_keep.push((name.clone(), dir));
+                }
                 comm_status.push(row);
                 if dir != 0 {
                     comm_rows.push(json!({ "securityId": id, "side": if dir > 0 { "CE" } else { "PE" } }));
@@ -8518,6 +8855,263 @@ impl RealtimeState {
         }
         if let Ok(mut g) = self.comm_trend_status.lock() {
             *g = json!(comm_status);
+        }
+
+        // Opt-in exit-on-trend-flip. OFF by default: a flip only stops new
+        // opposite entries and running trades are untouched. ON: keep this
+        // underlying's book on the committed trend side - any open position that
+        // sits on the OPPOSITE side is squared off (also catches positions opened
+        // before the setting was enabled; retried each refresh until flat, and a
+        // neutral/held read never contributes a side so a wobble cannot churn).
+        for (underlying, dir) in trend_side_keep {
+            self.exit_positions_on_trend_flip(&underlying, -dir).await;
+        }
+
+        // WS-PRIMARY WARM POOL (permanent, bounded).
+        //
+        // The scan resolves a strike only when a signal fires, then fills a few
+        // hundred ms later - too late for the live feed to have started streaming
+        // that fresh contract, which is exactly what forced the fill onto the slow
+        // wait-then-REST path. The trend picks above are committed ~2.5s ahead of
+        // the scan, so pre-resolve and subscribe the ARMED index/commodity side's
+        // option contract(s) NOW. By the time the signal fills, the websocket
+        // already holds a tick and the entry stays on the fast WS path.
+        //
+        // Scoped hard: only the armed underlyings (never the scanner universe),
+        // underlying->option only, and capped at 48 strikes, so it can never flood
+        // the feed or bloat the market caches. `watch_options_now` is deduped, so
+        // re-arming the same strikes every refresh is a no-op.
+        const MAX_WARM: usize = 48;
+        if self.indices_commodities_only() {
+            let mut armed: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            for r in index_rows.iter().chain(comm_rows.iter()) {
+                if let Some(id) = r.get("securityId").and_then(|v| v.as_i64()) {
+                    armed.insert(id);
+                }
+            }
+            if !armed.is_empty() {
+                let mut warm: Vec<(i64, String)> = Vec::new();
+                let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+                for t in self.scanner_targets(&s) {
+                    if warm.len() >= MAX_WARM {
+                        break;
+                    }
+                    if !armed.contains(&t.security_id) {
+                        continue;
+                    }
+                    let is_underlying = t.instrument.eq_ignore_ascii_case("INDEX")
+                        || t.exchange_segment.eq_ignore_ascii_case("IDX_I")
+                        || t.instrument.to_ascii_uppercase().starts_with("FUT");
+                    if !is_underlying {
+                        continue;
+                    }
+                    let spot = self.ltp_of(t.security_id, &t.exchange_segment);
+                    if spot <= 0.0 {
+                        continue;
+                    }
+                    for leg in self.resolve_option_strategies(&t, spot, &s, false, false) {
+                        if warm.len() >= MAX_WARM {
+                            break;
+                        }
+                        if leg.security_id > 0 && seen.insert(leg.security_id) {
+                            warm.push((leg.security_id, leg.exchange_segment.clone()));
+                        }
+                    }
+                }
+                if !warm.is_empty() {
+                    self.dhan.watch_options_now(&warm);
+                }
+            }
+        }
+    }
+
+    /// PERMANENT all-engine entry pre-warm (latency steps 1-4, 8-9).
+    ///
+    /// Pre-resolves the ATM +/- window (BOTH CE and PE) of every driving
+    /// underlying and pushes those contracts onto the live websocket BEFORE a
+    /// signal fires, so the entry path finds a warm LTP in the quote cache
+    /// instead of waiting for a first tick / REST round-trip. Bounded by an
+    /// adaptive window and a hard strike cap so it can never flood the feed; the
+    /// feed's own subscription book dedupes repeat calls.
+    async fn warm_entry_candidates(&self) {
+        if self.warm_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let now = now_ms();
+        if now - self.last_warm.load(Ordering::Relaxed) < WARM_REFRESH_MS {
+            self.warm_busy.store(false, Ordering::Release);
+            return;
+        }
+        self.last_warm.store(now, Ordering::Relaxed);
+        let (s, saved): (Settings, Vec<Strategy>) = {
+            let Some(d) = self.doc() else {
+                self.warm_busy.store(false, Ordering::Release);
+                return;
+            };
+            if !d.engine_on {
+                self.warm_busy.store(false, Ordering::Release);
+                return;
+            }
+            (d.settings.clone(), d.strategies.clone())
+        };
+        if !self.dhan.is_connected().await {
+            self.warm_busy.store(false, Ordering::Release);
+            return;
+        }
+        // Driver set: the live scanner universe (Top Movers / Liquid F&O /
+        // Commodities) plus every enabled saved strategy that resolves to an
+        // option. Armed trend/mover underlyings are sorted first so the cap
+        // shelters them when the universe is large.
+        let mut armed_ids: Vec<i64> = s.movers_indices.clone();
+        armed_ids.extend(s.commodity_list.iter().copied());
+        let mut unders: Vec<Strategy> = Vec::new();
+        let mut seen_und: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut consider = |st: Strategy, unders: &mut Vec<Strategy>| {
+            if st.security_id <= 0 || option_strike_type(&st.trading_symbol).is_some() {
+                return;
+            }
+            let is_underlying = st.instrument.eq_ignore_ascii_case("INDEX")
+                || st.exchange_segment.eq_ignore_ascii_case("IDX_I")
+                || st.instrument.to_ascii_uppercase().starts_with("FUT")
+                || !scrip::fno_underlying(&st.trading_symbol).is_empty();
+            if is_underlying && seen_und.insert(st.security_id) {
+                unders.push(st);
+            }
+        };
+        for t in self.scanner_targets(&s) {
+            consider(t, &mut unders);
+        }
+        for st in saved {
+            if st.enabled {
+                consider(st, &mut unders);
+            }
+        }
+        if unders.is_empty() {
+            self.warm_busy.store(false, Ordering::Release);
+            return;
+        }
+        unders.sort_by_key(|u| if armed_ids.contains(&u.security_id) { 0 } else { 1 });
+        // Adaptive window: narrower as the driver set grows (subscription budget).
+        let n = unders.len();
+        let base_w: usize = if n <= 4 { 3 } else if n <= 10 { 2 } else { 1 };
+        const WARM_MAX: usize = 96;
+        let mut warm: Vec<(i64, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for u in unders {
+            if warm.len() >= WARM_MAX {
+                break;
+            }
+            let spot = self.ltp_of(u.security_id, &u.exchange_segment);
+            if spot <= 0.0 {
+                continue;
+            }
+            // Volatility nudge: widen the window when this underlying's ATR is a
+            // meaningful fraction of spot, so fast movers keep their neighbours
+            // warm too.
+            let local_w = {
+                let key = format!(
+                    "{}:{}:{}:{}",
+                    u.security_id,
+                    u.exchange_segment.to_uppercase(),
+                    u.instrument.to_uppercase(),
+                    u.timeframe
+                );
+                let atr = self.cached_atr(&key, 120_000).unwrap_or(0.0);
+                if atr > 0.0 && atr / spot > 0.004 {
+                    (base_w + 1).min(6)
+                } else {
+                    base_w
+                }
+            };
+            self.warm_underlying(&u, spot, &s, local_w, WARM_MAX, &mut warm, &mut seen);
+        }
+        if !warm.is_empty() {
+            self.dhan.watch_options_now(&warm);
+        }
+        self.warm_busy.store(false, Ordering::Release);
+    }
+
+    /// Resolve and collect the ATM +/- `half` strikes (both CE and PE) of one
+    /// underlying, seeding the centre strikes' premium series and honouring the
+    /// global `cap`.
+    fn warm_underlying(
+        &self,
+        u: &Strategy,
+        spot: f64,
+        _s: &Settings,
+        half: usize,
+        cap: usize,
+        out: &mut Vec<(i64, String)>,
+        seen: &mut std::collections::HashSet<i64>,
+    ) {
+        if option_strike_type(&u.trading_symbol).is_some() {
+            return;
+        }
+        let Some(sc) = scrip::get() else { return };
+        let prefix = scrip::fno_underlying(&u.trading_symbol);
+        if prefix.is_empty() || spot <= 0.0 {
+            return;
+        }
+        let exch = sc.fno_exch(&u.exchange_segment, &prefix);
+        let Some(expiries) = sc.expiries_for(&prefix, exch) else { return };
+        let expiry = if self.indices_commodities_only() {
+            let chain = crate::optionchain::chain_expiries(
+                u.security_id,
+                &u.exchange_segment,
+                &u.trading_symbol,
+            );
+            chain
+                .into_iter()
+                .find(|e| {
+                    !e.is_empty()
+                        && sc
+                            .bucket(exch, &prefix, e)
+                            .map(|b| !b.is_empty())
+                            .unwrap_or(false)
+                })
+                .or_else(|| self.first_future_expiry(&expiries))
+        } else {
+            self.first_future_expiry(&expiries)
+        };
+        let Some(expiry) = expiry else { return };
+        let Some(bucket) = sc.bucket(exch, &prefix, &expiry) else { return };
+        let all: Vec<f64> = bucket.keys().map(|k| *k as f64 / 100.0).collect();
+        if all.is_empty() {
+            return;
+        }
+        let mut atm = 0usize;
+        let mut best = f64::MAX;
+        for (i, strike) in all.iter().enumerate() {
+            let d = (strike - spot).abs();
+            if d < best {
+                best = d;
+                atm = i;
+            }
+        }
+        let lo = atm.saturating_sub(half);
+        let hi = (atm + half + 1).min(all.len());
+        for i in lo..hi {
+            for ot in ["CE", "PE"] {
+                if out.len() >= cap {
+                    return;
+                }
+                if let Some(c) = self.contract_for_strike(u, &expiry, all[i], ot, &prefix, exch) {
+                    if c.security_id > 0 && seen.insert(c.security_id) {
+                        // Seed the centre strikes' premium series ahead of the
+                        // signal so the entry scan never hits the cold-seed REST
+                        // path for the contract it is most likely to trade.
+                        if i == atm {
+                            self.request_candle_seed(
+                                c.security_id,
+                                &c.exchange_segment,
+                                &c.instrument,
+                                &c.timeframe,
+                            );
+                        }
+                        out.push((c.security_id, c.exchange_segment.clone()));
+                    }
+                }
+            }
         }
     }
 
@@ -9837,6 +10431,142 @@ impl RealtimeState {
     /// running on the premium chart, keep only the committed trend side, drop
     /// both legs of an underlying that has no committed side yet, and leave
     /// spot-routed / uncovered underlyings untouched. No-op outside premium mode.
+    /// The side the cached per-stock trend scan holds for `sid` (+1 CE / -1 PE /
+    /// 0 neutral/not yet read).
+    fn stock_trend_dir(&self, sid: i64) -> i64 {
+        let payload = self.stock_trend_picks.lock().ok().map(|g| g.1.clone()).unwrap_or(Value::Null);
+        payload
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| ji(r, "securityId") == sid))
+            .and_then(|r| r.get("side").and_then(|v| v.as_str()))
+            .map(|side| {
+                if side.eq_ignore_ascii_case("CE") {
+                    1
+                } else if side.eq_ignore_ascii_case("PE") {
+                    -1
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0)
+    }
+
+    /// Combined trend gate for a Top Movers / Liquid F&O leg on side `bull`.
+    ///   * `stock_trend_on`  -> that stock's OWN trend must resolve `bull`.
+    ///   * NIFTY trend ON    -> the committed NIFTY side must ALSO be `bull`.
+    /// With BOTH masters ON the leg needs both reads (strict double confirmation);
+    /// with only one ON that one decides; with neither ON this is a no-op and the
+    /// per-side indicator filters gate the leg exactly as before.
+    fn stock_leg_trend_ok(&self, s: &Settings, sid: i64, bull: bool) -> bool {
+        let stock_on = s.stock_trend_on;
+        let nifty_on = nifty_dir_feature_on(s);
+        if !stock_on && !nifty_on {
+            return true;
+        }
+        if stock_on {
+            let dir = self.stock_trend_dir(sid);
+            if (bull && dir != 1) || (!bull && dir != -1) {
+                return false;
+            }
+        }
+        if nifty_on {
+            let nd = self.nifty_dir.load(Ordering::Relaxed);
+            if (bull && nd <= 0) || (!bull && nd >= 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Strict per-stock NEUTRAL / opposite-side barrier applied at FILL time, not
+    /// only when the scanner arms the leg. A Top Movers / Liquid F&O leg whose
+    /// underlying's own trend currently reads NEUTRAL must not execute - this
+    /// also catches a leg armed on an earlier scan that was kept around after its
+    /// own read rolled to NEUTRAL (the displayed status is the source of truth).
+    /// A leg whose own read points the opposite way is blocked too. No-op when
+    /// both trend masters are OFF (legacy behaviour preserved).
+    fn stock_entry_trend_block(&self, s: &Settings, strat: &Strategy) -> Option<String> {
+        if strat.manual || !(strat.movers_leg || strat.liquid_leg) {
+            return None;
+        }
+        let sid = underlying_strategy(strat)
+            .map(|u| u.security_id)
+            .unwrap_or(strat.security_id);
+        if self.stock_leg_trend_ok(s, sid, strategy_is_bull(strat)) {
+            return None;
+        }
+        Some(if s.stock_trend_on && self.stock_trend_dir(sid) == 0 {
+            "per-stock trend NEUTRAL - strict no-entry".to_string()
+        } else if s.stock_trend_on {
+            "per-stock trend opposite side - no-entry".to_string()
+        } else {
+            "NIFTY trend disagrees / neutral - no-entry".to_string()
+        })
+    }
+
+    /// Strict "No trade on sideways trend" barrier. When the switch is ON, the
+    /// trade's UNDERLYING instrument (spot the leg is driven by; the index /
+    /// commodity itself for a non-option leg) is run through the same composite
+    /// range-regime detector (`sideways_read`: ADX, Choppiness, EMA slope, range
+    /// compression, distance from EMA). A sideways verdict blocks the entry for
+    /// THAT instrument on EVERY book and EVERY trend engine - it OVERRIDES the
+    /// NIFTY / index / commodity / per-stock trend-following direction, so a
+    /// committed bullish trend can never buy a CE into a range-bound tape.
+    /// Regime bars unavailable = fail closed (no new trade), matching the switch
+    /// semantics. Manual orders are exempt (operator override).
+    async fn sideways_entry_block(&self, s: &Settings, strat: &Strategy) -> Option<String> {
+        if !s.no_trade_sideways || strat.manual {
+            return None;
+        }
+        let source = if is_option_leg(strat) {
+            underlying_strategy(strat).unwrap_or_else(|| strat.clone())
+        } else {
+            strat.clone()
+        };
+        // Use the SAME timeframe set the trend readout draws from, so a visible
+        // SIDEWAYS status is always backed by a block: with "both", the 1 min and
+        // 5 min are checked and EITHER one sideways blocks (matching
+        // `instrument_trend`). Reading a different tf here would let a 5 min range
+        // show SIDEWAYS yet still trade off a trending 1 min.
+        let engine_tf_s = nifty_timeframe(s);
+        let tfs: Vec<&str> = if engine_tf_s.eq_ignore_ascii_case("both") {
+            vec!["1min", "5min"]
+        } else {
+            vec![engine_tf_s.as_str()]
+        };
+        for tf in tfs {
+            let candles = match self
+                .live_candles(source.security_id, &source.exchange_segment, &source.instrument, tf)
+                .await
+            {
+                Ok(c) if c.len() >= 35 => c,
+                Ok(_) => {
+                    return Some(
+                        "sideways detector: not enough bars for the range check - strict no-entry"
+                            .to_string(),
+                    )
+                }
+                Err(e) => {
+                    return Some(format!(
+                        "sideways detector: bars unavailable ({e}) - strict no-entry"
+                    ))
+                }
+            };
+            let Some(read) = sideways_read(&candles) else {
+                return Some(
+                    "sideways detector: range check unavailable - strict no-entry".to_string(),
+                );
+            };
+            if read.sideways {
+                return Some(format!(
+                    "sideways regime {tf} - strict no-entry, trend following overridden (ADX {:.1}, CHOP {:.1}, slope {:.2} ATR, score {})",
+                    read.adx, read.chop, read.slope_atr, read.score
+                ));
+            }
+        }
+        None
+    }
+
     fn apply_premium_trend_pin(&self, settings: &Settings, out: Vec<Strategy>) -> Vec<Strategy> {
         out.into_iter()
             .filter(|s| {
@@ -9949,13 +10679,17 @@ impl RealtimeState {
                 crate::market::symbol_meta(sid)
             };
             let Some((name, seg, inst)) = meta else { return };
-            // Strict Target Lab owns the leg for the underlyings it covers: the
-            // scan builds only the plan's CE/PE side and ignores the indicator
-            // filters' own side / Top-Movers pin. With no fresh plan
-            // (disconnected, cold or stale) `force` is used normally; confidence
-            // never weakens a fresh plan's leg (it only gates auto-cut/exit).
+            // Top Movers / Liquid F&O legs are STRICTLY side-pinned by the
+            // scanner: a Top Gainer is only ever a CE leg and a Top Loser is only
+            // ever a PE leg. That scanner pin is authoritative - a fresh Target
+            // Lab plan, a manual override or the global option-side filter can at
+            // most SUPPRESS the leg (build nothing), never flip it to the
+            // opposite side. Only non-mover legs let Strict Target Lab own the
+            // side. Confidence never weakens a leg (it only gates auto-cut/exit).
             let plan_force = target_plan_side_for(settings, &name);
-            let force = plan_force.or(force);
+            let scan_pin = if movers_leg || liquid_leg { force } else { None };
+            let from_plan = scan_pin.is_none() && plan_force.is_some();
+            let force = scan_pin.or(plan_force).or(force);
             // "Strike: Option Type" (Both CE & PE / Call / Put) RESTRICTS which
             // legs the automatic universe may build on top of every scanner pin:
             // "Call (CE)" arms only call legs and "Put (PE)" only put legs, while
@@ -9963,7 +10697,7 @@ impl RealtimeState {
             // side builds NOTHING (a bearish stock is never silently converted
             // into a call). Strict Target Lab plans and manual-strike overrides
             // own their leg and are never restricted.
-            let force = if plan_force.is_none() && !settings.manual_strikes_enabled {
+            let force = if !from_plan && !settings.manual_strikes_enabled {
                 match settings.option_side.to_ascii_uppercase().as_str() {
                     // Bearish pin excluded outright; an unpinned underlying builds
                     // only the call leg.
@@ -10102,12 +10836,7 @@ impl RealtimeState {
         if settings.movers_on || nifty_owns_indices {
             let payload = self.movers_cache.lock().map(|g| g.1.clone()).unwrap_or(Value::Null);
             if settings.movers_on && !indices_only {
-                let sideways_block = settings.no_trade_sideways
-                    && nifty_dir_feature_on(settings)
-                    && self.nifty_sideways.load(Ordering::Relaxed);
-                let (movers_bull, movers_bear) = if sideways_block {
-                    (false, false)
-                } else if nifty_dir_feature_on(settings) {
+                let (movers_bull, movers_bear) = if nifty_dir_feature_on(settings) {
                     let dir = self.nifty_dir.load(Ordering::Relaxed);
                     (
                         dir > 0 && self.nifty_strict_side_ok(settings, true),
@@ -10118,12 +10847,18 @@ impl RealtimeState {
                 };
                 if movers_bull {
                     for r in jarr(&payload, "gainers") {
-                        add(&mut out, &mut seen, ji(&r, "securityId"), Some(true), true, true, true, false, settings);
+                        let sid = ji(&r, "securityId");
+                        if self.stock_leg_trend_ok(settings, sid, true) {
+                            add(&mut out, &mut seen, sid, Some(true), true, true, true, false, settings);
+                        }
                     }
                 }
                 if movers_bear {
                     for r in jarr(&payload, "losers") {
-                        add(&mut out, &mut seen, ji(&r, "securityId"), Some(false), true, true, true, false, settings);
+                        let sid = ji(&r, "securityId");
+                        if self.stock_leg_trend_ok(settings, sid, false) {
+                            add(&mut out, &mut seen, sid, Some(false), true, true, true, false, settings);
+                        }
                     }
                 }
             }
@@ -10150,19 +10885,33 @@ impl RealtimeState {
             let payload = self.liquid_cache.lock().map(|g| g.1.clone()).unwrap_or(Value::Null);
             if !indices_only {
                 for r in jarr(&payload, "gainers") {
-                    add(&mut out, &mut seen, ji(&r, "securityId"), Some(true), allow_bull, allow_bear, true, true, settings);
+                    let sid = ji(&r, "securityId");
+                    if self.stock_leg_trend_ok(settings, sid, true) {
+                        add(&mut out, &mut seen, sid, Some(true), allow_bull, allow_bear, true, true, settings);
+                    }
                 }
                 for r in jarr(&payload, "losers") {
-                    add(&mut out, &mut seen, ji(&r, "securityId"), Some(false), allow_bull, allow_bear, true, true, settings);
+                    let sid = ji(&r, "securityId");
+                    if self.stock_leg_trend_ok(settings, sid, false) {
+                        add(&mut out, &mut seen, sid, Some(false), allow_bull, allow_bear, true, true, settings);
+                    }
                 }
                 for r in jarr(&payload, "added") {
-                    add(&mut out, &mut seen, ji(&r, "securityId"), None, allow_bull, allow_bear, true, true, settings);
+                    let sid = ji(&r, "securityId");
+                    // Hand-added stocks build BOTH legs, each still gated by its
+                    // own trend side and its own indicator filter set.
+                    if self.stock_leg_trend_ok(settings, sid, true) {
+                        add(&mut out, &mut seen, sid, Some(true), allow_bull, allow_bear, true, true, settings);
+                    }
+                    if self.stock_leg_trend_ok(settings, sid, false) {
+                        add(&mut out, &mut seen, sid, Some(false), allow_bull, allow_bear, true, true, settings);
+                    }
                 }
             }
-            if settings.liquid_gainer > 0 {
+            if settings.liquid_gainer > 0 && self.stock_leg_trend_ok(settings, settings.liquid_gainer, true) {
                 add(&mut out, &mut seen, settings.liquid_gainer, Some(true), allow_bull, allow_bear, true, true, settings);
             }
-            if settings.liquid_loser > 0 {
+            if settings.liquid_loser > 0 && self.stock_leg_trend_ok(settings, settings.liquid_loser, false) {
                 add(&mut out, &mut seen, settings.liquid_loser, Some(false), allow_bull, allow_bear, true, true, settings);
             }
         }
@@ -10221,10 +10970,6 @@ impl RealtimeState {
         // of both. Only F&O-stock underlyings ever run - an index or commodity
         // pick is dropped.
         if nifty_dir_feature_on(settings) && !indices_only {
-            let sideways_block = settings.no_trade_sideways && self.nifty_sideways.load(Ordering::Relaxed);
-            if sideways_block {
-                return self.apply_premium_trend_pin(settings, out);
-            }
             let payload = self.nifty_picks.lock().map(|g| g.1.clone()).unwrap_or(Value::Null);
             for p in jarr(&payload, "picks") {
                 let sid = ji(&p, "underlyingSecurityId");
@@ -10242,6 +10987,16 @@ impl RealtimeState {
                 let Some((_, seg, inst)) = crate::market::symbol_meta(sid) else { continue };
                 if category_for(&seg, &inst) != StratCat::Fno {
                     continue;
+                }
+                // When per-stock trend following is ON, a NIFTY-trend pick must
+                // ALSO clear that stock's own trend (double confirmation).
+                if settings.stock_trend_on {
+                    if force.is_none() {
+                        continue;
+                    }
+                    if !self.stock_leg_trend_ok(settings, sid, force == Some(true)) {
+                        continue;
+                    }
                 }
                 add(&mut out, &mut seen, sid, force, allow_bull, allow_bear, false, false, settings);
             }
@@ -10395,9 +11150,45 @@ impl RealtimeState {
             i64::MAX
         };
         if pass_budget_on && !strategies.is_empty() {
-            let n = strategies.len();
-            let off = (self.scan_passes.load(Ordering::Relaxed).max(0) as usize) % n;
-            strategies.rotate_left(off);
+            // Priority pass (latency step 5): armed index/commodity underlyings
+            // and strategies that already have a pending entry-timing episode go
+            // FIRST, so the 400ms budget can never starve the instruments that
+            // are about to fire. The remaining strategies keep the fair rotation.
+            let mut armed_ids: std::collections::HashSet<i64> =
+                settings0.movers_indices.iter().copied().collect();
+            armed_ids.extend(settings0.commodity_list.iter().copied());
+            for picks in [&self.index_trend_picks, &self.comm_trend_picks] {
+                if let Ok(g) = picks.lock() {
+                    if let Some(a) = g.1.as_array() {
+                        for r in a {
+                            if let Some(id) = r.get("securityId").and_then(|v| v.as_i64()) {
+                                armed_ids.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            let pending_ids: std::collections::HashSet<String> = self
+                .et_pending
+                .lock()
+                .map(|m| {
+                    m.keys()
+                        .map(|k| k.split("::").next().unwrap_or(k).to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_prio = |s: &Strategy| {
+                armed_ids.contains(&s.security_id) || pending_ids.contains(&s.id)
+            };
+            let (mut prio, mut rest): (Vec<Strategy>, Vec<Strategy>) =
+                strategies.into_iter().partition(|s| is_prio(s));
+            if !rest.is_empty() {
+                let n = rest.len();
+                let off = (self.scan_passes.load(Ordering::Relaxed).max(0) as usize) % n;
+                rest.rotate_left(off);
+            }
+            prio.extend(rest);
+            strategies = prio;
         }
         for mut strat in strategies {
             if pass_budget_on && now_ms() > pass_deadline {
@@ -10752,6 +11543,45 @@ impl RealtimeState {
                 }
             }
             if !all_pass {
+                if self.end_signal_if_due(&strat.id) {
+                    self.clear_signal_edge(&strat.id);
+                }
+                if settings.entry_latch_on {
+                    self.latch_note_gate_off(&strat.id, settings.entry_latch_secs);
+                }
+                continue;
+            }
+            // Strict "No trade on sideways trend" barrier: an instrument in a
+            // range-bound regime must not take ANY new trend-follow entry, in any
+            // tab, even when NIFTY / index / commodity trend following points a
+            // side. This OVERRIDES the trend direction.
+            if let Some(reason) = self.sideways_entry_block(&settings, &strat).await {
+                self.note_blocker("info", "sideways", &strat.name, &format!("{} - {reason}", strat.name));
+                self.log_throttled(
+                    &format!("sideways:{}", strat.id),
+                    10_000,
+                    "info",
+                    &format!("skip entry {}: {reason}", strat.name),
+                );
+                if self.end_signal_if_due(&strat.id) {
+                    self.clear_signal_edge(&strat.id);
+                }
+                if settings.entry_latch_on {
+                    self.latch_note_gate_off(&strat.id, settings.entry_latch_secs);
+                }
+                continue;
+            }
+            // Strict per-stock trend barrier: if this leg's underlying currently
+            // reads NEUTRAL (or the opposite side), do not execute. This covers a
+            // leg left armed by an earlier scan after the stock rolled to NEUTRAL.
+            if let Some(reason) = self.stock_entry_trend_block(&settings, &strat) {
+                self.note_blocker("info", "stock-trend", &strat.name, &format!("{} - {reason}", strat.name));
+                self.log_throttled(
+                    &format!("stockneutral:{}", strat.id),
+                    10_000,
+                    "info",
+                    &format!("skip entry {}: {reason}", strat.name),
+                );
                 if self.end_signal_if_due(&strat.id) {
                     self.clear_signal_edge(&strat.id);
                 }
@@ -11125,7 +11955,10 @@ impl RealtimeState {
                 // is consumed here - it is never queued/retried, so it can never fill
                 // minutes later at a worse price once margin frees. A genuinely new
                 // signal after the pulse ends is still allowed.
-                if settings.skip_on_margin_block {
+                // Permanent latency step 7: under strict-SLA mode a margin-blocked
+                // signal is consumed up-front too, so it can never sit in a retry
+                // loop and fill late once margin frees.
+                if settings.skip_on_margin_block || settings.strict_entry_sla_on {
                     let leg_ltp = self.ltp_of(leg.security_id, &leg.exchange_segment);
                     if leg_ltp > 0.0 {
                         if let Some(reason) = self.early_margin_skip_reason(leg, leg_ltp) {
@@ -11302,6 +12135,22 @@ impl RealtimeState {
                                     10_000,
                                     "warn",
                                     &format!("skip (margin unavailable, no late entry) {name} -> {trade_sym}: {e}"),
+                                );
+                            } else if e.starts_with("strict sla:") {
+                                // Strict SLA expired: consume the edge so this
+                                // stale signal is dropped, not retried.
+                                me.consume_signal_for_margin(&sid);
+                                me.note_blocker(
+                                    "warn",
+                                    "strict-sla",
+                                    &name,
+                                    &format!("{name} -> {trade_sym}: {e}"),
+                                );
+                                me.log_throttled(
+                                    &format!("strictskip:{sid}"),
+                                    10_000,
+                                    "warn",
+                                    &format!("skip (strict SLA exceeded, no late entry) {name} -> {trade_sym}: {e}"),
                                 );
                             } else {
                                 me.release_fresh_edge(&sid);
@@ -13183,17 +14032,32 @@ impl RealtimeState {
         prefix: &str,
         exch: &str,
     ) -> Option<Strategy> {
+        let key = format!(
+            "{}|{}|{}|{}|{}",
+            exch.to_uppercase(),
+            prefix.to_uppercase(),
+            expiry,
+            (strike * 100.0).round() as i64,
+            ot.to_uppercase()
+        );
+        if let Ok(g) = self.contract_cache.lock() {
+            if let Some((sid, sym, seg, inst)) = g.get(&key) {
+                let mut out = strat.clone();
+                out.security_id = *sid;
+                out.exchange_segment = seg.clone();
+                out.instrument = inst.clone();
+                out.trading_symbol = sym.clone();
+                return Some(out);
+            }
+        }
         let sc = scrip::get()?;
         let res = sc.resolve(&strat.trading_symbol, expiry, strike, ot, &strat.exchange_segment)?;
         let seg = fno_segment(exch);
-        let mut out = strat.clone();
-        out.security_id = res.security_id;
-        out.exchange_segment = seg.to_string();
         // Dhan needs OPTIDX for index options, OPTSTK for stock options and
         // OPTFUT for MCX commodity options; the wrong type makes `/charts`
         // answer an empty payload (or one junk bar), so a commodity CE/PE leg
         // would never resolve.
-        out.instrument = if scrip::is_index_prefix(prefix) {
+        let instrument = if scrip::is_index_prefix(prefix) {
             "OPTIDX"
         } else if exch.eq_ignore_ascii_case("MCX") {
             "OPTFUT"
@@ -13201,6 +14065,24 @@ impl RealtimeState {
             "OPTSTK"
         }
         .to_string();
+        if let Ok(mut g) = self.contract_cache.lock() {
+            if g.len() > 8192 {
+                g.clear();
+            }
+            g.insert(
+                key,
+                (
+                    res.security_id,
+                    res.trading_symbol.clone(),
+                    seg.to_string(),
+                    instrument.clone(),
+                ),
+            );
+        }
+        let mut out = strat.clone();
+        out.security_id = res.security_id;
+        out.exchange_segment = seg.to_string();
+        out.instrument = instrument;
         out.trading_symbol = res.trading_symbol;
         Some(out)
     }
@@ -13814,7 +14696,15 @@ impl RealtimeState {
         self.request_candle_seed(res.security_id, &res.exchange_segment, &res.instrument, &res.timeframe);
         let c = match c {
             Some(c) if c.len() >= 3 => c,
-            _ => self.synthetic_premium_series(&res).await?,
+            _ => match self
+                .rest_candles_bounded(res.security_id, &res.exchange_segment, &res.instrument, &res.timeframe)
+                .await
+            {
+                // Real fetched candles let the indicator gate run on live data
+                // instead of a flat synthetic series.
+                Some(raw) if raw.len() >= 3 => apply_engine_chart(raw, settings),
+                _ => self.synthetic_premium_series(&res).await?,
+            },
         };
         Some((res, c))
     }
@@ -13874,6 +14764,10 @@ impl RealtimeState {
             }
         }
         let mut out: Vec<(Strategy, Vec<Candle>)> = Vec::with_capacity(legs.len());
+        // Bound the number of inline REST candle fetches per scan so a broad cold
+        // ladder can never stall the shared scan path; the rest warm from the
+        // background seed and are retried on the next pass.
+        let mut inline_fetch_budget = 3usize;
         for leg in legs {
             // Ask for a background REST seed of this exact series on first sight so
             // the premium chart is never empty just because the contract is new.
@@ -13883,6 +14777,22 @@ impl RealtimeState {
                 .await
             {
                 Ok(c) if c.len() >= 3 => c,
+                // Cold premium chart: fetch the real option candles (guaranteed,
+                // bounded) so the per-strike indicator gate runs on real data
+                // instead of a flat synthetic series.
+                _ if inline_fetch_budget > 0 => {
+                    inline_fetch_budget -= 1;
+                    match self
+                        .rest_candles_bounded(leg.security_id, &leg.exchange_segment, &leg.instrument, &leg.timeframe)
+                        .await
+                    {
+                        Some(raw) if raw.len() >= 3 => apply_engine_chart(raw, settings),
+                        _ => match self.synthetic_premium_series(&leg).await {
+                            Some(c) => c,
+                            None => continue,
+                        },
+                    }
+                }
                 // Fewer than 3 tick-built bars (a brand-new strike): do NOT drop
                 // the leg. Synthesise a minimal series from the live/REST/close
                 // premium so the leg is tradable immediately.
@@ -13953,6 +14863,36 @@ impl RealtimeState {
             }
         }
         0.0
+    }
+
+    /// Bounded, guaranteed inline REST candle fetch for the entry-side
+    /// confirmation gates. It is only paid when the tick-native series is missing
+    /// or too short, skips when the shared Dhan data gate is holding, and seeds the
+    /// fetched bars so the next read is warm. This is what lets the trend / premium
+    /// gate always be evaluated on real fetched data instead of failing on a cold
+    /// series.
+    async fn rest_candles_bounded(
+        &self,
+        sid: i64,
+        exch: &str,
+        inst: &str,
+        tf: &str,
+    ) -> Option<Vec<Candle>> {
+        if sid <= 0 || self.dhan.rate_limited() {
+            return None;
+        }
+        let fetched = tokio::time::timeout(
+            Duration::from_millis(3000),
+            self.dhan.fetch_candles(sid, exch, inst, tf),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(c)) if !c.is_empty() => {
+                self.dhan.market.seed_bars(sid, exch, tf, c.clone());
+                Some(c)
+            }
+            _ => None,
+        }
     }
 
     /// Volatility-based AI levels: ATR from recent candles sets the stop at
@@ -14186,15 +15126,45 @@ impl RealtimeState {
         let me = self.clone();
         let id = id.to_string();
         let strat = strat.clone();
-        // Warm the premium DURING the delay window (concurrently with the sleep)
-        // so the fill at the deadline can use a cached price instead of blocking
-        // on the feed's first tick or a REST round-trip after the delay is over.
+        // Warm the PREMIUM during the delay window, not just the raw leg.
+        // An index strategy actually books a RESOLVED option, so warming the
+        // index itself does nothing: the option tick is still cold when
+        // `open_entry_inner` resolves it and it has to wait for the feed
+        // (1200ms) or a REST round-trip (2500ms). Resolve the option HERE,
+        // subscribe it on the websocket immediately, and warm its premium into
+        // the LTP cache so the fill at the deadline is instant.
         {
             let warm = me.clone();
-            let sid = strat.security_id;
-            let ex = strat.exchange_segment.clone();
+            let base = strat.clone();
             tokio::spawn(async move {
-                if sid > 0 && warm.ltp_of(sid, &ex) <= 0.0 && warm.dhan.is_connected().await {
+                if !warm.dhan.is_connected().await {
+                    return;
+                }
+                let settings = warm.doc().map(|d| d.settings.clone()).unwrap_or_default();
+                let (sid, ex) = if base.instrument.eq_ignore_ascii_case("INDEX")
+                    || base.exchange_segment.eq_ignore_ascii_case("IDX_I")
+                {
+                    let spot = warm.ltp_of(base.security_id, &base.exchange_segment);
+                    if spot > 0.0 {
+                        match warm.resolve_option_strategy(&base, spot, &settings, false, false) {
+                            Some(opt) => (opt.security_id, opt.exchange_segment.clone()),
+                            None => (base.security_id, base.exchange_segment.clone()),
+                        }
+                    } else {
+                        (base.security_id, base.exchange_segment.clone())
+                    }
+                } else {
+                    (base.security_id, base.exchange_segment.clone())
+                };
+                if sid <= 0 {
+                    return;
+                }
+                // Subscribe first so the live tick can land during the delay.
+                warm.dhan.subscribe_options(&[(sid, ex.clone())]).await;
+                // Pre-seed the premium candle series too, so the delayed fill's
+                // scan path never waits on the cold-seed REST round-trip.
+                warm.request_candle_seed(sid, &ex, &base.instrument, &base.timeframe);
+                if warm.ltp_of(sid, &ex) <= 0.0 && !warm.dhan.rate_limited() {
                     if let Ok(v) = tokio::time::timeout(
                         Duration::from_millis(900),
                         warm.fetch_ltp(sid, &ex),
@@ -14304,6 +15274,18 @@ impl RealtimeState {
                         // block must NOT hand the edge back - doing so is exactly
                         // what let the same signal re-queue and fill minutes later
                         // at a worse price. Consume it instead.
+                        //
+                        // Also drop the entry-timing `metAt` stamp for BOTH the
+                        // queued key and the leg id. The stamp is keyed by the
+                        // scan id, and a delayed failure used to clear only the
+                        // resolved leg's id, so the stamp froze at the FIRST hold
+                        // and the next eventual fill reported the whole gap
+                        // (210s / 532s phantom "delays"). A failed attempt must
+                        // let the next scan start a fresh episode.
+                        if let Ok(mut m) = me.et_pending.lock() {
+                            m.remove(&id);
+                            m.remove(&strat.id);
+                        }
                         if me.skip_margin_block_enabled() && e.starts_with("trade blocked:") {
                             me.consume_signal_for_margin(&strat.id);
                             me.note_blocker(
@@ -14318,6 +15300,27 @@ impl RealtimeState {
                                 "warn",
                                 &format!(
                                     "skip (margin unavailable, no late entry) {} -> {}: {e}",
+                                    strat.name, strat.trading_symbol
+                                ),
+                            );
+                        } else if e.starts_with("strict sla:") {
+                            // Strict SLA expired: the trade is DROPPED, not retried.
+                            // Consume the edge (exactly like the margin skip) so the
+                            // still-true gate cannot re-queue and fill later at a
+                            // chased price.
+                            me.consume_signal_for_margin(&strat.id);
+                            me.note_blocker(
+                                "warn",
+                                "strict-sla",
+                                &strat.name,
+                                &format!("{} -> {}: {e}", strat.name, strat.trading_symbol),
+                            );
+                            me.log_throttled(
+                                &format!("strictskip:{}", strat.id),
+                                10_000,
+                                "warn",
+                                &format!(
+                                    "skip (strict SLA exceeded, no late entry) {} -> {}: {e}",
                                     strat.name, strat.trading_symbol
                                 ),
                             );
@@ -14800,21 +15803,25 @@ impl RealtimeState {
                 ltp = self
                     .wait_feed_ltp(strat.security_id, &exch, ENTRY_FEED_LTP_WAIT_MS)
                     .await;
-                if ltp <= 0.0 {
-                    // Fallback 1: REST LTP (same source the live books use).
-                    if let Ok(v) = tokio::time::timeout(
-                        Duration::from_millis(2500),
-                        self.fetch_ltp(strat.security_id, &exch),
-                    )
-                    .await
-                    {
-                        ltp = v;
-                    }
-                }
             }
             if ltp <= 0.0 {
-                // Fallback 2: last close already in the candle series.
+                // Fallback 1: last close already in the candle series (tick-built
+                // or seeded).
                 ltp = self.last_series_close(strat.security_id, &exch, &strat.timeframe);
+            }
+            if ltp <= 0.0 && connected && !self.dhan.rate_limited() {
+                // Fallback 2 (guaranteed fetch): bounded REST LTP so a cold or
+                // stalled websocket can never leave the paper entry without a
+                // price. The user's rule: premium must always be fetched under any
+                // condition.
+                if let Ok(v) = tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    self.fetch_ltp(strat.security_id, &exch),
+                )
+                .await
+                {
+                    ltp = v;
+                }
             }
             if ltp <= 0.0 && !connected {
                 return Err("paper: Dhan not connected - header se Connect karo".into());
@@ -14858,9 +15865,18 @@ impl RealtimeState {
                     } else {
                         0.0
                     };
-                    if px <= 0.0 && connected {
-                        // Same fallback chain as the underlying leg: REST LTP,
-                        // then the last known candle close.
+                    if px <= 0.0 {
+                        // Fallback 1: last close already held in the candle series.
+                        px = self.last_series_close(
+                            strat.security_id,
+                            &exch,
+                            &strat.timeframe,
+                        );
+                    }
+                    if px <= 0.0 && connected && !self.dhan.rate_limited() {
+                        // Fallback 2 (guaranteed fetch): bounded REST LTP for the
+                        // resolved option premium, so "no option premium" can never
+                        // block a valid paper entry while REST is healthy.
                         if let Ok(v) = tokio::time::timeout(
                             Duration::from_millis(2500),
                             self.fetch_ltp(strat.security_id, &exch),
@@ -14869,13 +15885,6 @@ impl RealtimeState {
                         {
                             px = v;
                         }
-                    }
-                    if px <= 0.0 {
-                        px = self.last_series_close(
-                            strat.security_id,
-                            &exch,
-                            &strat.timeframe,
-                        );
                     }
                     if px <= 0.0 && !connected {
                         return Err("paper: Dhan not connected - header se Connect karo".into());
@@ -14946,6 +15955,18 @@ impl RealtimeState {
         // spot-candle rule is enforced here too - Top Gainer needs a green forming
         // candle, Top Loser a red one. Returns an error so the caller releases the
         // signal and retries on a later scan instead of consuming it.
+        // Strict "No trade on sideways trend" barrier at the fill instant, before
+        // any trend-following exemption: a range-bound underlying blocks the
+        // entry on every book and overrides the committed trend side.
+        if let Some(reason) = self.sideways_entry_block(&settings, &strat).await {
+            return Err(format!("sideways: {reason}"));
+        }
+        // Strict per-stock trend barrier at the fill instant: a Top Movers /
+        // Liquid F&O leg whose underlying reads NEUTRAL (or the opposite side)
+        // must not execute, even if it was armed by an earlier scan.
+        if let Some(reason) = self.stock_entry_trend_block(&settings, &strat) {
+            return Err(format!("stock trend: {reason}"));
+        }
         // Strict instant mode: the scan already pinned this leg to the committed
         // trend change, so the legacy candle / trend / indicator re-checks must
         // not veto the fill.
@@ -15090,6 +16111,29 @@ impl RealtimeState {
                         return Err(msg);
                     }
                     qty = risk_qty;
+                }
+            }
+        }
+
+        // STRICT ENTRY SLA: skip the trade just before the order would be placed
+        // if more than the allowed time has elapsed since the condition first
+        // held. This is the last gate (after the option resolve / feed warm-up /
+        // serialised margin work), so it catches the real wait even though the
+        // per-scan `metAt` probe cannot see it. Only scanned entries carry an
+        // origin id; manual orders are never SLA-skipped.
+        if let Some(origin) = origin_id {
+            if settings.strict_entry_sla_on && settings.strict_entry_sla_secs > 0.0 {
+                if let Some(met_at) = self.entry_met_at(&strat.id, Some(origin)) {
+                    let waited = now_ms() - met_at;
+                    let limit = (settings.strict_entry_sla_secs * 1000.0).round() as i64;
+                    if waited > limit {
+                        let msg = format!(
+                            "strict sla: {} -> {} waited {}ms > {}s - entry skipped just before fill",
+                            strat.name, strat.trading_symbol, waited, settings.strict_entry_sla_secs
+                        );
+                        self.log("warn", &msg);
+                        return Err(msg);
+                    }
                 }
             }
         }
@@ -17251,6 +18295,21 @@ fn nifty_timeframe(settings: &Settings) -> String {
     }
 }
 
+/// Confirmation indicators the per-stock ("Top Movers + Liquid F&O") trend
+/// following reads. The operator's NIFTY confirmation set is reused on each
+/// stock's OWN chart; an empty set falls back to the same Auto-Trading preset the
+/// NIFTY pipeline uses, so switching the switch ON always has something to read.
+fn stock_trend_conf_inds(s: &Settings) -> Vec<String> {
+    if !s.stock_trend_conf_inds.is_empty() {
+        return s.stock_trend_conf_inds.clone();
+    }
+    if !s.nifty_trend_conf_inds.is_empty() {
+        s.nifty_trend_conf_inds.clone()
+    } else {
+        AUTO_TRADE_CONF_INDS.iter().map(|x| x.to_string()).collect()
+    }
+}
+
 fn nifty_dir_label(d: i64) -> &'static str {
     match d {
         1 => "BULLISH(CE)",
@@ -17263,7 +18322,13 @@ fn nifty_dir_label(d: i64) -> &'static str {
 /// block: a neutral committed side, an in-flight flip (old side still committed
 /// while the new one confirms), a currently tied read, a side mismatch, or a
 /// BB%b confirmation that stopped holding between scan and fill.
-fn nifty_trend_entry_gate(want: i64, dir: i64, pending: i64, tied: bool, line_ok: bool, sideways: bool) -> Result<(), String> {
+fn nifty_trend_entry_gate(want: i64, dir: i64, pending: i64, tied: bool, line_ok: bool, sideways: bool, gate_on: bool) -> Result<(), String> {
+    // The NIFTY-trend side lock (neutral / tied / pending / opposite / BB%b and
+    // sideways blocks) is now fully inert: the "No trade on sideways" switch that
+    // used to enable it is UI-only, so every caller passes `gate_on = false`.
+    if !gate_on {
+        return Ok(());
+    }
     if want == 0 {
         return Err("entry side unknown - blocked".into());
     }
@@ -18061,12 +19126,14 @@ const STRICT_TREND_TTL: Duration = Duration::from_secs(60);
 /// retries on the next ~100ms pass. This is what removes the old 0.8-1.5s
 /// per-symbol compounding.
 const FEED_LTP_WAIT_MS: u64 = 150;
-/// Bounded wait for the first websocket tick at the ENTRY-fill boundary. Unlike
-/// the scan read above, a fill runs in its own spawned task and must not lose a
-/// valid signal just because Dhan's subscribe reply / first tick takes longer
-/// than 150ms (cold commodity or a freshly resolved option leg). This window is
-/// still short enough that a genuinely silent feed fails quickly and retries.
-const ENTRY_FEED_LTP_WAIT_MS: u64 = 1200;
+/// Bounded wait for the first websocket tick at the ENTRY-fill boundary. The
+/// arm-time warm pool already subscribes the resolved contract a few seconds
+/// before the signal fills, so the tick is normally cached and this returns on
+/// the first read. Kept short (500ms) so a genuinely silent feed fails over to
+/// the bounded REST fallback quickly instead of stalling the entry. A fill runs
+/// in its own spawned task and must not lose a valid signal merely because a
+/// cold first tick is a little late.
+const ENTRY_FEED_LTP_WAIT_MS: u64 = 500;
 /// Hard wall-clock budget for one `scan_signals` pass. Counting the rotation
 /// cursor (`scan_passes`), a pass stops after this many ms and the next pass
 /// resumes at the following strategy, so one slow symbol can never delay the
@@ -18080,6 +19147,11 @@ fn signal_dropped_by_order_rate(paper: bool, has_room: bool) -> bool {
 }
 
 const SCAN_PASS_BUDGET_MS: i64 = 400;
+
+/// Cadence of the all-engine entry pre-warm loop. Long enough that it never
+/// competes with the scan/data gate, short enough that a spot move re-warms the
+/// new ATM window well before the next signal.
+const WARM_REFRESH_MS: i64 = 1500;
 
 /// Age of the last completed background scanner pass after which the "Why no
 /// trades?" panel reports `scanner-stale`. The pass normally completes in well
@@ -22590,7 +23662,12 @@ fn snap_of(rt: &RealtimeState) -> Value {
     // the funds cache). The paper wallet needs the doc snapshot and is derived
     // below while the lock is already held.
     let real_available = if rt.paper { 0.0 } else { rt.available_funds().unwrap_or(0.0) };
-    let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
+    // Clone the doc under the lock and release it IMMEDIATELY. The heavy derived
+    // work below (strategy view / scanner targets / option resolution / stats)
+    // used to run while holding this guard for seconds, which blocked the engine
+    // loop (manage_positions) and froze every tab's marks. The clone is a plain
+    // memcpy of the doc and frees the lock for the engine.
+    let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
     // The `ltp` sid-map is only refreshed on the main engine loop, so a long
     // scanner pass (or any REST await on that loop) makes it trail the live
@@ -22999,6 +24076,8 @@ fn snap_of(rt: &RealtimeState) -> Value {
         "niftyFlip": rt.nifty_flip.lock().map(|g| g.clone()).unwrap_or(Value::Null),
         "indexTrendStatus": rt.index_trend_status.lock().map(|g| g.clone()).unwrap_or(Value::Null),
         "commTrendStatus": rt.comm_trend_status.lock().map(|g| g.clone()).unwrap_or(Value::Null),
+        "stockTrendStatus": rt.stock_trend_status.lock().map(|g| g.clone()).unwrap_or(Value::Null),
+        "stockTrend": rt.stock_trend_picks.lock().map(|g| g.1.clone()).unwrap_or(Value::Null),
         "autoSide": auto_side,
         "strikes": picked_strikes,
         "fnoExpiries": fno_expiry_info(),
@@ -23006,7 +24085,49 @@ fn snap_of(rt: &RealtimeState) -> Value {
 }
 
 pub async fn snapshot(State(rt): State<RealtimeState>) -> impl IntoResponse {
-    Json(snap_of(&rt))
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    // A full snapshot build is CPU-heavy (160-300KB of derived JSON, option
+    // resolution, stats over the closed ledger). Running it inline on a tokio
+    // worker for 1-6s starved the 150ms feed flush and the engine loop, so every
+    // tab froze in lock-step. Serve a short-lived cached build and rebuild it on
+    // the blocking pool, single-flight per engine, so N open tabs cost at most
+    // one build per interval instead of N concurrent multi-second builds.
+    const SNAP_TTL: Duration = Duration::from_millis(400);
+    let cached = rt.snap_cache.lock().ok().and_then(|g| g.clone());
+    if let Some((at, v)) = &cached {
+        if at.elapsed() < SNAP_TTL {
+            return Json((**v).clone());
+        }
+    }
+    match cached {
+        // Stale copy in hand: return it now, refresh in the background.
+        Some((_, v)) => {
+            if !rt.snap_building.swap(true, Ordering::AcqRel) {
+                let rt2 = rt.clone();
+                tokio::task::spawn_blocking(move || {
+                    let built = Arc::new(snap_of(&rt2));
+                    if let Ok(mut g) = rt2.snap_cache.lock() {
+                        *g = Some((Instant::now(), built));
+                    }
+                    rt2.snap_building.store(false, Ordering::Release);
+                });
+            }
+            Json((*v).clone())
+        }
+        // Cold cache (first ever request): build off-runtime and wait, then seed
+        // the cache so the very next poll is served instantly.
+        None => {
+            let rt2 = rt.clone();
+            let built = tokio::task::spawn_blocking(move || Arc::new(snap_of(&rt2)))
+                .await
+                .unwrap_or_else(|_| Arc::new(Value::Null));
+            if let Ok(mut g) = rt.snap_cache.lock() {
+                *g = Some((Instant::now(), built.clone()));
+            }
+            Json((*built).clone())
+        }
+    }
 }
 
 /// Full closed-trade ledger (newest first), fetched on demand by the UI instead
@@ -23163,12 +24284,11 @@ pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>
             clear_auto_trade_entry_gates(&mut d.settings);
             auto_trade_edge = Some(false);
         }
-        // Engine-pinned features must survive the Auto Trading OFF edge. Paper
-        // Trade 2 pins its per-index trend follower ON in `enforce_constraints`
-        // (see `sanitize_indices_only`); the generic gate-clearing above would
-        // otherwise flip that toggle off, so re-assert the engine constraints
-        // after the edge. Other engines are unaffected: their constraints do not
-        // re-enable a gate this step just cleared.
+        // Re-assert the engine's hard constraints after the preset edge, so an
+        // engine requirement (AI Trader brain, removed features) still wins over
+        // the generic gate clear / preset above. Per-engine trend masters are NOT
+        // pinned: the operator's saved ON/OFF is authoritative (Paper Trade 2 no
+        // longer auto-flips its Indices Trend Following toggle back ON).
         rt.enforce_constraints(&mut d.settings);
         // "Make this default setting" markers (old AST runIn/tradeIn `default`
         // flags): the routing is always persisted, so surface the confirmation
@@ -25595,7 +26715,8 @@ mod gate_tests {
         // Paper Trade 2: NIFTY Trend Following is removed entirely, and the
         // per-instrument Indices Trend Following section is the tab's trend
         // engine (each added index on its own chart; bullish = CE, bearish = PE),
-        // seeded with a usable read. Commodities stay off.
+        // seeded with a usable read. The ON/OFF master is the operator's choice
+        // and must be preserved, NOT forced ON. Commodities stay off.
         let _c = crate::market::CommodityFixtureGuard::install();
         let mut s = Settings::default();
         s.nifty_trend_on = true;
@@ -25610,28 +26731,42 @@ mod gate_tests {
         assert!(!s.nifty_trend_on, "paper 2 strips NIFTY Trend Following");
         assert!(s.nifty_trend_conf_inds.is_empty(), "paper 2 drops the NIFTY read");
         assert!(!s.nifty_net_strict);
-        assert!(s.index_trend_on, "paper 2 uses the per-index trend follower");
+        assert!(!s.index_trend_on, "an operator-set OFF must survive sanitize");
         assert!(
             !s.index_trend_conf_inds.is_empty(),
             "paper 2 seeds a usable per-index read"
         );
         assert!(!s.comm_trend_on && s.comm_trend_conf_inds.is_empty(), "commodity trend removed");
+
+        // An operator-set ON is likewise preserved.
+        let mut on = Settings::default();
+        on.index_trend_on = true;
+        sanitize_indices_only(&mut on);
+        assert!(on.index_trend_on, "an operator-set ON must survive sanitize");
     }
 
     #[test]
-    fn paper2_trend_follower_survives_auto_trade_off() {
-        // Turning Auto Trading OFF clears the generic entry gates (including the
-        // per-index trend toggle); the engine constraints must then re-assert the
-        // Paper Trade 2 per-index follower so the button never flips itself off.
-        let mut s = Settings::default();
-        sanitize_indices_commodities(&mut s);
-        sanitize_indices_only(&mut s);
-        assert!(s.index_trend_on);
-        clear_auto_trade_entry_gates(&mut s);
-        assert!(!s.index_trend_on, "generic gate clear drops the follower");
-        sanitize_indices_only(&mut s);
-        assert!(s.index_trend_on, "PT2 per-index trend must survive auto-off");
-        assert!(!s.index_trend_conf_inds.is_empty());
+    fn paper2_trend_toggle_is_operator_controlled() {
+        // The Indices Trend Following master is never pinned by the engine
+        // constraints. A save / import / POST that carries OFF must stay OFF (the
+        // old bug flipped it back ON), and an explicit ON must stay ON. This also
+        // documents that the generic Auto-Trading-OFF gate clear is not undone by
+        // re-running the sanitizer (no hidden re-enable).
+        let mut off = Settings::default();
+        off.index_trend_on = false;
+        sanitize_indices_commodities(&mut off);
+        sanitize_indices_only(&mut off);
+        assert!(!off.index_trend_on, "OFF is preserved on sanitize");
+        clear_auto_trade_entry_gates(&mut off);
+        sanitize_indices_only(&mut off);
+        assert!(!off.index_trend_on, "sanitize must not re-enable a cleared OFF");
+        assert!(!off.index_trend_conf_inds.is_empty(), "a usable read is still seeded");
+
+        let mut on = Settings::default();
+        on.index_trend_on = true;
+        sanitize_indices_commodities(&mut on);
+        sanitize_indices_only(&mut on);
+        assert!(on.index_trend_on, "ON is preserved on sanitize");
     }
 
     #[test]
@@ -26632,6 +27767,67 @@ mod gate_tests {
         assert_eq!(row["votes"][1]["side"], 0);
     }
 
+    #[test]
+    fn mover_pin_never_flips_the_stock_trade_side() {
+        let inds = vec!["a".to_string()];
+        let votes = vec![("a".to_string(), 1i8)];
+        let mk = |dir: i64| {
+            let (row, _) = inst_trend_status_row_votes(9, "X", dir, None, 1, &inds, &votes);
+            row
+        };
+
+        // Top Gainer (pin +1): trade side is ALWAYS CE, even when the stock's own
+        // chart is bearish. The own read is exposed as PE and marked blocked.
+        let mut gainer_against = mk(-1);
+        overlay_mover_pin(&mut gainer_against, 1, -1);
+        assert_eq!(gainer_against["tradeSide"], "CE");
+        assert_eq!(gainer_against["leg"], "CE");
+        assert_eq!(gainer_against["pinnedSide"], "CE");
+        assert_eq!(gainer_against["ownSide"], "PE");
+        assert_eq!(gainer_against["confirmed"], false);
+        assert_eq!(gainer_against["blocked"], true);
+
+        // Top Gainer with an agreeing own read -> confirmed CE.
+        let mut gainer_ok = mk(1);
+        overlay_mover_pin(&mut gainer_ok, 1, 1);
+        assert_eq!(gainer_ok["tradeSide"], "CE");
+        assert_eq!(gainer_ok["confirmed"], true);
+        assert_eq!(gainer_ok["blocked"], false);
+
+        // Top Loser (pin -1): trade side is ALWAYS PE, even when own is bullish.
+        let mut loser_against = mk(1);
+        overlay_mover_pin(&mut loser_against, -1, 1);
+        assert_eq!(loser_against["tradeSide"], "PE");
+        assert_eq!(loser_against["pinnedSide"], "PE");
+        assert_eq!(loser_against["ownSide"], "CE");
+        assert_eq!(loser_against["blocked"], true);
+
+        // Neutral own read still can't flip the pinned side; just not confirmed.
+        let mut gainer_flat = mk(0);
+        overlay_mover_pin(&mut gainer_flat, 1, 0);
+        assert_eq!(gainer_flat["tradeSide"], "CE");
+        assert_eq!(gainer_flat["confirmed"], false);
+        assert_eq!(gainer_flat["blocked"], false);
+
+        // Unpinned (Liquid "added" / operator pick): own read decides.
+        let mut added = mk(1);
+        overlay_mover_pin(&mut added, 0, 1);
+        assert_eq!(added["tradeSide"], "CE");
+        assert_eq!(added["pinnedSide"], "");
+        assert_eq!(added["confirmed"], true);
+
+        // Strict sideways: even a pinned mover shows NO trade side and cannot
+        // trade, regardless of the bucket.
+        let mut sidways = mk(0);
+        sidways["sideways"] = json!(true);
+        sidways["trend"] = json!("SIDEWAYS");
+        overlay_mover_pin(&mut sidways, 1, 0);
+        assert_eq!(sidways["tradeSide"], "");
+        assert_eq!(sidways["leg"], "");
+        assert_eq!(sidways["confirmed"], false);
+        assert_eq!(sidways["blocked"], false);
+    }
+
     #[tokio::test]
     async fn movers_legs_follow_the_committed_nifty_direction() {
         // While NIFTY Trend Following is ON, the committed side owns the Top
@@ -26740,11 +27936,15 @@ mod gate_tests {
         rt.nifty_dir.store(0, Ordering::Relaxed);
         assert!(rt.scanner_targets(&s).is_empty(), "neutral NIFTY arms no index leg");
 
-        // Sideways block: a committed bullish read still arms nothing.
+        // Sideways is UI-only now: a committed bullish read still arms its CE
+        // even when the (inert) no-trade-on-sideways flag is ticked.
         rt.nifty_dir.store(1, Ordering::Relaxed);
         s.no_trade_sideways = true;
         rt.nifty_sideways.store(true, Ordering::Relaxed);
-        assert!(rt.scanner_targets(&s).is_empty(), "sideways block arms no new leg");
+        let out = rt.scanner_targets(&s);
+        for sid in ids {
+            assert!(has(&out, &key(sid, true)), "sideways no longer blocks the CE leg");
+        }
     }
 
     #[tokio::test]
@@ -26800,7 +28000,7 @@ mod gate_tests {
         rt.nifty_dir.store(1, Ordering::Relaxed);
         s.no_trade_sideways = true;
         rt.nifty_sideways.store(true, Ordering::Relaxed);
-        assert_eq!(rt.nifty_index_side(&s), None, "sideways block arms/preserves no index scan row");
+        assert_eq!(rt.nifty_index_side(&s), Some(true), "sideways is UI-only: committed CE side still armed");
         rt.nifty_sideways.store(false, Ordering::Relaxed);
 
         s.no_trade_sideways = false;
@@ -26893,6 +28093,178 @@ mod gate_tests {
             *g = (now_ms(), json!([]));
         }
         assert!(rt.scanner_targets(&s).is_empty(), "neutral commodity trend arms nothing");
+    }
+
+    #[tokio::test]
+    async fn stock_leg_trend_ok_combines_nifty_and_per_stock_trends() {
+        let rt = RealtimeState::new_paper(crate::broker::DhanState::new(crate::market::MarketState::new()));
+        let sid = 2885;
+        let mut s = Settings::default();
+
+        // Both masters OFF: never gate (the per-side filters decide).
+        assert!(rt.stock_leg_trend_ok(&s, sid, true));
+        assert!(rt.stock_leg_trend_ok(&s, sid, false));
+
+        // Stock master ON only: the stock's OWN trend decides.
+        s.stock_trend_on = true;
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([{ "securityId": sid, "side": "CE" }]));
+        }
+        assert!(rt.stock_leg_trend_ok(&s, sid, true), "bullish own trend allows CE");
+        assert!(!rt.stock_leg_trend_ok(&s, sid, false), "bullish own trend blocks PE");
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([]));
+        }
+        assert!(!rt.stock_leg_trend_ok(&s, sid, true) && !rt.stock_leg_trend_ok(&s, sid, false), "neutral own read blocks both");
+
+        // NIFTY master ON only: the committed NIFTY side decides.
+        s.stock_trend_on = false;
+        s.nifty_trend_on = true;
+        rt.nifty_dir.store(1, Ordering::Relaxed);
+        assert!(rt.stock_leg_trend_ok(&s, sid, true) && !rt.stock_leg_trend_ok(&s, sid, false));
+        rt.nifty_dir.store(0, Ordering::Relaxed);
+        assert!(!rt.stock_leg_trend_ok(&s, sid, true) && !rt.stock_leg_trend_ok(&s, sid, false), "neutral NIFTY blocks both");
+
+        // BOTH ON: strict double confirmation.
+        s.stock_trend_on = true;
+        rt.nifty_dir.store(1, Ordering::Relaxed);
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([{ "securityId": sid, "side": "CE" }]));
+        }
+        assert!(rt.stock_leg_trend_ok(&s, sid, true), "NIFTY bull + stock bull -> CE");
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([{ "securityId": sid, "side": "PE" }]));
+        }
+        assert!(!rt.stock_leg_trend_ok(&s, sid, true), "stock disagrees -> CE blocked");
+        rt.nifty_dir.store(-1, Ordering::Relaxed);
+        assert!(rt.stock_leg_trend_ok(&s, sid, false), "NIFTY bear + stock bear -> PE");
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([{ "securityId": sid, "side": "CE" }]));
+        }
+        assert!(!rt.stock_leg_trend_ok(&s, sid, true), "NIFTY bear vs stock bull -> CE blocked");
+    }
+
+    #[tokio::test]
+    async fn stock_entry_blocks_neutral_and_opposite_at_fill() {
+        let rt = RealtimeState::new_paper(crate::broker::DhanState::new(crate::market::MarketState::new()));
+        let sid = 2885;
+        let mut s = Settings::default();
+        let bull = Strategy {
+            security_id: sid,
+            category: "BULLISH".to_string(),
+            synthetic: true,
+            movers_leg: true,
+            ..Default::default()
+        };
+
+        // Both masters OFF: no fill-time barrier (legacy behaviour).
+        assert!(rt.stock_entry_trend_block(&s, &bull).is_none());
+
+        // Stock master ON with a NEUTRAL own read -> strictly no entry.
+        s.stock_trend_on = true;
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([]));
+        }
+        let why = rt.stock_entry_trend_block(&s, &bull).expect("NEUTRAL must block the fill");
+        assert!(why.contains("NEUTRAL"), "{why}");
+
+        // Own bullish read agrees with the CE leg -> allowed.
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([{ "securityId": sid, "side": "CE" }]));
+        }
+        assert!(rt.stock_entry_trend_block(&s, &bull).is_none());
+
+        // Own bearish read against a CE leg -> opposite side blocked at fill.
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([{ "securityId": sid, "side": "PE" }]));
+        }
+        let why = rt.stock_entry_trend_block(&s, &bull).expect("opposite side must block");
+        assert!(why.contains("opposite"), "{why}");
+
+        // Non-mover / non-liquid legs are out of scope.
+        let mut plain = bull.clone();
+        plain.movers_leg = false;
+        assert!(rt.stock_entry_trend_block(&s, &plain).is_none());
+    }
+
+    #[tokio::test]
+    async fn sideways_barrier_is_inert_when_off_and_skips_manual() {
+        let rt = RealtimeState::new_paper(crate::broker::DhanState::new(crate::market::MarketState::new()));
+        let strat = Strategy {
+            security_id: 2885,
+            category: "BULLISH".to_string(),
+            synthetic: true,
+            movers_leg: true,
+            ..Default::default()
+        };
+        // Switch OFF -> barrier never runs (no candle read, no network).
+        let mut s = Settings::default();
+        assert!(!s.no_trade_sideways);
+        assert!(rt.sideways_entry_block(&s, &strat).await.is_none());
+
+        // Switch ON but a manual order -> operator override, never blocked here.
+        s.no_trade_sideways = true;
+        let mut manual = strat.clone();
+        manual.manual = true;
+        assert!(rt.sideways_entry_block(&s, &manual).await.is_none());
+    }
+
+    #[test]
+    fn stock_trend_conf_inds_prefers_its_own_list() {
+        let mut s = Settings::default();
+        s.nifty_trend_conf_inds = vec!["SUPERTREND14".into()];
+        assert_eq!(stock_trend_conf_inds(&s), vec!["SUPERTREND14".to_string()], "empty own list falls back to NIFTY set");
+        s.stock_trend_conf_inds = vec!["RSI14".into(), "MACD".into()];
+        assert_eq!(stock_trend_conf_inds(&s), vec!["RSI14".to_string(), "MACD".to_string()], "own list wins");
+        s.stock_trend_conf_inds.clear();
+        s.nifty_trend_conf_inds.clear();
+        assert!(!stock_trend_conf_inds(&s).is_empty(), "both empty => Auto-Trading preset");
+    }
+
+    #[tokio::test]
+    async fn liquid_legs_follow_the_per_stock_trend_when_enabled() {
+        let rt = RealtimeState::new_paper(crate::broker::DhanState::new(crate::market::MarketState::new()));
+        let gid = 2885; // RELIANCE (liquid basket member)
+        if let Ok(mut g) = rt.liquid_cache.lock() {
+            *g = (
+                now_ms(),
+                json!({
+                    "on": true,
+                    "gainers": [{"securityId": gid, "last": 100.0}],
+                    "losers": [],
+                    "added": []
+                }),
+            );
+        }
+        let ce = format!("scan:{}:CE", gid);
+        let has = |out: &[Strategy], key: &str| out.iter().any(|t| t.id == key);
+        let mut s = Settings::default();
+        s.liquid_on = true;
+        s.stock_trend_on = true;
+        s.nifty_trend_on = false;
+        s.filters.insert("BullIncUp".into(), true);
+        s.filters.insert("BearIncDown".into(), true);
+
+        // Neutral own-trend read -> the liquid CE leg is not armed.
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([]));
+        }
+        assert!(!has(&rt.scanner_targets(&s), &ce), "no own-trend read -> no liquid leg");
+
+        // Bullish own-trend read -> the CE leg arms.
+        if let Ok(mut g) = rt.stock_trend_picks.lock() {
+            *g = (now_ms(), json!([{ "securityId": gid, "side": "CE" }]));
+        }
+        assert!(has(&rt.scanner_targets(&s), &ce), "bullish own trend -> CE leg");
+
+        // Double confirmation: NIFTY ON and bearish while the stock is bullish
+        // drops the CE leg.
+        s.nifty_trend_on = true;
+        rt.nifty_dir.store(-1, Ordering::Relaxed);
+        assert!(
+            !has(&rt.scanner_targets(&s), &ce),
+            "NIFTY bear vs stock bull -> double confirmation blocks the CE leg"
+        );
     }
 
     #[tokio::test]
@@ -27885,25 +29257,28 @@ mod gate_tests {
     #[test]
     fn trend_entry_gate_blocks_flips_stale_sides_and_ties() {
         // A committed bullish side with no opposition passes.
-        assert!(nifty_trend_entry_gate(1, 1, 0, false, true, false).is_ok());
+        assert!(nifty_trend_entry_gate(1, 1, 0, false, true, false, true).is_ok());
         // A flip is confirming: the old side is still committed, so its entries
         // must be blocked until the new side wins.
-        let err = nifty_trend_entry_gate(1, 1, -1, false, true, false).unwrap_err();
+        let err = nifty_trend_entry_gate(1, 1, -1, false, true, false, true).unwrap_err();
         assert!(err.contains("pending"), "unexpected: {err}");
         // After the flip commits, the old side can no longer enter.
-        let err = nifty_trend_entry_gate(1, -1, 0, false, true, false).unwrap_err();
+        let err = nifty_trend_entry_gate(1, -1, 0, false, true, false, true).unwrap_err();
         assert!(err.contains("old-side"), "unexpected: {err}");
         // A tied read and a neutral committed side both fail closed.
-        assert!(nifty_trend_entry_gate(1, 1, 0, true, true, false).is_err());
-        assert!(nifty_trend_entry_gate(1, 0, 0, false, true, false).is_err());
+        assert!(nifty_trend_entry_gate(1, 1, 0, true, true, false, true).is_err());
+        assert!(nifty_trend_entry_gate(1, 0, 0, false, true, false, true).is_err());
         // The BB%b confirmation is re-checked at fill time.
-        assert!(nifty_trend_entry_gate(1, 1, 0, false, false, false).is_err());
+        assert!(nifty_trend_entry_gate(1, 1, 0, false, false, false, true).is_err());
         // An unknown side is never executed.
-        assert!(nifty_trend_entry_gate(0, 1, 0, false, true, false).is_err());
+        assert!(nifty_trend_entry_gate(0, 1, 0, false, true, false, true).is_err());
         // The sideways no-trade switch is a hard block even when the side,
         // confirmation and flip state all agree.
-        let err = nifty_trend_entry_gate(1, 1, 0, false, true, true).unwrap_err();
+        let err = nifty_trend_entry_gate(1, 1, 0, false, true, true, true).unwrap_err();
         assert!(err.contains("sideways"), "unexpected: {err}");
+        // With "No trade on sideways" OFF the gate is inert: even a neutral,
+        // tied, sideways read with a stale BB%b line must not veto the entry.
+        assert!(nifty_trend_entry_gate(1, 0, 0, true, false, true, false).is_ok());
     }
 
     #[test]

@@ -101,6 +101,22 @@ pub struct Settings {
     pub risk_controls_v2: bool,
     /// One-time migration marker for the finer score bands / 50% buy gate.
     pub confidence_gate_v2: bool,
+    /// One-time migration marker for the trade-engine overhaul (trade-score
+    /// ranking, profit protection ON, accumulate OFF, sector cap). Kept so an
+    /// existing book is moved to the safer posture exactly once.
+    pub trade_engine_v1: bool,
+    /// Maximum number of open positions allowed in any single sector. Correlated
+    /// names in one sector fall together on a red day, so a sector cap is the
+    /// difference between one stop hurting a slice and it hurting the book.
+    pub max_per_sector: usize,
+    /// Engine-level liquidity floor (turnover in lacs). Unlike the research
+    /// filter this gates TRADE entries: a thin name gaps and fills badly, which
+    /// turns a good setup into a loss regardless of the score.
+    pub min_turnover_lacs: f64,
+    /// Engine-level delivery-% floor. Real accumulation shows up as delivery;
+    /// a low-delivery spike is often an intraday punt that fades by the next
+    /// session, so trade entries require some delivery confirmation.
+    pub min_delivery_pct: f64,
 }
 
 impl Default for Settings {
@@ -139,6 +155,10 @@ impl Default for Settings {
             regime_min_breadth_pct: 40.0,
             risk_controls_v2: false,
             confidence_gate_v2: false,
+            trade_engine_v1: false,
+            max_per_sector: 2,
+            min_turnover_lacs: 100.0,
+            min_delivery_pct: 25.0,
         }
     }
 }
@@ -359,6 +379,37 @@ fn load(mode: &str) -> EngineState {
         st.settings.risk_controls_v2 = true;
         st.log.push(note(
             "Risk controls: 20% cash reserve + breadth gate ON, auto-distribute OFF, accumulate OFF.",
+        ));
+    }
+    // One-time trade-engine overhaul. The book was buying 12-month research
+    // calls and holding them to a far target / wide ATR stop with NO profit
+    // protection, so winners gave back and losers were cut at the stop. Move
+    // every existing book once to the trade posture: trailing stop ON, net
+    // take-profit ON, accumulate OFF, a per-sector cap and liquidity floors.
+    // The operator can still tune every value afterwards.
+    if !st.settings.trade_engine_v1 {
+        st.settings.trail_sl_on = true;
+        if st.settings.trail_sl_pct <= 0.0 || st.settings.trail_sl_pct > 40.0 {
+            st.settings.trail_sl_pct = 20.0;
+        }
+        // Net take-profit only makes sense against a rupee target; arm it only
+        // when the book already carries a positive one.
+        if st.settings.net_tp_min > 0.0 {
+            st.settings.net_tp_on = true;
+        }
+        st.settings.allow_accumulate = false;
+        if st.settings.max_per_sector == 0 {
+            st.settings.max_per_sector = 2;
+        }
+        if st.settings.min_turnover_lacs <= 0.0 {
+            st.settings.min_turnover_lacs = 100.0;
+        }
+        if st.settings.min_delivery_pct <= 0.0 {
+            st.settings.min_delivery_pct = 25.0;
+        }
+        st.settings.trade_engine_v1 = true;
+        st.log.push(note(
+            "Trade engine v1: profit protection ON (20% trailing stop), accumulate OFF, sector cap 2, liquidity floors ON.",
         ));
     }
     if mode == "live" {
@@ -784,6 +835,9 @@ pub struct SettingsReq {
     pub cash_reserve_pct: Option<f64>,
     pub regime_gate_on: Option<bool>,
     pub regime_min_breadth_pct: Option<f64>,
+    pub max_per_sector: Option<usize>,
+    pub min_turnover_lacs: Option<f64>,
+    pub min_delivery_pct: Option<f64>,
 }
 
 pub async fn settings(Json(req): Json<SettingsReq>) -> Json<Value> {
@@ -877,6 +931,15 @@ pub async fn settings(Json(req): Json<SettingsReq>) -> Json<Value> {
     }
     if let Some(v) = req.regime_min_breadth_pct {
         s.settings.regime_min_breadth_pct = v.clamp(0.0, 100.0);
+    }
+    if let Some(v) = req.max_per_sector {
+        s.settings.max_per_sector = v.min(50);
+    }
+    if let Some(v) = req.min_turnover_lacs {
+        s.settings.min_turnover_lacs = v.clamp(0.0, 100_000.0);
+    }
+    if let Some(v) = req.min_delivery_pct {
+        s.settings.min_delivery_pct = v.clamp(0.0, 100.0);
     }
     // Only journal a real change: the UI autosaves on every field edit, so an
     // unconditional log line would flood the 300-entry activity log.
@@ -1023,33 +1086,61 @@ fn call_of(row: &Value) -> &Value {
     row.get("call").unwrap_or(&Value::Null)
 }
 
+/// Decide whether a row is worth a TRADE entry, on the short-horizon plan.
+/// Returns `(label, confidence, target, stop, price)` or `None`.
+///
+/// This deliberately ignores the 12-month research `status`/`upside` and gates
+/// on the trade plan instead: the setup must be a genuine swing opportunity
+/// (`entryOk`: good trend/momentum, not overbought, and a positive-EV target
+/// vs stop). Fundamentals are a pass/fail quality filter via the research call,
+/// not the driver. Accumulate-tier names are therefore no longer bought just
+/// because `allow_accumulate` is on.
 fn tradable(row: &Value, s: &Settings) -> Option<(String, f64, f64, f64, f64)> {
-    let call = call_of(row);
-    let status = call.get("status").and_then(|x| x.as_str()).unwrap_or("");
-    let ok = match status {
-        "Strong Buy" | "Buy" => true,
-        "Accumulate" => s.allow_accumulate,
-        _ => false,
-    };
-    if !ok {
-        return None;
-    }
-    let conf = num(call.get("confidence"));
-    let upside = num(call.get("upsidePct"));
-    if conf < s.min_confidence || upside < s.min_upside_pct {
-        return None;
-    }
     let px = row_price(row);
-    let high = num(call.get("entryHigh"));
     if px <= 0.0 {
         return None;
     }
-    if high > 0.0 && px > high * 1.03 {
+    let plan = row.get("trade")?;
+    let entry_ok = plan
+        .get("entryOk")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    if !entry_ok {
         return None;
     }
-    let target = num(call.get("targetPrice"));
-    let stop = num(call.get("stopPrice"));
-    Some((status.to_string(), conf, target, stop, px))
+    let score = num(plan.get("score"));
+    let rr = num(plan.get("rr"));
+    let ev = num(plan.get("evR"));
+    if score < s.min_confidence || rr < 1.6 || ev <= 0.0 {
+        return None;
+    }
+    // Quality filter (not the driver): require the name to not be flagged as
+    // illiquid / no-fundamentals-only junk by the research pass.
+    let flags: Vec<String> = row
+        .get("flags")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if flags.iter().any(|f| f == "Illiquid") {
+        return None;
+    }
+    let call = call_of(row);
+    let status = call
+        .get("status")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Trade");
+    let target = num(plan.get("target"));
+    let stop = num(plan.get("stop"));
+    let label = if status == "Strong Buy" || status == "Buy" || status == "Accumulate" {
+        status.to_string()
+    } else {
+        "Trade setup".to_string()
+    };
+    Some((label, score, target, stop, px))
 }
 
 fn quote_ltp(q: &HashMap<String, Value>, sid: i64, exch: &str) -> Option<f64> {
@@ -1239,23 +1330,17 @@ async fn enter_one(
                 row_price(row),
             )
         } else if pushed {
-            // Rank/pricing still come from the row; only the entry filters are
-            // waived. A row without a call uses "Auto (sent by Equity Research)"
-            // as the status so the book shows why it was bought.
+            // A pushed name is an explicit operator instruction, so it skips the
+            // watch list and the entry gate - but it still uses the SHORT-HORIZON
+            // trade target/stop (not the 12-month research levels) so the exit
+            // logic manages it on the same horizon as a normal trade.
             let call = call_of(row);
-            let status = call
-                .get("status")
-                .and_then(|x| x.as_str())
-                .filter(|x| !x.is_empty())
-                .unwrap_or("Auto (Equity Research)")
-                .to_string();
-            (
-                status,
-                num(call.get("confidence")),
-                num(call.get("targetPrice")),
-                num(call.get("stopPrice")),
-                row_price(row),
-            )
+            let plan = row.get("trade").cloned().unwrap_or(Value::Null);
+            let status = "Auto (Equity Research)".to_string();
+            let target = num(plan.get("target"));
+            let stop = num(plan.get("stop"));
+            let conf = num(plan.get("score")).max(num(call.get("confidence")));
+            (status, conf, target, stop, row_price(row))
         } else {
             let Some(v) = tradable(row, &s.settings) else {
                 return Err("does not pass the current entry rules".into());
@@ -1423,6 +1508,17 @@ fn candidate_confidence(sym: &str, row: &Value, settings: &Settings) -> Option<f
         return Some(num(call_of(row).get("confidence")));
     }
     if !settings.watch_symbols.is_empty() && !settings.watch_symbols.iter().any(|w| w == sym) {
+        return None;
+    }
+    // Trade-level liquidity / delivery floor: a thin or low-delivery spike gaps
+    // and fades, turning a good setup into a loss. Skipped only for an explicit
+    // operator push, which is an instruction we do not second-guess.
+    let turnover = f(row, "turnoverLacs");
+    if turnover > 0.0 && turnover < settings.min_turnover_lacs {
+        return None;
+    }
+    let deliv = f(row, "deliveryPct");
+    if deliv > 0.0 && deliv < settings.min_delivery_pct {
         return None;
     }
     tradable(row, settings).map(|(_, conf, _, _, _)| conf)
@@ -1605,7 +1701,10 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
             Some("Trailing stop hit")
         } else if hit_net_tp {
             Some("Net take-profit")
-        } else if settings.auto_exit && status == "Avoid" {
+        } else if settings.auto_exit && status == "Avoid" && net_now < 0.0 {
+            // Only cut a LOSING name on a research downgrade. A trade that is
+            // already in profit is managed by its own target/trail, so a
+            // 12-month research wobble must not book a winner out early.
             Some("Call downgraded to Avoid")
         } else if settings.max_holding_days > 0 && days >= settings.max_holding_days {
             Some("Max holding period reached")
@@ -1659,11 +1758,11 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
                 return None;
             }
             let conf = candidate_confidence(sym, row, &settings)?;
-            // Rank by risk-adjusted EV in R (win-rate x reward/risk - loss rate),
-            // not raw upside: raw upside pushed the book into the widest-target,
-            // widest-stop names regardless of how often that setup actually won.
-            // Buy-confidence breaks ties.
-            let ret = equity::row_expected_return(row);
+            // Rank by the SHORT-HORIZON trade-plan EV (setups that pay on the
+            // engine's own 7-day target/stop), not the 12-month research EV:
+            // the latter ranked widest long-term upside first regardless of how
+            // often that name actually moved in the next few sessions.
+            let ret = equity::row_trade_ev(row);
             Some((ret, conf, sym.clone(), row.clone()))
         })
         .collect();
@@ -1702,17 +1801,47 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
     }
 
     for (_, _, sym, row) in candidates {
-        let (slots, remaining, already) = {
+        let (slots, remaining, already, sector_full) = {
             let s = guard(mode);
             let open = s.trades.iter().filter(|t| t.is_open()).count();
             let already = s.trades.iter().any(|t| t.is_open() && t.symbol == sym);
             let invested: f64 = s.trades.iter().filter(|t| t.is_open()).map(|t| t.invested).sum();
+            // Sector concentration cap: count open names sharing this row's
+            // sector. Correlated names in one sector fall together, so a cap
+            // stops the book becoming one sector's bet.
+            let sector = row
+                .get("sector")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let sector_full = if sector.is_empty() || s.settings.max_per_sector == 0 {
+                false
+            } else {
+                let count = s
+                    .trades
+                    .iter()
+                    .filter(|t| t.is_open())
+                    .filter(|t| {
+                        crate::equity::sector_for_symbol(&t.symbol)
+                            .map(|sec| sec.eq_ignore_ascii_case(&sector))
+                            .unwrap_or(false)
+                    })
+                    .count();
+                count >= s.settings.max_per_sector
+            };
             (
                 s.settings.max_positions.saturating_sub(open),
                 (engine_capital(mode, s.settings.capital) - invested).max(0.0),
                 already,
+                sector_full,
             )
         };
+        if sector_full {
+            // This name's sector is already at its cap - skip it, keep looking
+            // for a setup in a different sector rather than stopping the cycle.
+            continue;
+        }
         match candidate_step(already, slots, remaining) {
             // A held symbol is only a reason to SKIP that name, never to stop the
             // whole cycle. Breaking here was why the engine stopped buying as
