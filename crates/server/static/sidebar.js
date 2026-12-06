@@ -18,6 +18,7 @@ export function bootSidebar(api) {
     ws: null,
     wsRetry: 0,
     wsLastMsg: 0,
+    lastQuoteAt: 0,
     watchdogTimer: null,
     pollTimer: null,
     polling: false,
@@ -452,9 +453,14 @@ export function bootSidebar(api) {
   }
 
   function updateWlRow(row, q) {
-    if (!q || q.change_pct === undefined) return;
+    if (!q) return;
+    // Always paint a real LTP even when the previous close is unknown (a cold
+    // feed / fresh install): otherwise the whole row read as "-" (black) and
+    // only the static symbol name showed, which is the "daily change blank"
+    // report. The day-change cell keeps its placeholder until a close exists.
+    if (q.ltp > 0) row.querySelector(".mw-ltp").textContent = q.ltp.toFixed(2);
+    if (q.change_pct === undefined) return;
     row.dataset.pct = q.change_pct;
-    row.querySelector(".mw-ltp").textContent = (q.ltp || 0).toFixed(2);
     const pct = q.change_pct;
     const pts = q.change || 0;
     const chgEl = row.querySelector(".mw-chg");
@@ -526,8 +532,9 @@ export function bootSidebar(api) {
       const row = state.cmdRows.get(key);
       if (!row) continue;
       const q = qm[key];
-      if (!q || q.change_pct === undefined) continue;
-      row.querySelector(".mw-ltp").textContent = (q.ltp || 0).toFixed(2);
+      if (!q) continue;
+      if (q.ltp > 0) row.querySelector(".mw-ltp").textContent = q.ltp.toFixed(2);
+      if (q.change_pct === undefined) continue;
       const pct = q.change_pct;
       const pts = q.change || 0;
       const chgEl = row.querySelector(".mw-chg");
@@ -542,9 +549,14 @@ export function bootSidebar(api) {
   // -------------------------------------------------------------------------
   function mergeQuotes(qm) {
     if (!qm) return;
+    let fresh = false;
     for (const k in qm) {
       const q = qm[k];
       if (!q) continue;
+      // Track freshness of NON-index quotes only. The index poll below runs at
+      // 1 Hz and merges IDX_I data every second; counting those here would keep
+      // `lastQuoteAt` perpetually fresh and mask a frozen stock/commodity feed.
+      if (q.ltp > 0 && !String(k).startsWith("IDX_I:")) fresh = true;
       const prev = state.quotes[k];
       // Only mark keys that actually moved. The render pass below then touches
       // just those rows/cells instead of rewriting the whole watchlist and all
@@ -563,6 +575,7 @@ export function bootSidebar(api) {
       }
       state.quotes[k] = q;
     }
+    if (fresh) state.lastQuoteAt = Date.now();
   }
 
   // Expose the active chart instrument (plus its live ltp/oi/volume) so the
@@ -951,8 +964,12 @@ export function bootSidebar(api) {
 
   async function pollRestFallback() {
     if (document.hidden) return true;
-    // Feed healthy: nothing to do, but stay fast so an outage is picked up at once.
-    if (!window.__feedDown && !wsStreamStale()) return true;
+    // The app's own /ws can stay open (server pings) while the upstream Dhan
+    // feed has gone silent, so "socket alive" alone is not proof of fresh
+    // prices. Also fall back when no real LTP has landed recently; otherwise
+    // stocks/commodities freeze silently on a fresh or rate-limited install.
+    const quotesStale = Date.now() - (state.lastQuoteAt || 0) > 12000;
+    if (!window.__feedDown && !wsStreamStale() && !quotesStale) return true;
     // Indices have their own fixed-cadence poll below; don't duplicate them
     // here or the two requests fight over Dhan's single quote slot.
     const secs = securitiesList().filter(
