@@ -1346,7 +1346,7 @@ function shell() {
         </div>
         <div id="rtEngineExtra" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:8px;border-top:1px dashed #4a4a80;padding-top:8px;font-size:12px">
           <span style="color:#c4a9ff;font-weight:700;font-size:12px;white-space:nowrap">Engine controls:</span>
-          <span class="rtom-f" title="Live available balance (paper me virtual wallet, real me Dhan funds). Ye read-only hai.">Available balance <b id="rtEngAvailBal" style="color:#00d4aa">--</b></span>
+          <span class="rtom-f" title="This tab ka shared-margin available: allotment minus margin locked by running trades. Read-only.">Available balance <b id="rtEngAvailBal" style="color:#00d4aa">--</b></span>
           <label class="rtom-f" title="ON: agar required margin available se zyada hai (ya margin cap / funds nahi), to signal turant SKIP ho jayega - wo tarde late/retry par KABHI nahi khulegi. OFF: purana behaviour (margin free hone par wahi signal baad me fill ho sakta hai)."><input type="checkbox" data-set="skipOnMarginBlock" style="accent-color:#00d4aa"> Skip if no margin (no late entry)</label>
           <label class="rtom-f" title="Scan pass budget. ON: har scan pass max ~400ms chalta hai aur agla pass rotated start se chalta hai, isliye ek slow symbol baaki strategies ko stall nahi karta. OFF: purana unbounded full scan - har pass me saari eligible strategies evaluate hoti hain, koi 400ms cap aur rotation nahi. Default ON."><input type="checkbox" data-set="passBudgetOn" style="accent-color:#00d4aa"> Pass budget</label>
           <label class="rtom-f"><input type="checkbox" data-set="slAuto"> SL auto (ATR-hunting-aware)</label>
@@ -2800,11 +2800,19 @@ function availableMargin() {
 // and the top funds pill. Called on every snapshot and account refresh.
 function updateBalanceReadouts() {
   const bal = availableMargin();
-  const txt = bal != null ? fmtMoney(bal) : "--";
   const fp = document.getElementById("rtFundsPill");
-  if (fp) fp.textContent = "Funds: " + txt;
+  if (fp) fp.textContent = "Funds: " + (bal != null ? fmtMoney(bal) : "--");
+  // Engine controls shows the SHARED-MARGIN amount this tab can actually lock
+  // (its allotment minus margin held by running trades), not the broker wallet
+  // that every live tab shares. For paper books the two are already equal; for
+  // live books the cap is the real per-tab budget, so showing the full Dhan
+  // balance here made every tab look identical and wrong.
+  const m = (STATE && STATE.margin) || null;
+  const avail = m && m.available != null ? num(m.available)
+    : m && m.budget != null ? num(m.budget)
+    : bal;
   const ab = document.getElementById("rtEngAvailBal");
-  if (ab) ab.textContent = txt;
+  if (ab) ab.textContent = avail != null ? fmtMoney(avail) : "--";
 }
 
 // ---------------------------------------------------------------------------
@@ -7895,10 +7903,18 @@ function renderEntryTiming() {
   if (sig === astTimingSig) return;
   astTimingSig = sig;
   const slaMs = Math.max(0, num(((STATE && STATE.settings) || {}).strictEntrySlaSecs) || 3) * 1000;
-  const gaps = rows.map((r) => Math.max(0, num(r.delayMs))).filter((v) => v > 0);
+  // A gap above one day is never a real execution latency - it is a
+  // zero/test-clock stamp or a wall-clock jump. Ignore such rows in the
+  // summary and show "n/a" for them instead of a multi-decade number.
+  const MAX_GAP_MS = 24 * 60 * 60 * 1000;
+  const gapOf = (r) => {
+    const n = Math.max(0, num(r && r.delayMs));
+    return n > 0 && n <= MAX_GAP_MS ? n : 0;
+  };
+  const gaps = rows.map(gapOf).filter((v) => v > 0);
   const avg = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : 0;
   const max = gaps.length ? Math.max.apply(null, gaps) : 0;
-  const last = rows.length ? Math.max(0, num(rows[0].delayMs)) : 0;
+  const last = rows.length ? gapOf(rows[0]) : 0;
   const within = gaps.filter((v) => v <= slaMs).length;
   const late = gaps.filter((v) => v > slaMs).length;
   if (sum)
@@ -7914,16 +7930,17 @@ function renderEntryTiming() {
         .map((r) => {
           const held = r.metAt ? fmtLogTime(r.metAt) : "-";
           const placed = r.entryAt ? fmtLogTime(r.entryAt) : "-";
-          const gapMs = Math.max(0, num(r.delayMs));
+          const gapMs = gapOf(r);
           const gapS = gapMs / 1000;
           const win = num(r.ordersWindow);
-          const late = gapMs > slaMs;
+          const bogusGap = Math.max(0, num(r.delayMs)) > MAX_GAP_MS;
+          const late = !bogusGap && gapMs > slaMs;
           return `<div style="display:flex;gap:8px;padding:1px 2px;border-bottom:1px solid #16163a;white-space:nowrap">
             <b style="color:#b39ddb;min-width:120px;overflow:hidden;text-overflow:ellipsis">${esc(r.strategyName || r.strategyId || "")}</b>
             <span style="color:#888">held ${esc(held)}</span>
             <span style="color:#888">placed ${esc(placed)}</span>
             <span style="color:#666">orders ${win}</span>
-            <span style="margin-left:auto" class="${late ? "rt-neg" : "rt-pos"}">gap ${gapS.toFixed(2)}s${late ? " LATE" : ""}</span>
+            <span style="margin-left:auto" class="${late ? "rt-neg" : "rt-pos"}">gap ${bogusGap ? "n/a" : gapS.toFixed(2) + "s"}${late ? " LATE" : ""}</span>
           </div>`;
         })
         .join("")

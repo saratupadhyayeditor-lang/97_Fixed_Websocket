@@ -1194,8 +1194,10 @@ pub struct Settings {
     /// Paper-only exit-latency simulation. When on, a stop / trail-stop /
     /// target exit is not booked on the triggering tick; it waits
     /// `paper_exit_delay_ms` (mimicking a real Dhan round-trip) and then books
-    /// at the live mark, so the slippage the delay causes shows in the paper
-    /// P&L. Off = exits book inline exactly as before.
+    /// at the SAME exit level that triggered it (stop -> stop level, trail ->
+    /// trail level, target -> target), so the delay only postpones the cut and
+    /// never re-prices the fill. (Booking the live mark instead turned
+    /// profit-locking trail exits into losses.) Off = exits book inline.
     pub paper_exit_delay_on: bool,
     /// Paper-only exit latency in milliseconds (see `paper_exit_delay_on`).
     pub paper_exit_delay_ms: f64,
@@ -1997,37 +1999,47 @@ impl PaperSpread {
         }
         let rs = self.rs.max(0.0);
         let pct = (mark * self.pct.max(0.0) / 100.0).abs();
-        // The whole spread is crossed once, at exit, so a >100% spread would
-        // drive a SELL below 0; cap it at the price itself.
+        // The spread is crossed half per side, but a >100% spread would still
+        // drive a SELL below 0; cap the full spread at the price itself.
         (rs + pct).min(mark)
     }
 
-    /// Cross the mark by the FULL spread toward the adverse side, then apply
-    /// slippage on top. Used only for the exit: the bid/ask cost is booked once,
-    /// at close, exactly like broker charges - never on the entry, so a fresh
-    /// running trade does not start red by half a spread.
-    fn fill(&self, mark: f64, is_buy: bool, slip_bps: f64) -> f64 {
-        let full = self.full(mark);
-        let crossed = if is_buy {
-            mark + full
-        } else {
-            (mark - full).max(0.05)
-        };
+    /// Simulated fill on one side of the book: cross the mark by `frac` of the
+    /// full spread toward the adverse side (BUY pays up, SELL sells down), then
+    /// apply adverse slippage on top. `frac` is 0.5 for a single side (the entry
+    /// OR the exit) and 1.0 for a whole spread.
+    fn cross(&self, mark: f64, is_buy: bool, frac: f64, slip_bps: f64) -> f64 {
+        let c = self.full(mark) * frac.max(0.0);
+        let crossed = if is_buy { mark + c } else { (mark - c).max(0.05) };
         paper_fill_price(crossed, is_buy, slip_bps)
+    }
+
+    /// Cross HALF the spread per side: a BUY fills at `mark + half`, a SELL at
+    /// `mark - half`. Entry and exit each pay one side, so a round trip crosses
+    /// exactly one full spread - the true bid/ask cost - and a flat trade loses
+    /// only `spread + 2 x slippage`, never a phantom extra half.
+    fn fill(&self, mark: f64, is_buy: bool, slip_bps: f64) -> f64 {
+        self.cross(mark, is_buy, 0.5, slip_bps)
+    }
+
+    /// Cross the FULL spread on one fill. Only used for the live net-TP estimate,
+    /// which keeps the conservative whole-spread assumption for real broker fills.
+    fn fill_full(&self, mark: f64, is_buy: bool, slip_bps: f64) -> f64 {
+        self.cross(mark, is_buy, 1.0, slip_bps)
     }
 }
 
-/// Paper EXIT fill: the bid/ask spread is charged once, here at close, on top
-/// of slippage. The entry never crosses the spread (`paper_entry_fill`), so the
-/// round-trip cost lands in the closed trade like the broker charges do.
+/// Paper EXIT fill: cross HALF the bid/ask spread (the side being hit) plus
+/// adverse slippage. Matches the entry side, so a round trip pays exactly one
+/// full spread between them.
 fn paper_exec_fill(mark: f64, is_buy: bool, settings: &Settings) -> f64 {
     PaperSpread::from(settings).fill(mark, is_buy, settings.paper_slippage_bps)
 }
 
-/// Paper ENTRY fill: slippage/impact only. The bid/ask spread is deliberately
-/// NOT crossed at entry; it is deducted once at exit (`paper_exec_fill`).
+/// Paper ENTRY fill: cross HALF the bid/ask spread (the side being lifted) plus
+/// adverse slippage. The exit crosses the other half, so the pair is costed once.
 fn paper_entry_fill(mark: f64, is_buy: bool, settings: &Settings) -> f64 {
-    paper_fill_price(mark, is_buy, settings.paper_slippage_bps)
+    PaperSpread::from(settings).fill(mark, is_buy, settings.paper_slippage_bps)
 }
 
 /// Paper-only F&O limit price for a BUY: a marketable price placed above the
@@ -2205,6 +2217,12 @@ const STATE_FILE_AITRADERLIVE: &str = "algodhan_aitraderlive_state.json";
 const TEMPLATE_POOL_FILE: &str = "algodhan_template_pool.json";
 pub type TemplatePool = Arc<Mutex<BTreeMap<String, Value>>>;
 
+/// A measured condition->fill gap above one day is never a real execution
+/// latency: it can only be a zero/test-clock stamp or a wall-clock jump, so
+/// such episodes are dropped instead of poisoning the diagnostic averages.
+const ENTRY_TIMING_MAX_GAP_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[cfg(not(test))]
 fn state_path(name: &str) -> PathBuf {
     // Durable location first: an explicit override, else a `data/` directory in
     // the process working dir. /tmp is only a last resort (wiped on reboot), so
@@ -2225,6 +2243,28 @@ fn state_path(name: &str) -> PathBuf {
         return dir.join(name);
     }
     std::env::temp_dir().join(name)
+}
+
+/// Test builds must never touch the operator's durable state: a unit test that
+/// books a fill or saves settings would otherwise overwrite real positions and
+/// leave bogus diagnostic rows (e.g. a `metAt` of 0/test-clock) in the live
+/// files. Route every test-process read/write to a throwaway temp dir instead.
+#[cfg(test)]
+fn state_path(name: &str) -> PathBuf {
+    use std::sync::OnceLock;
+    static TEST_DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = TEST_DIR.get_or_init(|| {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "algodhan-rt-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&p);
+        p
+    });
+    let _ = std::fs::create_dir_all(dir);
+    dir.join(name)
 }
 
 /// Atomic JSON write: serialize to a sibling temp file then rename over the
@@ -4048,6 +4088,26 @@ impl RealtimeState {
             })
             .and_then(|s| serde_json::from_str::<RtDoc>(&s).ok())
             .unwrap_or_default();
+        // Entry-timing diagnostics: a durable file can carry rows stamped by a
+        // test clock or a restored backup (metAt 0 / 1000, gap = epoch). Drop
+        // any episode whose stamp is not a real epoch or whose measured gap is
+        // implausibly large, so the diagnostic can never report a multi-decade
+        // "entry delay" after a restart.
+        let entry_timing_before = doc.entry_timing.len();
+        doc.entry_timing.retain(|r| {
+            let met = r.get("metAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            let entry = r.get("entryAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            met >= 1_000_000_000_000
+                && entry >= met
+                && entry.saturating_sub(met) <= ENTRY_TIMING_MAX_GAP_MS
+        });
+        // Persist the scrub immediately so a bogus row restored from disk (test
+        // clock / backup) cannot come back on the next restart.
+        if doc.entry_timing.len() != entry_timing_before {
+            if let Ok(bytes) = serde_json::to_vec(&doc) {
+                let _ = write_atomic(&path, &bytes);
+            }
+        }
         // Old-app migration: a missing/non-positive "Max trades" count defaults
         // to 5 so ticking the box never silently means "no cap".
         if doc.settings.trade_limit_count <= 0 {
@@ -4985,7 +5045,7 @@ impl RealtimeState {
                 continue;
             }
             let entry = jf(p, "fillPrice").max(jf(p, "entry"));
-            let ltp = self.ltp_of(ji(p, "securityId"), &js(p, "exchangeSegment"));
+            let ltp = self.mark_price(ji(p, "securityId"), &js(p, "exchangeSegment"));
             let mark = if ltp > 0.0 { ltp } else { entry };
             let sl = {
                 let overall = jf(p, "overallSl");
@@ -6710,7 +6770,9 @@ impl RealtimeState {
         );
         for id in ids {
             let ltp = self.position_ltp(&id);
-            let _ = self.close_position(&id, "fno_expiry_square_off", ltp).await;
+            if let Err(e) = self.close_position(&id, "fno_expiry_square_off", ltp).await {
+                self.log("error", &format!("fno expiry square-off {id} failed: {e} (retrying next run)"));
+            }
         }
         if let Some(mut d) = self.doc() {
             d.last_expiry_square_off_day = today;
@@ -8584,7 +8646,9 @@ impl RealtimeState {
                 .collect()
         };
         for (id, ltp) in ids {
-            let _ = self.close_position(&id, "TREND_EXIT", ltp).await;
+            if let Err(e) = self.close_position(&id, "TREND_EXIT", ltp).await {
+                self.log("error", &format!("trend-flip exit {id} failed: {e}"));
+            }
         }
     }
 
@@ -11959,7 +12023,10 @@ impl RealtimeState {
                 // signal is consumed up-front too, so it can never sit in a retry
                 // loop and fill late once margin frees.
                 if settings.skip_on_margin_block || settings.strict_entry_sla_on {
-                    let leg_ltp = self.ltp_of(leg.security_id, &leg.exchange_segment);
+                    // Size the margin pre-check on the SAME mark the fill will
+                    // use (paper = bid/ask mid, live = LTP) so the early gate and
+                    // the booked entry never disagree about required margin.
+                    let leg_ltp = self.mark_price(leg.security_id, &leg.exchange_segment);
                     if leg_ltp > 0.0 {
                         if let Some(reason) = self.early_margin_skip_reason(leg, leg_ltp) {
                             self.consume_signal_for_margin(&strat.id);
@@ -12459,7 +12526,7 @@ impl RealtimeState {
                 (
                     js(p, "side"),
                     jf(p, "fillPrice").max(jf(p, "entry")),
-                    self.ltp_of(ji(p, "securityId"), &js(p, "exchangeSegment")),
+                    self.mark_price(ji(p, "securityId"), &js(p, "exchangeSegment")),
                     jf(p, "sl"),
                     jf(p, "overallSl"),
                     jf(p, "tp"),
@@ -12710,9 +12777,17 @@ impl RealtimeState {
             // of the per-unit price move. It only arms once the net peak crosses
             // the operator's rupee floor; after that it gives back a fixed
             // percentage of that peak (25% by default) before exiting.
+            let paper = self.paper;
             let net_at = |px: f64| -> f64 {
-                let exit_px = if slip_bps > 0.0 || spread.on {
+                let exit_px = if paper {
+                    // Paper exit crosses its half of the spread + slippage, the
+                    // same as `paper_exec_fill`, so the net figure matches a real
+                    // close on this engine.
                     spread.fill(px, !is_buy, slip_bps)
+                } else if slip_bps > 0.0 || spread.on {
+                    // Live fills are broker-actual; the estimate keeps the
+                    // conservative whole-spread assumption.
+                    spread.fill_full(px, !is_buy, slip_bps)
                 } else {
                     px
                 };
@@ -12972,7 +13047,9 @@ impl RealtimeState {
                 } else {
                     "STOP_LOSS"
                 };
-                let _ = self.close_position(&pid, reason, ltp).await;
+                if let Err(e) = self.close_position(&pid, reason, ltp).await {
+                    self.log("error", &format!("super-order {oid} reconcile exit {pid} failed: {e}"));
+                }
             } else if entry_done {
                 if let Some(mut d) = self.doc() {
                     if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == pid) {
@@ -13523,12 +13600,26 @@ impl RealtimeState {
         }
     }
 
+    /// The price this engine marks against. A paper engine uses the live
+    /// bid/ask midpoint (falling back to last-traded only when depth is absent),
+    /// so the booked entry, the running mark, the SL/TP triggers and the exit
+    /// all share one basis. A live engine marks at the last-traded LTP because
+    /// the real fills are the broker's.
+    fn mark_price(&self, sec_id: i64, exch: &str) -> f64 {
+        let ltp = self.ltp_of(sec_id, exch);
+        if self.paper {
+            self.quote_mid(sec_id, exch).filter(|m| *m > 0.0).unwrap_or(ltp)
+        } else {
+            ltp
+        }
+    }
+
     fn position_ltp(&self, id: &str) -> f64 {
         let (sid, exch) = self
             .doc()
             .and_then(|d| d.positions.iter().find(|p| js(p, "id") == id).map(|p| (ji(p, "securityId"), js(p, "exchangeSegment"))))
             .unwrap_or((0, String::new()));
-        self.ltp_of(sid, &exch)
+        self.mark_price(sid, &exch)
     }
 
     // -----------------------------------------------------------------------
@@ -13942,7 +14033,7 @@ impl RealtimeState {
             Self::exec_walk_bound(settings, &settings.strike_mode)
         };
         let order: Vec<usize> = {
-            let walk = Self::chain_window_order(strikes.len(), idx, mode);
+            let walk = Self::chain_window_order(strikes.len(), idx, mode, ot.eq_ignore_ascii_case("CE"));
             if slots > 0 {
                 walk.into_iter().take(slots).collect()
             } else {
@@ -14181,18 +14272,23 @@ impl RealtimeState {
     /// this walk, so a run of minus strikes is skipped over to the next strike in
     /// the same leg (e.g. Above ATM: idx+1 minus -> idx+2 -> idx+3 ...).
     ///
-    /// `above`/`above_atm` go up, `below`/`below_atm` go down, `both_atm`/
-    /// `both_atm_inc` alternate up/down outward, `atm` is the ATM leg only.
-    fn green_walk_order(len: usize, idx: usize, mode: &str) -> Vec<usize> {
+    /// `above`/`above_atm` go up, `below`/`below_atm` go down. The two-sided
+    /// modes are resolved PER LEG exactly like the direct (non-green) selector:
+    /// a CE leg walks UP from ATM and a PE leg walks DOWN, so "Above and below
+    /// ATM" means the strikes above ATM for CE and below ATM for PE. Treating
+    /// them as one alternating walk would let a CE leg pick a below-ATM (ITM)
+    /// strike - and vice versa - which is the wrong side of the operator's
+    /// selection. `atm` is the ATM leg only.
+    fn green_walk_order(len: usize, idx: usize, mode: &str, is_ce: bool) -> Vec<usize> {
         let eq = |s: &str| mode.eq_ignore_ascii_case(s);
         let mut out: Vec<usize> = Vec::with_capacity(len);
         if eq("atm") {
             out.push(idx);
             return out;
         }
-        let upward = eq("above") || eq("above_atm");
-        let downward = eq("below") || eq("below_atm");
-        let both = eq("both_atm") || eq("both_atm_inc");
+        let two_sided = eq("both_atm") || eq("both_atm_inc");
+        let upward = eq("above") || eq("above_atm") || (two_sided && is_ce);
+        let downward = eq("below") || eq("below_atm") || (two_sided && !is_ce);
         // "*_ATM*" modes include the ATM leg itself first.
         if eq("above_atm") || eq("below_atm") || eq("both_atm_inc") {
             out.push(idx);
@@ -14209,25 +14305,6 @@ impl RealtimeState {
                 out.push(j as usize);
                 j -= 1;
             }
-        } else if both {
-            let mut k = 1i64;
-            loop {
-                let up = idx as i64 + k;
-                let dn = idx as i64 - k;
-                let mut any = false;
-                if up < len as i64 {
-                    out.push(up as usize);
-                    any = true;
-                }
-                if dn >= 0 {
-                    out.push(dn as usize);
-                    any = true;
-                }
-                if !any {
-                    break;
-                }
-                k += 1;
-            }
         } else {
             // Unknown mode: fall back to the ATM leg only.
             out.push(idx);
@@ -14243,7 +14320,7 @@ impl RealtimeState {
     /// The direction (Above/Below ATM), the minus-skip to the next strike and the
     /// opposite-side fallback all stay exactly as they were - only the strikes
     /// considered for the plus/rising sign come from the option chain.
-    fn chain_window_order(strikes_len: usize, idx: usize, mode: &str) -> Vec<usize> {
+    fn chain_window_order(strikes_len: usize, idx: usize, mode: &str, is_ce: bool) -> Vec<usize> {
         let w = crate::optionchain::OPTION_CHAIN_WINDOW;
         let lo = idx.saturating_sub(w);
         let hi = (idx + w + 1).min(strikes_len);
@@ -14251,7 +14328,7 @@ impl RealtimeState {
             return Vec::new();
         }
         let sub_idx = idx - lo;
-        Self::green_walk_order(hi - lo, sub_idx, mode)
+        Self::green_walk_order(hi - lo, sub_idx, mode, is_ce)
             .into_iter()
             .map(|i| i + lo)
             .collect()
@@ -14508,7 +14585,7 @@ impl RealtimeState {
         let sc = scrip::get()?;
         let walk_mode = Self::effective_green_walk_mode(&settings.strike_mode, atm_scans_below);
         let order: Vec<usize> = {
-            let walk = Self::chain_window_order(strikes.len(), idx, walk_mode);
+            let walk = Self::chain_window_order(strikes.len(), idx, walk_mode, ot.eq_ignore_ascii_case("CE"));
             if max_steps > 0 {
                 walk.into_iter().take(max_steps).collect()
             } else {
@@ -14577,7 +14654,7 @@ impl RealtimeState {
                 // Honour the same ladder bound on the opposite side so the
                 // fallback cannot jump to a deep-ITM strike either.
                 let oorder: Vec<usize> = {
-                    let walk = Self::chain_window_order(strikes.len(), idx, omode);
+                    let walk = Self::chain_window_order(strikes.len(), idx, omode, ot.eq_ignore_ascii_case("CE"));
                     if max_steps > 0 {
                         walk.into_iter().take(max_steps).collect()
                     } else {
@@ -15393,15 +15470,33 @@ impl RealtimeState {
                 .unwrap_or(false);
             if open {
                 match me.close_position(&id, &reason, exit_px).await {
-                    Ok(()) => me.log_throttled(
-                        &format!("delay-exit:{id}"),
-                        5_000,
-                        "info",
-                        &format!(
-                            "paper delayed EXIT {reason} (+{:.0}ms) booked at {:.2}",
-                            delay_ms, exit_px
-                        ),
-                    ),
+                    Ok(()) => {
+                        // Log the price that was ACTUALLY booked (the closed
+                        // ledger row can differ from the trigger captured when
+                        // the exit was queued because the spread/slippage are
+                        // applied at fill time). Falls back to the trigger only
+                        // if the row cannot be found.
+                        let booked = me
+                            .doc()
+                            .and_then(|d| {
+                                d.closed
+                                    .iter()
+                                    .rev()
+                                    .find(|c| js(c, "positionId") == id)
+                                    .map(|c| jf(c, "exit"))
+                            })
+                            .filter(|v| *v > 0.0)
+                            .unwrap_or(exit_px);
+                        me.log_throttled(
+                            &format!("delay-exit:{id}"),
+                            5_000,
+                            "info",
+                            &format!(
+                                "paper delayed EXIT {reason} (+{:.0}ms) booked at {:.2} (trigger {:.2})",
+                                delay_ms, booked, exit_px
+                            ),
+                        )
+                    }
                     Err(e) => me.log("error", &format!("delayed exit {id} failed: {e}")),
                 }
             }
@@ -16155,8 +16250,10 @@ impl RealtimeState {
         // print bakes in a phantom entry-side loss against the mid the PnL is
         // marked with. Pricing the fill at the mid (falling back to last-traded
         // only when depth is absent) keeps the booked entry, the displayed LTP
-        // and the PnL on one consistent basis. The bid/ask spread is still
-        // charged once, at exit (`paper_exec_fill`); only slippage hits entry.
+        // and the PnL on one consistent basis. The bid/ask spread is split half
+        // per side: the entry crosses one half here and the exit crosses the
+        // other half in `paper_exec_fill`, so a round trip pays exactly one full
+        // spread.
         let entry_mark = self
             .quote_mid(strat.security_id, &exch)
             .filter(|m| *m > 0.0)
@@ -16621,21 +16718,28 @@ impl RealtimeState {
             d.positions.push(position);
             let pending = self.take_entry_timing(&strat.id, origin_id);
             if let Some((met_at, at_meet)) = pending {
-                d.entry_timing.insert(
-                    0,
-                    json!({
-                        "strategyId": strat.id,
-                        "strategyName": strat.name,
-                        "side": side,
-                        "metAt": met_at,
-                        "entryAt": now_ms(),
-                        "delayMs": (now_ms() - met_at).max(0),
-                        "ordersWindow": (placed - 1) - at_meet,
-                        "status": "entered",
-                    }),
-                );
-                if d.entry_timing.len() > 60 {
-                    d.entry_timing.truncate(60);
+                // Only a real-epoch stamp with a bounded gap is meaningful; a
+                // missing/test-clock stamp or a wall-clock jump would otherwise
+                // surface as a multi-decade "entry delay" in the diagnostic.
+                let entry_at = now_ms();
+                let delay_ms = entry_at.saturating_sub(met_at);
+                if met_at >= 1_000_000_000_000 && delay_ms <= ENTRY_TIMING_MAX_GAP_MS {
+                    d.entry_timing.insert(
+                        0,
+                        json!({
+                            "strategyId": strat.id,
+                            "strategyName": strat.name,
+                            "side": side,
+                            "metAt": met_at,
+                            "entryAt": entry_at,
+                            "delayMs": delay_ms.max(0),
+                            "ordersWindow": (placed - 1) - at_meet,
+                            "status": "entered",
+                        }),
+                    );
+                    if d.entry_timing.len() > 60 {
+                        d.entry_timing.truncate(60);
+                    }
                 }
             }
         }
@@ -17400,7 +17504,9 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
         };
         for id in ids {
             let ltp = self.position_ltp(&id);
-            let _ = self.close_position(&id, reason, ltp).await;
+            if let Err(e) = self.close_position(&id, reason, ltp).await {
+                self.log("error", &format!("square-off all: {id} failed: {e}"));
+            }
         }
         self.square_off_broker_residuals(&broker_snapshot, &engine_signed, reason)
             .await;
@@ -23696,15 +23802,28 @@ fn snap_of(rt: &RealtimeState) -> Value {
             let is_buy = js(p, "side") == "BUY";
             let last = ltp_map.get(&sid).copied().filter(|v| *v > 0.0).unwrap_or_else(|| jf(p, "ltp"));
             let last = if last > 0.0 { last } else { entry };
-            // Mark the DISPLAYED LTP/PnL to the live bid/ask midpoint so the
-            // executed-trade row keeps moving between an option's sparse trades.
-            // Exit triggers (SL/TP/trailing) still read `ltp_of` (last-traded) so
-            // this display mark never changes when a stop actually fires.
-            let ltp = rt
-                .quote_mid(sid, &js(p, "exchangeSegment"))
-                .filter(|m| *m > 0.0)
-                .unwrap_or(last);
-            let pnl = if is_buy { (ltp - entry) * qty as f64 } else { (entry - ltp) * qty as f64 };
+            // One mark basis for BOTH the displayed row AND the exit triggers:
+            // paper rows use the bid/ask midpoint (the exact MID every paper
+            // fill is simulated from), live rows use last-traded LTP (the value
+            // `ltp_of` gives SL/TP/trailing). Previously live rows displayed the
+            // mid while exits fired on LTP, so a row's shown PnL could disagree
+            // with the level an exit actually used.
+            let ltp = {
+                let m = rt.mark_price(sid, &js(p, "exchangeSegment"));
+                if m > 0.0 { m } else { last }
+            };
+            // Paper rows mark the same way the close will book: cross the exit's
+            // half of the spread + slippage off the mid, so the running PnL does
+            // not jump the moment a trade is closed. Live rows stay on the plain
+            // mark (the broker's fill is reconciled separately).
+            let pnl = if rt.paper {
+                let exit_px = paper_exec_fill(ltp, !is_buy, &d.settings);
+                if is_buy { (exit_px - entry) * qty as f64 } else { (entry - exit_px) * qty as f64 }
+            } else if is_buy {
+                (ltp - entry) * qty as f64
+            } else {
+                (entry - ltp) * qty as f64
+            };
             let mut v = p.clone();
             v["ltp"] = json!(round2(ltp));
             v["pnl"] = json!(round2(pnl));
@@ -24891,7 +25010,11 @@ pub async fn instrument_get(
 }
 
 pub async fn account_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
-    rt.refresh().await;
+    // Never let a slow Dhan funds/holdings call block the Account tab: the
+    // live engine loop already refreshes this cache on its own tick, so a
+    // bounded wait here returns the latest snapshot instead of hanging the UI
+    // for tens of seconds behind the shared account throttle.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rt.refresh()).await;
     let funds = rt.funds.lock().map(|f| f.clone()).unwrap_or(json!({}));
     let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
     let positions = {
@@ -24914,7 +25037,10 @@ pub async fn account_overview(State(rt): State<RealtimeState>) -> (StatusCode, J
             Json(json!({ "status": "error", "message": "Not connected to Dhan" })),
         );
     }
-    rt.refresh().await;
+    // Bounded wait: the engine loop keeps this cache warm, so a slow broker
+    // call must not freeze the Account tab (it used to hang ~30s behind the
+    // shared account throttle when several live engines polled at once).
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rt.refresh()).await;
 
     let funds = rt.funds.lock().map(|f| f.clone()).unwrap_or(json!({}));
     let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
@@ -26564,7 +26690,7 @@ mod gate_tests {
         assert_eq!(R::exec_walk_bound(&s, "above"), 0);
         // With 2 strikes, "Above including ATM" sees ATM and ATM+1.
         s.strike_count = 2;
-        let walk = R::chain_window_order(21, 10, "above_atm");
+        let walk = R::chain_window_order(21, 10, "above_atm", true);
         let bound = R::exec_walk_bound(&s, "above_atm");
         assert_eq!(bound, 2);
         let bounded: Vec<usize> = walk.into_iter().take(bound).collect();
@@ -26613,8 +26739,8 @@ mod gate_tests {
                 n
             }
         };
-        let walk = |mode: &str, n: usize| -> Vec<usize> {
-            RealtimeState::green_walk_order(len, atm, mode)
+        let walk = |mode: &str, n: usize, is_ce: bool| -> Vec<usize> {
+            RealtimeState::green_walk_order(len, atm, mode, is_ce)
                 .into_iter()
                 .take(want(mode, n))
                 .collect()
@@ -26630,25 +26756,38 @@ mod gate_tests {
             out
         };
         // Above including ATM, 1 strike -> ATM only.
-        assert_eq!(walk("above_atm", 1), vec![4]);
+        assert_eq!(walk("above_atm", 1, true), vec![4]);
         assert_eq!(direct("above_atm", 1, true), vec![4]);
         // Above including ATM, 3 strikes -> ATM + two above.
-        assert_eq!(walk("above_atm", 3), vec![4, 5, 6]);
+        assert_eq!(walk("above_atm", 3, true), vec![4, 5, 6]);
         assert_eq!(direct("above_atm", 3, true), vec![4, 5, 6]);
         // Strictly above, 3 -> exactly three, no ATM.
-        assert_eq!(walk("above", 3), vec![5, 6, 7]);
+        assert_eq!(walk("above", 3, true), vec![5, 6, 7]);
         assert_eq!(direct("above", 3, true), vec![5, 6, 7]);
         // Below including ATM, 1 -> ATM only.
-        assert_eq!(walk("below_atm", 1), vec![4]);
+        assert_eq!(walk("below_atm", 1, false), vec![4]);
         assert_eq!(direct("below_atm", 1, false), vec![4]);
         // Strictly below, 3 -> exactly three.
-        assert_eq!(walk("below", 3), vec![3, 2, 1]);
+        assert_eq!(walk("below", 3, false), vec![3, 2, 1]);
         assert_eq!(direct("below", 3, false), vec![3, 2, 1]);
-        // Both sides: CE above + PE below, ATM counted inside the total.
-        assert_eq!(walk("both_atm", 1), vec![5]);
-        assert_eq!(walk("both_atm", 2), vec![5, 3]);
-        assert_eq!(walk("both_atm_inc", 1), vec![4]);
-        assert_eq!(walk("both_atm_inc", 2), vec![4, 5]);
+        // Two-sided modes are PER LEG: a CE leg walks above ATM and a PE leg
+        // walks below it, exactly like the direct (non-green) selector, so the
+        // green scan can never pick the wrong side of the operator's selection.
+        assert_eq!(walk("both_atm", 1, true), vec![5]);
+        assert_eq!(direct("both_atm", 1, true), vec![5]);
+        assert_eq!(walk("both_atm", 2, true), vec![5, 6]);
+        assert_eq!(direct("both_atm", 2, true), vec![5, 6]);
+        assert_eq!(walk("both_atm", 1, false), vec![3]);
+        assert_eq!(direct("both_atm", 1, false), vec![3]);
+        assert_eq!(walk("both_atm", 2, false), vec![3, 2]);
+        assert_eq!(direct("both_atm", 2, false), vec![3, 2]);
+        // Including-ATM modes keep ATM inside the total, per leg.
+        assert_eq!(walk("both_atm_inc", 1, true), vec![4]);
+        assert_eq!(direct("both_atm_inc", 1, true), vec![4]);
+        assert_eq!(walk("both_atm_inc", 2, true), vec![4, 5]);
+        assert_eq!(direct("both_atm_inc", 2, true), vec![4, 5]);
+        assert_eq!(walk("both_atm_inc", 2, false), vec![4, 3]);
+        assert_eq!(direct("both_atm_inc", 2, false), vec![4, 3]);
     }
 
     #[test]
@@ -27004,8 +27143,15 @@ mod gate_tests {
         if let Some(mut d) = rt.doc() {
             d.positions.clear();
             d.entry_timing.clear();
+            // These tests load a real engine state file, so whatever gates the
+            // operator last saved for the tab must not leak in and block the
+            // paper fill path under test. Start from deterministic defaults and
+            // switch off only the optional gates that are irrelevant here.
+            d.settings = Default::default();
             d.settings.paper_reject_pct = 0.0;
             d.settings.spot_candle_gate = false;
+            d.settings.no_trade_sideways = false;
+            d.settings.strict_entry_sla_on = false;
             // Route the live engines to Dhan so the paper path is proven to
             // ignore the route entirely.
             d.brokers.insert("dhan".to_string(), true);
@@ -27093,14 +27239,24 @@ mod gate_tests {
         if let Some(mut d) = rt.doc() {
             d.positions.clear();
             d.entry_timing.clear();
+            // These tests load a real engine state file, so whatever gates the
+            // operator last saved for the tab must not leak in and block the
+            // paper fill path under test. Start from deterministic defaults and
+            // switch off only the optional gates that are irrelevant here.
+            d.settings = Default::default();
             d.settings.paper_reject_pct = 0.0;
             d.settings.spot_candle_gate = false;
+            d.settings.no_trade_sideways = false;
+            d.settings.strict_entry_sla_on = false;
         }
         // The scan stamps under the SCAN id; the frozen leg executes as `pick:`.
+        // Use a real-epoch stamp (the diagnostic now rejects test-clock stamps
+        // such as 0/1000, which used to surface as multi-decade gaps).
+        let met_at = now_ms() - 1_500;
         rt.et_pending
             .lock()
             .unwrap()
-            .insert("scan:999001:CE".to_string(), (1_000_i64, 0_i64));
+            .insert("scan:999001:CE".to_string(), (met_at, 0_i64));
         let res = rt.open_entry(&strat, true, Some("scan:999001:CE")).await;
         assert!(res.is_ok(), "paper entry should book: {res:?}");
         let d = rt.doc().unwrap();
@@ -27110,8 +27266,12 @@ mod gate_tests {
         assert_eq!(row["strategyId"], "pick:999001:CE");
         assert_eq!(row["strategyName"], "TESTLEG");
         assert_eq!(row["status"], "entered");
-        assert_eq!(row["metAt"], 1_000);
-        assert!(row["delayMs"].as_i64().unwrap_or(-1) >= 0, "delay is reported");
+        assert_eq!(row["metAt"], met_at);
+        let delay = row["delayMs"].as_i64().unwrap_or(-1);
+        assert!(
+            (0..60_000).contains(&delay),
+            "a realistic sub-minute delay is reported: {delay}"
+        );
         drop(d);
         assert!(
             rt.et_pending.lock().unwrap().is_empty(),
@@ -27152,8 +27312,15 @@ mod gate_tests {
         if let Some(mut d) = rt.doc() {
             d.positions.clear();
             d.entry_timing.clear();
+            // These tests load a real engine state file, so whatever gates the
+            // operator last saved for the tab must not leak in and block the
+            // paper fill path under test. Start from deterministic defaults and
+            // switch off only the optional gates that are irrelevant here.
+            d.settings = Default::default();
             d.settings.paper_reject_pct = 0.0;
             d.settings.spot_candle_gate = false;
+            d.settings.no_trade_sideways = false;
+            d.settings.strict_entry_sla_on = false;
         }
         // Precondition: the feed has no cached price for this leg.
         assert!(
@@ -30063,17 +30230,23 @@ mod gate_tests {
         assert_eq!(off.fill(100.0, true, 0.0), 100.0);
         assert_eq!(off.fill(100.0, false, 0.0), 100.0);
 
-        // Rs and % are summed into one full spread, charged once at exit.
+        // Rs and % are summed into one full spread; each side crosses HALF of it.
         let s = PaperSpread { on: true, rs: 1.0, pct: 1.0 };
-        // 1 rupee + 1% of 100 = 2 rupees full.
+        // 1 rupee + 1% of 100 = 2 rupees full, so 1 rupee on each side.
         assert!((s.full(100.0) - 2.0).abs() < 1e-9);
-        assert!((s.fill(100.0, true, 0.0) - 102.0).abs() < 1e-9);
-        assert!((s.fill(100.0, false, 0.0) - 98.0).abs() < 1e-9);
+        assert!((s.fill(100.0, true, 0.0) - 101.0).abs() < 1e-9);
+        assert!((s.fill(100.0, false, 0.0) - 99.0).abs() < 1e-9);
+        // A buy-then-sell round trip crosses exactly one full spread.
+        let round_trip = s.fill(100.0, false, 0.0) - s.fill(100.0, true, 0.0);
+        assert!((round_trip + s.full(100.0)).abs() < 1e-9);
+        // The live-only full cross keeps the old whole-spread behaviour.
+        assert!((s.fill_full(100.0, true, 0.0) - 102.0).abs() < 1e-9);
+        assert!((s.fill_full(100.0, false, 0.0) - 98.0).abs() < 1e-9);
 
-        // Slippage stacks on top of the spread-crossed price.
+        // Slippage stacks on top of the half-spread-crossed price.
         let slipped = s.fill(100.0, true, 100.0);
-        // 102 crossed, then +1% slippage of 102 = 103.02.
-        assert!((slipped - 103.02).abs() < 1e-9);
+        // 101 crossed, then +1% slippage of 101 = 102.01.
+        assert!((slipped - 102.01).abs() < 1e-9);
 
         // A SELL can never be pushed below the 0.05 floor, even with a huge spread.
         let huge = PaperSpread { on: true, rs: 1_000_000.0, pct: 0.0 };
@@ -30088,6 +30261,199 @@ mod gate_tests {
         assert!((paper_entry_fill(100.0, false, &s) - paper_fill_price(100.0, false, 5.0)).abs() < 1e-9);
         assert!((paper_exec_fill(100.0, true, &s) - paper_fill_price(100.0, true, 5.0)).abs() < 1e-9);
         assert!((paper_exec_fill(100.0, false, &s) - paper_fill_price(100.0, false, 5.0)).abs() < 1e-9);
+    }
+
+    fn seed_mid_ltp(rt: &RealtimeState, sid: i64, exch: &str, ltp: f64, bid: f64, ask: f64) {
+        if let Ok(mut q) = rt.dhan.market.quotes.lock() {
+            q.insert(
+                crate::market::quote_key(sid, exch),
+                json!({ "ltp": ltp, "bid": bid, "ask": ask, "change": 0.0, "prev_ltp": ltp }),
+            );
+        }
+    }
+
+    fn seed_open_position(rt: &RealtimeState, id: &str, sid: i64, exch: &str, entry: f64, qty: i64, sl: f64) {
+        if let Some(mut d) = rt.doc() {
+            d.positions.clear();
+            d.settings = Settings::default();
+            d.positions.push(json!({
+                "id": id,
+                "securityId": sid,
+                "exchangeSegment": exch,
+                "side": "BUY",
+                "qty": qty,
+                "filledQty": qty,
+                "entry": entry,
+                "fillPrice": entry,
+                "sl": sl,
+                "overallSl": sl,
+                "ltp": entry,
+                "tradingSymbol": "TESTLEG",
+                "underlying": "NIFTY",
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn mark_price_and_open_risk_use_mid_for_paper_and_ltp_for_live() {
+        // One quote carries BOTH a last-traded LTP (105) and a different bid/ask
+        // mid (110) so the two marks are distinguishable.
+        let paper = RealtimeState::new_paper(crate::broker::DhanState::new(
+            crate::market::MarketState::new(),
+        ));
+        seed_mid_ltp(&paper, 7_101, "NSE_FNO", 105.0, 108.0, 112.0);
+        seed_open_position(&paper, "pp1", 7_101, "NSE_FNO", 100.0, 10, 90.0);
+        assert!(
+            (paper.mark_price(7_101, "NSE_FNO") - 110.0).abs() < 1e-9,
+            "paper marks to the bid/ask mid"
+        );
+        assert!(
+            (paper.open_risk_rupees() - 200.0).abs() < 1e-9,
+            "paper open risk = (mid 110 - sl 90) x 10"
+        );
+
+        let live = RealtimeState::new_realtime2(crate::broker::DhanState::new(
+            crate::market::MarketState::new(),
+        ));
+        seed_mid_ltp(&live, 7_101, "NSE_FNO", 105.0, 108.0, 112.0);
+        seed_open_position(&live, "pl1", 7_101, "NSE_FNO", 100.0, 10, 90.0);
+        assert!(
+            (live.mark_price(7_101, "NSE_FNO") - 105.0).abs() < 1e-9,
+            "live marks to last-traded LTP (same value the exits read)"
+        );
+        assert!(
+            (live.open_risk_rupees() - 150.0).abs() < 1e-9,
+            "live open risk = (ltp 105 - sl 90) x 10"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_marks_paper_rows_to_mid_with_expected_exit_pnl() {
+        // The displayed premium AND the running PnL must use the paper basis
+        // (mid) and the expected exit fill, so a row's number never jumps when
+        // the trade is actually closed.
+        let rt = RealtimeState::new_paper(crate::broker::DhanState::new(
+            crate::market::MarketState::new(),
+        ));
+        seed_mid_ltp(&rt, 7_201, "NSE_FNO", 105.0, 108.0, 112.0);
+        let mut s = Settings::default();
+        s.paper_bid_ask_on = true;
+        s.paper_bid_ask_rs = 1.0;
+        s.paper_bid_ask_pct = 0.0;
+        s.paper_slippage_bps = 10.0;
+        seed_open_position(&rt, "sp1", 7_201, "NSE_FNO", 100.0, 10, 90.0);
+        if let Some(mut d) = rt.doc() {
+            d.settings = s.clone();
+        }
+        let snap = snap_of(&rt);
+        let rows = snap["positions"].as_array().cloned().unwrap_or_default();
+        let row = rows
+            .iter()
+            .find(|r| r["id"] == json!("sp1"))
+            .expect("open position row present in snapshot");
+        let shown_ltp = row["ltp"].as_f64().unwrap_or(0.0);
+        assert!((shown_ltp - 110.0).abs() < 1e-6, "paper row shows the mid: {shown_ltp}");
+        let exit_px = paper_exec_fill(110.0, false, &s);
+        let expected = (exit_px - 100.0) * 10.0;
+        let shown_pnl = row["pnl"].as_f64().unwrap_or(0.0);
+        assert!(
+            (shown_pnl - expected).abs() < 0.02,
+            "paper row pnl uses the expected exit fill: {shown_pnl} vs {expected}"
+        );
+    }
+
+    #[tokio::test]
+    async fn paper_round_trip_books_one_full_spread_plus_charges() {
+        // End-to-end: open a paper BUY then close it at the SAME mark. The entry
+        // crosses half the spread + slippage and the exit crosses the other
+        // half, so a flat round trip must book a gross loss of exactly one full
+        // spread plus two slippages, and net PnL must deduct the paper charges.
+        let rt = RealtimeState::new_paper3(crate::broker::DhanState::new(
+            crate::market::MarketState::new(),
+        ));
+        let _allot = crate::shared_margin::TEST_ALLOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::shared_margin::set_total_for_test("paper", 5_000_000.0);
+        crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
+        let strat = Strategy {
+            id: "pick:888008:CE".into(),
+            name: "RTLEG".into(),
+            category: "BULLISH".into(),
+            timeframe: "5m".into(),
+            security_id: 888_008,
+            exchange_segment: "NSE_EQ".into(),
+            instrument: "EQUITY".into(),
+            trading_symbol: "RTLEG".into(),
+            side: "BUY".into(),
+            lot: 1.0,
+            synthetic: false,
+            ..Default::default()
+        };
+        if let Some(mut d) = rt.doc() {
+            d.positions.clear();
+            d.closed.clear();
+            d.entry_timing.clear();
+            d.settings = Settings::default();
+            d.settings.paper_reject_pct = 0.0;
+            d.settings.spot_candle_gate = false;
+            d.settings.no_trade_sideways = false;
+            d.settings.strict_entry_sla_on = false;
+            d.settings.paper_bid_ask_on = true;
+            d.settings.paper_bid_ask_rs = 1.0;
+            d.settings.paper_bid_ask_pct = 0.0;
+            d.settings.paper_slippage_bps = 10.0;
+            d.settings.broker_charges = true;
+        }
+        let res = rt.open_entry_inner(&strat, true, None, Some(100.0)).await;
+        assert!(res.is_ok(), "paper entry must book: {res:?}");
+        let (id, entry, qty) = {
+            let d = rt.doc().unwrap();
+            assert_eq!(d.positions.len(), 1, "one simulated position opened");
+            let p = &d.positions[0];
+            // Mirror how `close_position` reads the entry: the larger of the
+            // filled price and the entry field.
+            (js(p, "id"), jf(p, "fillPrice").max(jf(p, "entry")), ji(p, "qty"))
+        };
+        assert!(qty > 0, "position has quantity");
+        assert!(entry > 100.0, "entry crosses half-spread + slippage above the mid: {entry}");
+        let res = rt.close_position(&id, "MANUAL", 100.0).await;
+        assert!(res.is_ok(), "paper exit must book: {res:?}");
+        let d = rt.doc().unwrap();
+        assert!(d.positions.is_empty(), "position is closed");
+        let s = d.settings.clone();
+        let c = d
+            .closed
+            .iter()
+            .rev()
+            .find(|c| js(c, "positionId") == id)
+            .expect("a closed ledger row is written");
+        let exit = jf(c, "exit");
+        let pnl = jf(c, "pnl");
+        let net = jf(c, "netPnl");
+        let charges = jf(c, "charges");
+        assert!(exit < 100.0, "exit crosses half-spread + slippage below the mid: {exit}");
+        assert!(pnl < 0.0, "a flat round trip must be a gross loss: {pnl}");
+        // The booked gross PnL is built from the EXACT exit fill (the stored
+        // `exit` is rounded to 2dp), so compare against the same exact fill.
+        let exit_exact = paper_exec_fill(100.0, false, &s);
+        // BUY: gross pnl = (exit - entry) x qty (negative on a flat round trip).
+        let expected = (exit_exact - entry) * qty as f64;
+        assert!(
+            (expected - pnl).abs() < 0.05,
+            "gross pnl equals (exact exit - entry) x qty: {pnl} vs {expected}"
+        );
+        // One full spread + two slippages: ~1.2 per unit at these settings.
+        let per_unit = paper_entry_fill(100.0, true, &s) - exit_exact;
+        assert!(
+            (pnl.abs() - per_unit * qty as f64).abs() < 0.05,
+            "flat loss is one spread + 2 slippages per unit"
+        );
+        assert!(charges >= 0.0, "charges are non-negative");
+        assert!(
+            net <= pnl + 0.01,
+            "paper net PnL deducts charges (net {net} <= gross {pnl})"
+        );
     }
 
     #[test]
@@ -30123,23 +30489,26 @@ mod gate_tests {
         s.rr_enabled = true;
         s.rr_value = 2.0;
         let mid = 100.0;
-        // Entry pays slippage only; the spread is charged once, at the exit.
+        // Entry crosses HALF the spread then pays slippage; the exit crosses the
+        // other half, so the pair is costed once.
+        let half = s.paper_bid_ask_pct / 200.0 * mid; // 0.15% full -> 0.075 half
         let fill = paper_entry_fill(mid, true, &s);
-        assert!((fill - paper_fill_price(mid, true, s.paper_slippage_bps)).abs() < 1e-9);
-        assert!(fill > mid, "slippage still pushes a paper BUY above the mid");
+        assert!((fill - paper_fill_price(mid + half, true, s.paper_slippage_bps)).abs() < 1e-9);
+        assert!(fill > mid, "entry half-spread + slippage pushes a paper BUY above the mid");
         let (sl, tp, _, _) = levels_for(&s, &json!({}), "BUY", fill, 0.0, 0.0, 0.0);
         // 1% stop and 2R target measured from the FILL, not from the mid.
         assert!((sl - fill * 0.99).abs() < 1e-6);
         assert!((tp - (fill + (fill - sl) * 2.0)).abs() < 1e-6);
         let (_, tp_mid, _, _) = levels_for(&s, &json!({}), "BUY", mid, 0.0, 0.0, 0.0);
         assert!(tp > tp_mid, "fill-anchored target must sit above the mid-anchored one");
-        // Exiting at that target crosses the full spread + slippage once and
-        // still nets a profit over the fill (2R target > round-trip cost).
+        // Exiting at that target crosses its own half-spread + slippage and still
+        // nets a profit over the fill (2R target > one full round-trip cost).
         let exit_fill = paper_exec_fill(tp, false, &s);
         assert!(exit_fill > fill + 1.0, "TP hit must stay profitable: {exit_fill} vs {fill}");
-        // The spread must be charged exactly once: the entry did not pay it.
+        // The spread is charged on BOTH sides now (one half each), so an entry
+        // WITH the spread must fill worse than one without it.
         let no_spread = Settings { paper_bid_ask_on: false, ..s.clone() };
-        assert!((paper_entry_fill(mid, true, &s) - paper_entry_fill(mid, true, &no_spread)).abs() < 1e-9);
+        assert!(paper_entry_fill(mid, true, &s) > paper_entry_fill(mid, true, &no_spread));
     }
 
     #[test]
@@ -32159,26 +32528,29 @@ mod gate_tests {
         // direction so minus strikes can be skipped over one by one.
         let len = 11usize;
         let idx = 5usize;
-        let w = |mode: &str| RealtimeState::green_walk_order(len, idx, mode);
+        let wc = |mode: &str| RealtimeState::green_walk_order(len, idx, mode, true);
+        let wp = |mode: &str| RealtimeState::green_walk_order(len, idx, mode, false);
         // Strictly above / below: never the ATM leg.
-        assert_eq!(w("above"), vec![6, 7, 8, 9, 10]);
-        assert_eq!(w("below"), vec![4, 3, 2, 1, 0]);
+        assert_eq!(wc("above"), vec![6, 7, 8, 9, 10]);
+        assert_eq!(wp("below"), vec![4, 3, 2, 1, 0]);
         // Including ATM: ATM first, then outward in the chosen direction.
-        assert_eq!(w("above_atm"), vec![5, 6, 7, 8, 9, 10]);
-        assert_eq!(w("below_atm"), vec![5, 4, 3, 2, 1, 0]);
-        // Both sides: alternating outward (ATM excluded), or ATM first when
-        // "including ATM".
-        assert_eq!(w("both_atm"), vec![6, 4, 7, 3, 8, 2, 9, 1, 10, 0]);
-        assert_eq!(w("both_atm_inc"), vec![5, 6, 4, 7, 3, 8, 2, 9, 1, 10, 0]);
+        assert_eq!(wc("above_atm"), vec![5, 6, 7, 8, 9, 10]);
+        assert_eq!(wp("below_atm"), vec![5, 4, 3, 2, 1, 0]);
+        // Two-sided modes are PER LEG: a CE leg walks ABOVE ATM, a PE leg walks
+        // BELOW ATM (never the wrong side). "Including ATM" keeps ATM first.
+        assert_eq!(wc("both_atm"), vec![6, 7, 8, 9, 10]);
+        assert_eq!(wp("both_atm"), vec![4, 3, 2, 1, 0]);
+        assert_eq!(wc("both_atm_inc"), vec![5, 6, 7, 8, 9, 10]);
+        assert_eq!(wp("both_atm_inc"), vec![5, 4, 3, 2, 1, 0]);
         // Case-insensitive; only-ATM / unknown collapses to the ATM leg.
-        assert_eq!(w("ATM"), vec![5]);
-        assert_eq!(w("anything-else"), vec![5]);
+        assert_eq!(wc("ATM"), vec![5]);
+        assert_eq!(wc("anything-else"), vec![5]);
         // No index escapes the chain at either edge.
-        assert_eq!(w("above")[0], 6);
-        assert_eq!(RealtimeState::green_walk_order(len, 0, "below"), Vec::<usize>::new());
-        assert_eq!(RealtimeState::green_walk_order(len, 10, "above"), Vec::<usize>::new());
-        assert_eq!(RealtimeState::green_walk_order(len, 0, "above"), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        assert_eq!(RealtimeState::green_walk_order(len, 10, "below"), vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(wc("above")[0], 6);
+        assert_eq!(RealtimeState::green_walk_order(len, 0, "below", false), Vec::<usize>::new());
+        assert_eq!(RealtimeState::green_walk_order(len, 10, "above", true), Vec::<usize>::new());
+        assert_eq!(RealtimeState::green_walk_order(len, 0, "above", true), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(RealtimeState::green_walk_order(len, 10, "below", false), vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
     }
 
     #[test]
@@ -32190,24 +32562,24 @@ mod gate_tests {
         let len = 113usize;
         let idx = 56usize;
         let w = crate::optionchain::OPTION_CHAIN_WINDOW;
-        let above = RealtimeState::chain_window_order(len, idx, "above");
+        let above = RealtimeState::chain_window_order(len, idx, "above", true);
         assert_eq!(above.first().copied(), Some(idx + 1));
         assert_eq!(above.last().copied(), Some(idx + w));
         assert!(above.iter().all(|i| *i <= idx + w && *i < len));
-        let below = RealtimeState::chain_window_order(len, idx, "below");
+        let below = RealtimeState::chain_window_order(len, idx, "below", false);
         assert_eq!(below.first().copied(), Some(idx - 1));
         assert_eq!(below.last().copied(), Some(idx - w));
         assert!(below.iter().all(|i| *i >= idx - w));
         // "Including ATM" keeps the ATM leg first, inside the same window.
-        let inc = RealtimeState::chain_window_order(len, idx, "above_atm");
+        let inc = RealtimeState::chain_window_order(len, idx, "above_atm", true);
         assert_eq!(inc.first().copied(), Some(idx));
         assert_eq!(inc.last().copied(), Some(idx + w));
         // The window clipped at the ladder edge never escapes the chain.
-        assert!(RealtimeState::chain_window_order(len, 0, "below").is_empty());
+        assert!(RealtimeState::chain_window_order(len, 0, "below", false).is_empty());
         // A chain already windowed to 21 strikes (indices/commodities) is
         // unchanged: centre ATM +/- 10 covers the whole list.
         assert_eq!(
-            RealtimeState::chain_window_order(21, 10, "above"),
+            RealtimeState::chain_window_order(21, 10, "above", true),
             vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
         );
     }
@@ -32230,7 +32602,7 @@ mod gate_tests {
         assert_eq!(RealtimeState::effective_green_walk_mode("both_atm", true), "both_atm");
         assert_eq!(RealtimeState::effective_green_walk_mode("both_atm_inc", false), "both_atm_inc");
         // The rewritten "Only ATM" order really does skip down the same leg.
-        let w = RealtimeState::green_walk_order(11, 5, RealtimeState::effective_green_walk_mode("atm", true));
+        let w = RealtimeState::green_walk_order(11, 5, RealtimeState::effective_green_walk_mode("atm", true), true);
         assert_eq!(w, vec![5, 4, 3, 2, 1, 0]);
     }
 

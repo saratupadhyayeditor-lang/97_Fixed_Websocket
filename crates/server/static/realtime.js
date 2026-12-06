@@ -1139,7 +1139,7 @@ function shell() {
         <div id="rtomRow" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px"></div>
         <div id="rtEngineExtra" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:8px;border-top:1px dashed #4a4a80;padding-top:8px;font-size:12px">
           <span style="color:#c4a9ff;font-weight:700;font-size:12px;white-space:nowrap">Engine controls:</span>
-          <span class="rtom-f" title="Live available balance (paper me virtual wallet, real me Dhan funds). Ye read-only hai.">Available balance <b id="rtEngAvailBal" style="color:#00d4aa">--</b></span>
+          <span class="rtom-f" title="This tab ka shared-margin available: allotment minus margin locked by running trades. Read-only.">Available balance <b id="rtEngAvailBal" style="color:#00d4aa">--</b></span>
           <label class="rtom-f" title="ON: agar required margin available se zyada hai (ya margin cap / funds nahi), to signal turant SKIP ho jayega - wo tarde late/retry par KABHI nahi khulegi. OFF: purana behaviour (margin free hone par wahi signal baad me fill ho sakta hai)."><input type="checkbox" data-set="skipOnMarginBlock" style="accent-color:#00d4aa"> Skip if no margin (no late entry)</label>
           <label class="rtom-f"><input type="checkbox" data-set="slAuto"> SL auto (ATR-hunting-aware)</label>
           <label class="rtom-f"><input type="checkbox" data-set="tf1min"> 1 min</label>
@@ -2107,11 +2107,19 @@ function availableMargin() {
 // and the top funds pill. Called on every snapshot and account refresh.
 function updateBalanceReadouts() {
   const bal = availableMargin();
-  const txt = bal != null ? fmtMoney(bal) : "--";
   const fp = document.getElementById("rtFundsPill");
-  if (fp) fp.textContent = "Funds: " + txt;
+  if (fp) fp.textContent = "Funds: " + (bal != null ? fmtMoney(bal) : "--");
+  // Engine controls shows the SHARED-MARGIN amount this tab can actually lock
+  // (its allotment minus margin held by running trades), not the broker wallet
+  // that every live tab shares. For paper books the two are already equal; for
+  // live books the cap is the real per-tab budget, so showing the full Dhan
+  // balance here made every tab look identical and wrong.
+  const m = (STATE && STATE.margin) || null;
+  const avail = m && m.available != null ? num(m.available)
+    : m && m.budget != null ? num(m.budget)
+    : bal;
   const ab = document.getElementById("rtEngAvailBal");
-  if (ab) ab.textContent = txt;
+  if (ab) ab.textContent = avail != null ? fmtMoney(avail) : "--";
 }
 
 // ---------------------------------------------------------------------------

@@ -41,39 +41,60 @@ function css() {
   styleInjected = true;
   const s = document.createElement("style");
   s.textContent = `
-    .sm-head{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:10px;
-      padding:2px 6px;background:#0d0d1e;border:1px solid #2a2a55;border-radius:4px;color:#c4c4e0}
-    .sm-head b.sm-h-title{color:#c4a9ff;font-size:10px;letter-spacing:.2px}
-    .sm-head .sm-h-grp{display:inline-flex;align-items:center;gap:3px;white-space:nowrap}
+    .sm-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;
+      padding:6px 8px;background:#0d0d1e;border:1px solid #2a2a55;border-radius:6px;
+      color:#c4c4e0;min-width:0;max-width:100%}
+    .sm-head b.sm-h-title{color:#c4a9ff;font-size:11px;letter-spacing:.2px;flex:0 0 auto}
+    .sm-head .sm-h-grp{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;
+      min-width:0;padding:2px 6px;background:#0a0a18;border:1px solid #20204a;border-radius:5px}
     .sm-head .sm-h-grp.paper b{color:#c4a9ff}
     .sm-head .sm-h-grp.real b{color:#ffb0b0}
-    .sm-head input[type=number]{width:82px;background:#0a0a18;color:#e0e0ff;border:1px solid #3a3a60;
-      border-radius:3px;padding:1px 4px;font-size:10px}
-    .sm-head .sm-h-used{color:#888;font-size:9px}
+    .sm-head input[type=number]{width:100px;min-width:0;background:#0a0a18;color:#e0e0ff;border:1px solid #3a3a60;
+      border-radius:4px;padding:5px 6px;font-size:12px;min-height:32px}
+    .sm-head .sm-h-used{color:#888;font-size:10px}
     .sm-head .sm-h-used.over{color:#ff7b72;font-weight:700}
-    .sm-head .sm-h-live{font-weight:700;font-size:9px}
-    .sm-head .sm-h-src{display:inline-flex;align-items:center;gap:3px;white-space:nowrap;color:#9a86c8}
-    .sm-head .sm-h-src input{accent-color:#00d4aa}
-    .sm-head .sm-err{color:#ff7b72;font-size:9px}
+    .sm-head .sm-h-live{font-weight:700;font-size:10px}
+    .sm-head .sm-h-src{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;color:#9a86c8;min-height:32px}
+    .sm-head .sm-h-src input{accent-color:#00d4aa;width:18px;height:18px}
+    .sm-head .sm-err{color:#ff7b72;font-size:10px;flex:1 1 100%}
 
-    .sm-panel{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:10px;
+    .sm-panel{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11px;
       flex:1 1 100%;width:100%;box-sizing:border-box;
-      padding:4px 8px;margin:4px 0;background:#0d0d1e;border:1px solid #2a2a55;border-radius:4px;
-      color:#c4c4e0}
-    .sm-panel b.sm-title{color:#c4a9ff;text-transform:uppercase;letter-spacing:.3px;font-size:10px}
-    .sm-panel .sm-field{display:flex;align-items:center;gap:4px;white-space:nowrap}
-    .sm-panel input[type=number]{width:78px;background:#0a0a18;color:#e0e0ff;border:1px solid #3a3a60;
-      border-radius:3px;padding:1px 4px;font-size:10px}
-    .sm-panel select{background:#0a0a18;color:#e0e0ff;border:1px solid #3a3a60;border-radius:3px;
-      padding:1px 3px;font-size:10px}
-    .sm-panel input[type=checkbox]{accent-color:#00d4aa}
+      padding:8px 10px;margin:6px 0;background:#0d0d1e;border:1px solid #2a2a55;border-radius:6px;
+      color:#c4c4e0;min-width:0;max-width:100%}
+    .sm-panel b.sm-title{color:#c4a9ff;text-transform:uppercase;letter-spacing:.3px;font-size:11px;flex:0 0 auto}
+    .sm-panel .sm-field{display:inline-flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap}
+    .sm-panel input[type=number]{width:100px;min-width:0;background:#0a0a18;color:#e0e0ff;border:1px solid #3a3a60;
+      border-radius:4px;padding:5px 6px;font-size:12px;min-height:32px}
+    .sm-panel select{background:#0a0a18;color:#e0e0ff;border:1px solid #3a3a60;border-radius:4px;
+      padding:5px 6px;font-size:12px;min-height:32px}
+    .sm-panel input[type=checkbox]{accent-color:#00d4aa;width:18px;height:18px;min-height:0}
     .sm-panel .sm-cap{color:#ffd700;font-weight:700}
     .sm-panel .sm-total{color:#9a86c8}
     .sm-panel .sm-used{color:#888}
     .sm-panel .sm-native{opacity:.45;filter:grayscale(.6);transition:opacity .18s,filter .18s}
     .sm-panel .sm-native input{pointer-events:none}
-    .sm-panel .sm-hint{color:#666;font-size:9px}
-    .sm-panel .sm-err{color:#ff7b72;font-size:9px}
+    .sm-panel .sm-hint{color:#666;font-size:10px;flex:1 1 100%}
+    .sm-panel .sm-err{color:#ff7b72;font-size:10px;flex:1 1 100%}
+
+    /* Tablet / phone: stack the pool groups and per-tab fields so nothing is
+       clipped and every input/checkbox stays a comfortable touch target. */
+    @media (max-width:820px){
+      .sm-head{flex-direction:column;align-items:stretch;gap:8px;padding:8px}
+      .sm-head .sm-h-grp{display:flex;flex-wrap:wrap;width:100%}
+      .sm-head .sm-h-grp b{flex:1 1 100%}
+      .sm-head input[type=number]{flex:1 1 140px;width:auto}
+      .sm-panel{flex-direction:column;align-items:stretch;gap:8px;padding:10px}
+      .sm-panel .sm-field{width:100%}
+      .sm-panel input[type=number]{flex:1 1 120px;width:auto}
+      .sm-panel select{flex:0 0 auto;min-height:36px}
+      .sm-panel input[type=checkbox]{width:20px;height:20px}
+    }
+    @media (max-width:560px){
+      .sm-head b.sm-h-title{font-size:10px}
+      .sm-panel b.sm-title{font-size:10px}
+      .sm-head input[type=number],.sm-panel input[type=number]{font-size:12px}
+    }
   `;
   document.head.appendChild(s);
 }
@@ -378,10 +399,36 @@ export function mountSharedMargin(host, engine) {
     paintMode();
     save({ mode: modeEl.value });
   });
-  pctEl.addEventListener("input", () => touch(pctEl));
-  rsEl.addEventListener("input", () => touch(rsEl));
-  pctEl.addEventListener("change", () => { touch(pctEl); save({ pct: Number(pctEl.value) || 0 }); });
-  rsEl.addEventListener("change", () => { touch(rsEl); save({ amount: Number(rsEl.value) || 0 }); });
+  // Typing in one box is an explicit choice of that unit: switch the mode so
+  // the value the operator typed is actually the one the engine applies. Before
+  // this, typing Rs 3,00,000 while the select still said "%" saved the amount
+  // but kept using the old percentage, so the tab looked under-funded.
+  pctEl.addEventListener("input", () => {
+    touch(pctEl);
+    if (modeEl.value !== "pct") {
+      modeEl.value = "pct";
+      paintMode();
+    }
+  });
+  rsEl.addEventListener("input", () => {
+    touch(rsEl);
+    if (modeEl.value !== "rs") {
+      modeEl.value = "rs";
+      paintMode();
+    }
+  });
+  pctEl.addEventListener("change", () => {
+    touch(pctEl);
+    modeEl.value = "pct";
+    paintMode();
+    save({ mode: "pct", pct: Number(pctEl.value) || 0 });
+  });
+  rsEl.addEventListener("change", () => {
+    touch(rsEl);
+    modeEl.value = "rs";
+    paintMode();
+    save({ mode: "rs", amount: Number(rsEl.value) || 0 });
+  });
 
   load();
   startPolling();

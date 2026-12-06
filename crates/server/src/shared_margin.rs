@@ -469,6 +469,7 @@ fn promised_rupees(total: f64, allot: &Allot) -> f64 {
 
 /// Sum of every active allotment in a family, optionally including a candidate
 /// that is not stored yet and excluding one engine id.
+#[cfg(test)]
 fn family_promise(
     s: &SharedMargin,
     group: &str,
@@ -499,11 +500,13 @@ fn family_promise(
 /// its slice of the family pool (Rs 0 when the pool itself is empty, e.g. an
 /// empty real Dhan account). Lock-only, no I/O.
 ///
-/// When a family's allotments promise more than the pool holds (fixed-rupee
-/// allotments after the real Dhan balance shrinks), every cap is scaled down
-/// proportionally at read time so the family as a whole can never lock more than
-/// the pool. Saved allotments are untouched, so the original values come back
-/// automatically once the balance recovers.
+/// Explicit rupee allotments are funded FIRST and honoured exactly (clamped only
+/// to the pool): an operator who types "Rs 3,00,000" expects that tab to hold
+/// Rs 3,00,000, not a silently rounded-down slice. Percentage allotments then
+/// share whatever the rupee tabs left. Only when the rupee promises ALONE exceed
+/// the pool is everything scaled proportionally, so a family can never lock more
+/// than it holds. Saved allotments are untouched, so the original values come
+/// back automatically once the pool/balance recovers.
 pub fn cap_for(engine: &str) -> Option<f64> {
     let s = state();
     let group = group_of(engine);
@@ -511,8 +514,8 @@ pub fn cap_for(engine: &str) -> Option<f64> {
     Some(scaled_cap(&s, group, total, engine))
 }
 
-/// One engine's resolved cap, already scaled to fit the whole family inside the
-/// pool total. Always returns a number: 0 means "this tab cannot trade".
+/// One engine's resolved cap, already fitted to the whole family inside the pool
+/// total. Always returns a number: 0 means "this tab cannot trade".
 fn scaled_cap(s: &SharedMargin, group: &str, total: f64, engine: &str) -> f64 {
     let Some(a) = s.engines.get(engine) else {
         return 0.0;
@@ -524,11 +527,46 @@ fn scaled_cap(s: &SharedMargin, group: &str, total: f64, engine: &str) -> f64 {
     if raw <= 0.0 {
         return 0.0;
     }
-    let promise = family_promise(s, group, total, None, "");
-    let cap = if promise > total + 0.5 {
-        raw * total / promise
-    } else {
+    let mut fixed_sum = 0.0;
+    let mut pct_sum = 0.0;
+    for id in ENGINE_IDS {
+        if group_of(id) != group {
+            continue;
+        }
+        if let Some(other) = s.engines.get(id) {
+            if !other.enabled {
+                continue;
+            }
+            let p = promised_rupees(total, other);
+            if p <= 0.0 {
+                continue;
+            }
+            if other.mode.eq_ignore_ascii_case("rs") {
+                fixed_sum += p;
+            } else {
+                pct_sum += p;
+            }
+        }
+    }
+    let cap = if fixed_sum > total + 0.5 {
+        // Even the rupee promises do not fit: scale the whole family down.
+        let promise = fixed_sum + pct_sum;
+        if promise > total + 0.5 {
+            raw * total / promise
+        } else {
+            raw
+        }
+    } else if a.mode.eq_ignore_ascii_case("rs") {
+        // Rupee allotments fit: honour the operator's exact amount.
         raw
+    } else {
+        // Percentages share whatever the rupee allotments did not claim.
+        let remaining = (total - fixed_sum).max(0.0);
+        if pct_sum > remaining + 0.5 {
+            raw * remaining / pct_sum
+        } else {
+            raw
+        }
     };
     cap.min(total).max(0.0)
 }
@@ -666,7 +704,6 @@ pub async fn set_allot(Json(v): Json<Value>) -> Json<Value> {
     }
     let mut s = state();
     let mut allot = s.engines.get(&engine).cloned().unwrap_or_default();
-    let previous = allot.clone();
     if let Some(x) = v.get("enabled").and_then(|x| x.as_bool()) {
         allot.enabled = x;
     }
@@ -679,29 +716,14 @@ pub async fn set_allot(Json(v): Json<Value>) -> Json<Value> {
     if let Some(x) = v.get("amount").and_then(|x| x.as_f64()) {
         allot.amount = x.max(0.0);
     }
-    // A shared pool must never be over-committed: the live allotments of a
-    // family cannot promise more rupees than the pool holds, otherwise several
-    // tabs could each spend the same real money. Reject the save with the exact
-    // numbers so the operator can fix it.
-    let group = group_of(&engine);
-    let total = s.total_of(group);
-    if total > 0.0 && allot.enabled {
-        let after = family_promise(&s, group, total, Some((&engine, &allot)), &engine);
-        let before = family_promise(&s, group, total, None, &engine)
-            + promised_rupees(total, &previous);
-        // Reject only a save that makes over-commitment worse. If the pool
-        // already shrank below the promised allotments (e.g. Dhan balance
-        // dropped), every decrease/reduction must still be savable.
-        if after > total + 0.5 && after > before + 0.5 {
-            return Json(json!({
-                "error": format!(
-                    "over-committed: this family's allotments would total Rs {} but the pool is only Rs {}",
-                    round2(after),
-                    round2(total)
-                )
-            }));
-        }
-    }
+    // Never block an allotment save. A family's raw promises may exceed the
+    // pool (several tabs each asking for a slice, or a legacy/backup book saved
+    // when the balance was higher), but [`scaled_cap`] already splits the pool
+    // proportionally at READ time, so the family can never lock more than it
+    // holds. Rejecting the save here only produced "over-committed" errors on
+    // every tab and left the operator unable to edit anything - the bug this
+    // fixes. Saved values stay untouched so they recover automatically when a
+    // real Dhan balance grows again.
     s.engines.insert(engine, allot);
     persist(&s);
     Json(view(&s))
@@ -848,6 +870,48 @@ mod tests {
         assert_eq!(s.engines.get("paper2").unwrap().amount, 300_000.0);
         assert_eq!(family_promise(&s, "paper", 500_000.0, None, ""), 500_000.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn over_committed_percent_allotments_never_lock_more_than_the_pool() {
+        // A shipped/legacy book may promise 100% to several tabs sharing one
+        // pool. Saving such a book must not error (the old guard rejected every
+        // edit), and the resolved caps must still fit inside the pool.
+        let mut s = SharedMargin { paper_total: 1_000_000.0, ..Default::default() };
+        s.engines.insert("paper".into(), allot(true, "pct", 100.0, 0.0));
+        s.engines.insert("paper2".into(), allot(true, "pct", 100.0, 0.0));
+        s.engines.insert("paper3".into(), allot(true, "pct", 25.0, 0.0));
+        s.engines.insert("equitypaper".into(), allot(true, "pct", 25.0, 0.0));
+        let promise = family_promise(&s, "paper", s.paper_total, None, "");
+        assert!(promise > s.paper_total, "test fixture must be over-committed");
+        let mut sum = 0.0;
+        for id in PAPER_ENGINES {
+            sum += scaled_cap(&s, "paper", s.paper_total, id);
+        }
+        assert!(sum <= s.paper_total + 0.5, "caps {sum} must fit the pool");
+    }
+
+    #[test]
+    fn fixed_rupee_allotments_are_honoured_before_percentage_allotments() {
+        // An operator typed Rs 3,00,000 into two tabs sharing a 10L pool while
+        // the seeded tabs are still percentage allotments. The rupee amounts are
+        // explicit instructions, so they must be funded first and exactly; the
+        // percentage tabs split whatever is left.
+        let mut s = SharedMargin { paper_total: 1_000_000.0, ..Default::default() };
+        s.engines.insert("paper".into(), allot(true, "pct", 100.0, 0.0));
+        s.engines.insert("paper2".into(), allot(true, "rs", 0.0, 300_000.0));
+        s.engines.insert("paper3".into(), allot(true, "rs", 0.0, 300_000.0));
+        s.engines.insert("equitypaper".into(), allot(true, "pct", 25.0, 0.0));
+        assert!((scaled_cap(&s, "paper", s.paper_total, "paper2") - 300_000.0).abs() < 1.0);
+        assert!((scaled_cap(&s, "paper", s.paper_total, "paper3") - 300_000.0).abs() < 1.0);
+        // The percentage tabs share the 4L left after the rupee tabs.
+        assert!((scaled_cap(&s, "paper", s.paper_total, "paper") - 320_000.0).abs() < 1.0);
+        assert!((scaled_cap(&s, "paper", s.paper_total, "equitypaper") - 80_000.0).abs() < 1.0);
+        let mut sum = 0.0;
+        for id in PAPER_ENGINES {
+            sum += scaled_cap(&s, "paper", s.paper_total, id);
+        }
+        assert!(sum <= s.paper_total + 0.5, "caps {sum} must fit the pool");
     }
 
     #[test]

@@ -463,7 +463,7 @@ fn due_next(cfg: &Value, now: i64) -> String {
 // ---------------------------------------------------------------------------
 
 fn config_read() -> Value {
-    let _g = LOCK.lock().unwrap();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = load_config();
     let nd = due_next(&cfg, now_secs());
     cfg["nextDue"] = json!(nd);
@@ -472,7 +472,7 @@ fn config_read() -> Value {
 }
 
 fn config_write(body: &Value) -> Value {
-    let _g = LOCK.lock().unwrap();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = load_config();
     {
         let obj = cfg.as_object_mut().unwrap();
@@ -553,7 +553,7 @@ fn snapshot_write(body: &Value) -> (StatusCode, Value) {
     };
     let pc_only = body.get("pc_only").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let _g = LOCK.lock().unwrap();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = load_config();
     let key_count = data
         .get("localStorage")
@@ -602,7 +602,7 @@ fn snapshot_write(body: &Value) -> (StatusCode, Value) {
 }
 
 fn list_read() -> Value {
-    let _g = LOCK.lock().unwrap();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = load_config();
     cfg["nextDue"] = json!(due_next(&cfg, now_secs()));
     json!({ "ok": true, "list": list_files(&cfg), "config": cfg })
@@ -616,7 +616,7 @@ fn read_file(name: &str) -> (StatusCode, Value) {
     if !base.ends_with(".json") || base.contains("..") {
         return (StatusCode::BAD_REQUEST, json!({ "ok": false, "message": "Invalid file name" }));
     }
-    let _g = LOCK.lock().unwrap();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = load_config();
     let Some(p) = backup_path(&cfg, false) else {
         return (
@@ -656,7 +656,7 @@ fn import_payload(body: &Value) -> (StatusCode, Value) {
             json!({ "ok": false, "message": "Import payload must contain data.localStorage or data.engine" }),
         );
     };
-    let _g = LOCK.lock().unwrap();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = load_config();
     let key_count = data
         .get("localStorage")
