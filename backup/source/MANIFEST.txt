@@ -1,35 +1,43 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : 1fe0458 (latest fix commit)
-Version       : 0.1.55
-Created       : 2026-11-30
-Archive       : algodhan-rust-source-1fe0458.zip
+Source commit : d803589 (latest working tree commit)
+Version       : 0.1.32
+Created       : 2026-12-06
+Archive       : algodhan-rust-source-d803589.zip
 
-What this release adds
-----------------------
-- Strict "+green" premium strike (root cause of the Paper3 spot-vs-premium
-  loss): a strike is +green ONLY when its premium is genuinely rising - positive,
-  above the previous close and the published change is not negative. An unknown
-  previous close, a flat print or a minus change is NEVER green. The cold-feed
-  fallback no longer bypasses the green filter, so when no strike is green the
-  entry is held instead of picking a minus (falling) strike.
-- Premium-chart double confirmation (new setting `premiumConfirmOn`, default
-  OFF): a spot-running option signal is re-checked on the traded contract's OWN
-  premium chart at the execution instant. With it ON an entry is only allowed
-  when the live FORMING premium candle is green (close > open) and, once a second
-  candle exists, above the previous close. It reads the concrete contract's own
-  candles, engages from the first premium tick (not one candle late) and fails
-  open on a missing / cold series so it never blocks trading on absent data.
-  Manual orders and premium-run legs are untouched.
-- Carried in from v0.1.54: stale scrip-master hardening, expired-contract
-  resolution, segment-safe LTP and the open_entry option-resolution guard
-  (the fixes that removed the desktop-vs-preview loss divergence).
+What this snapshot adds (on top of v0.1.55 / 1fe0458)
+-----------------------------------------------------
+- Paper fill basis unified (A3/A5): every paper row / risk / snapshot is
+  marked and evaluated on the SAME basis (MID for paper, LTP for live)
+  through `mark_price`. Entry/exit fill and the margin pre-check use the mid,
+  so the display, the trigger level and the booked P&L agree.
+- Paper round-trip books exactly one full spread (B8): entry books half and
+  exit books half, so a paper round trip equals `(exit - entry) * qty` minus
+  charges - no double-counted / missing half-spread.
+- Silent exit failures now logged (A1): the four `close_position` sites
+  (F&O expiry, TREND_EXIT, Super-Order reconcile, square-off-all) log an
+  error instead of swallowing it, so a stuck position is debuggable.
+- Poison-safe backup locks (A2): `backup.rs` recovers from a poisoned mutex
+  (`unwrap_or_else(into_inner)`) instead of panicking.
+- Delayed-exit log clarity (A4/A6): the delayed-exit log prints the actually
+  booked fill (from the closed row) plus the trigger; the option doc comment
+  matches the behaviour.
+- Tests: paper mid mark/open-risk and paper round-trip spread booking covered.
+
+Carried from v0.1.55 / 1fe0458
+------------------------------
+- Strict "+green" premium strike (a strike is +green only when its premium is
+  genuinely rising - positive, above the previous close and the change is not
+  negative; unknown / flat / falling is never green).
+- Premium-chart double confirmation (`premiumConfirmOn`, default OFF).
+- Internet-restore auto-reconnect, pre-market rate-limit fix, new-token park
+  breakout, per-index trend follower in Paper Trade 2.
 
 Contents
 --------
 All tracked source files of the Rust workspace, desktop app, web UI and build
-scripts as of the source commit above (209 files):
+scripts as of the source commit above:
 
   Cargo.toml, Cargo.lock, README.md, .cargo, .github, .gitignore
   ci/
@@ -44,17 +52,18 @@ Excluded on purpose
   target/ and desktop/target/   build artifacts
   backup/                       this backup folder itself (no recursion);
                                 prebuilt Windows binaries live in ../windows
+  crates/server/data/algodhan_brokers.json   broker credentials (not committed)
 
 Matching Windows build (../windows)
 -----------------------------------
-  AlgoTradingSetup.exe                       installer (v0.1.55)
-  algo-server.exe                            backend server (x86_64-pc-windows-gnu)
-  algo-desktop.exe                           desktop shell
-  WebView2Loader.dll                         WebView2 loader
-  algo-server-windows-x86_64-1fe0458.zip     latest binary package (server + shell + UI)
-  algo-desktop-windows-x86_64.zip            portable folder package
-  algo-desktop-windows-x86_64-portable.exe   single-file portable launcher
-  SHA256SUMS                                 checksums for all of the above
+  AlgoTradingSetup.exe                            installer (v0.1.32)
+  algo-server.exe                                 backend server (x86_64-pc-windows-gnu)
+  algo-desktop.exe                                desktop shell
+  WebView2Loader.dll                              WebView2 loader
+  algo-server-windows-x86_64-d803589.zip          latest binary package (server + shell + UI)
+  algo-desktop-windows-x86_64.zip                 portable folder package
+  algo-desktop-windows-x86_64-portable.exe        single-file portable launcher
+  SHA256SUMS                                      checksums for all of the above
 
 Build from this source archive
 ------------------------------
@@ -63,8 +72,9 @@ Linux server:
   cd algodhan-rust-source
   cargo build --release -p algo-server
 
-Windows server (cross-compile from Linux with mingw-w64):
+Windows server + desktop (cross-compile from Linux with mingw-w64):
 
   cd algodhan-rust-source
   cargo build --release --target x86_64-pc-windows-gnu -p algo-server
+  cargo build --release --target x86_64-pc-windows-gnu --manifest-path desktop/Cargo.toml
   makensis -DSTAGE=<staged-files> -DOUTDIR=<output-dir> desktop/scripts/installer-windows.nsi

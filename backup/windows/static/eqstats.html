@@ -30,7 +30,7 @@
         <thead><tr><th>Symbol</th><th>Entry</th><th>LTP</th><th>Qty</th><th>P&amp;L</th><th>%</th><th>Days</th></tr></thead>
         <tbody id="stPaperOpen"><tr><td colspan="7" class="eq-empty">No open positions.</td></tr></tbody>
       </table></div>
-      <h3 class="eq-h">Closed</h3>
+      <h3 class="eq-h">Closed &mdash; last trading day</h3>
       <div class="eq-table-wrap"><table class="eq-t">
         <thead><tr><th>Symbol</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>%</th><th>Days</th><th>Reason</th></tr></thead>
         <tbody id="stPaperClosed"><tr><td colspan="7" class="eq-empty">No closed trades.</td></tr></tbody>
@@ -44,7 +44,7 @@
         <thead><tr><th>Symbol</th><th>Entry</th><th>LTP</th><th>Qty</th><th>P&amp;L</th><th>%</th><th>Days</th></tr></thead>
         <tbody id="stLiveOpen"><tr><td colspan="7" class="eq-empty">No open positions.</td></tr></tbody>
       </table></div>
-      <h3 class="eq-h">Closed</h3>
+      <h3 class="eq-h">Closed &mdash; last trading day</h3>
       <div class="eq-table-wrap"><table class="eq-t">
         <thead><tr><th>Symbol</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>%</th><th>Days</th><th>Reason</th></tr></thead>
         <tbody id="stLiveClosed"><tr><td colspan="7" class="eq-empty">No closed trades.</td></tr></tbody>
@@ -60,7 +60,7 @@
   <div class="eq-error" id="stError"></div>
 </div>
 <script type="module">
-  import { bootEqStats } from "./eqstats.js?v=2";
+  import { bootEqStats } from "./eqstats.js?v=3";
   bootEqStats();
 </script>
 </body>

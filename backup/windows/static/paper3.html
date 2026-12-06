@@ -96,7 +96,7 @@
   })();
 </script>
 <script type="module">
-  import { bootRealtime } from "./rt181.js?v=76";
+  import { bootRealtime } from "./rt181.js?v=82";
   import { bootTextSize } from "./textsize.js?v=3";
   bootRealtime();
   bootTextSize();
@@ -150,6 +150,11 @@
         '<label class="rt-pill" style="display:flex;align-items:center;gap:4px;color:#00d4aa" ' +
           'title="ON: agar required margin available se zyada ho (funds kam / margin cap), to signal turant SKIP ho jayega - wo trade late/retry par kabhi nahi khulegi. OFF: purana behaviour (margin free hone par wahi signal baad me fill ho sakta hai).">' +
           '<input type="checkbox" data-set="skipOnMarginBlock" style="accent-color:#00d4aa"> Skip if no margin</label>' +
+        '<label class="rt-pill" style="display:flex;align-items:center;gap:4px;color:#ff5252" ' +
+          'title="STRICT ENTRY SLA: condition meet hone ke baad trade sirf yahan set kiye gaye seconds ke andar hi execute hogi. Agar option resolve / feed warm-up / margin ka kaam itna slow ho ki order bhejne se pehle deadline nikal jaye, to wo trade SKIP ho jayegi (purane signal ko late chase nahi karegi). Checkbox off = purana behaviour.">' +
+          '<input type="checkbox" data-set="strictEntrySlaOn" style="accent-color:#ff5252"> Strict SLA' +
+          '<input type="number" data-set="strictEntrySlaSecs" min="0" step="0.5"' +
+          ' style="width:62px;background:#0a0a18;color:#e0e0ff;border:1px solid #3a3a60;border-radius:3px;padding:1px 4px;font-size:10px"> s</label>' +
         '<label class="rt-pill" style="display:flex;align-items:center;gap:4px;color:#ffb74d" ' +
           'title="F&O Limit entry (paper only, buying only): buy entry ko Dhan ki tarah market se upar limit price par lagata hai, jisse order 100% fill hota hai (market order jaisa). Limit kabhi entry se neeche nahi lagti; sell par lagu nahi hota.">' +
           '<input type="checkbox" data-set="fnoLimitOrder" style="accent-color:#ffb74d"> F&O Limit</label>' +
@@ -242,6 +247,19 @@
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ skipOnMarginBlock: !!marginSkipCb.checked }),
+        });
+      });
+    }
+    // Strict entry SLA: drop a trade whose condition-to-fill wait exceeds the
+    // set seconds instead of filling it late. Checkbox = on/off, number = secs.
+    bind("strictEntrySlaSecs", function (v) { return Math.max(0, v); });
+    const strictSlaCb = funds.parentNode.querySelector('input[data-set="strictEntrySlaOn"]');
+    if (strictSlaCb) {
+      strictSlaCb.addEventListener("change", function () {
+        fetch("/api/rt/settings", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ strictEntrySlaOn: !!strictSlaCb.checked }),
         });
       });
     }

@@ -1,9 +1,29 @@
-# Windows build (v0.1.55)
+# Windows build (v0.1.32)
 
 Pre-built Windows x86_64 binaries for this repo, built from the exact source in
 this commit. Everything needed to install and run on Windows is here.
 
-Refresh (2026-11-30, v0.1.55):
+Refresh (2026-12-06, v0.1.32, source d803589) — cross-compiled from Linux
+(`x86_64-pc-windows-gnu`, mingw-w64) + NSIS:
+
+- **Paper fill basis unified (A3/A5)**: every paper row / risk / snapshot is now
+  marked and evaluated on the SAME basis - MID for paper, LTP for live - through
+  `mark_price`. Entry/exit fill and the margin pre-check use the mid, so the
+  display, the trigger level and the booked P&L can no longer disagree.
+- **Paper round-trip books exactly one full spread (B8)**: entry books half and
+  exit books half, so a paper round trip equals `(exit - entry) * qty` minus
+  charges - no double-counted or missing half-spread.
+- **Silent exit failures now logged (A1)**: the four `close_position` sites
+  (F&O expiry, TREND_EXIT, Super-Order reconcile, square-off-all) log an error
+  instead of swallowing it, so a stuck position is debuggable.
+- **Poison-safe backup locks (A2)**: `backup.rs` recovers from a poisoned mutex
+  (`unwrap_or_else(into_inner)`) instead of panicking.
+- **Delayed-exit log clarity (A4/A6)**: the delayed-exit log prints the actually
+  booked fill (from the closed row) plus the trigger, and the option doc comment
+  matches the behaviour.
+- **Tests**: paper mid mark/open-risk and paper round-trip spread booking covered.
+
+From v0.1.55:
 
 - **Strict "+green" premium strike (new)**: "+green only" used to accept a
   strike whose *previous* close was merely positive, so a premium that was
@@ -280,6 +300,7 @@ scanner and bid/ask paper fills.
 | `AlgoTradingSetup.exe` | **Recommended.** Per-user NSIS installer (no admin/UAC). Installs to `%LOCALAPPDATA%\AlgoTrading`, adds Start Menu + Desktop shortcuts and an uninstall entry. |
 | `algo-desktop-windows-x86_64-portable.exe` | Single-file portable launcher. Double-click; it self-extracts once and opens the app. No install, no admin. |
 | `algo-desktop-windows-x86_64.zip` | Portable folder build: `algo-desktop.exe` + `algo-server.exe` + `WebView2Loader.dll` + `static/`. Unzip and run `algo-desktop.exe`. |
+| `algo-server-windows-x86_64-d803589.zip` | Exact-source binary package for source `d803589` (same contents as the portable folder). |
 | `algo-server.exe` | Backend server (serves the UI + all APIs). |
 | `algo-desktop.exe` | Native window shell (WebView2). Starts `algo-server.exe` and opens the app. |
 | `WebView2Loader.dll` | Required next to the shell; must ship with `algo-desktop.exe`. |

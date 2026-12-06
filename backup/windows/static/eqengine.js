@@ -273,9 +273,12 @@ function render(v) {
   const setChk = (id, v) => { if (!skip(id)) $(id).checked = v; };
   setVal("sPer", s.perTradePct ?? 10);
   setVal("sMax", s.maxPositions ?? 8);
-  setVal("sConf", s.minConfidence ?? 70);
+  setVal("sConf", s.minConfidence ?? 50);
   setVal("sUp", s.minUpsidePct ?? 12);
   setVal("sDays", s.maxHoldingDays ?? 180);
+  setVal("sSector", s.maxPerSector ?? 2);
+  setVal("sTurnover", s.minTurnoverLacs ?? 100);
+  setVal("sDeliv", s.minDeliveryPct ?? 25);
   setChk("sAuto", s.autoExit !== false);
   setChk("sAcc", !!s.allowAccumulate);
   setChk("sDist", !!s.autoDistribute);
@@ -319,10 +322,14 @@ function render(v) {
       }).join("")
     : `<tr><td colspan="14" class="eq-empty">No open positions.</td></tr>`;
 
-  // Trading tab: only the CURRENT IST session's closes. Older trades stay in
-  // the stored book and in the Equity Trade Stats tab.
+  // Trading tab: only the last 5 CURRENT IST session closes. The full day's
+  // ledger (every close since today began) is shown in the Equity Trade Stats
+  // tab, which resets itself when a new trading day starts.
   const istToday = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
-  const closed = (v.trades || []).filter((t) => t.exitedAt && t.exitDate === istToday);
+  const closedAll = (v.trades || []).filter((t) => t.exitedAt && t.exitDate === istToday);
+  const closed = closedAll.slice(0, 5);
+  const eqClosedNote = document.getElementById("eqClosedNote");
+  if (eqClosedNote) eqClosedNote.textContent = closedAll.length > closed.length ? `(last 5 of ${closedAll.length}, rest in Trade Stats)` : "";
   $("eqClosed").innerHTML = closed.length
     ? closed.map((t) => {
         const charges = Number(t.charges) || 0;
@@ -556,6 +563,9 @@ const SETTING_FIELDS = {
   sConf: () => ({ minConfidence: Number($("sConf").value) || 0 }),
   sUp: () => ({ minUpsidePct: Number($("sUp").value) || 0 }),
   sDays: () => ({ maxHoldingDays: Number($("sDays").value) || 0 }),
+  sSector: () => ({ maxPerSector: Math.max(0, Math.floor(Number($("sSector").value) || 0)) }),
+  sTurnover: () => ({ minTurnoverLacs: Number($("sTurnover").value) || 0 }),
+  sDeliv: () => ({ minDeliveryPct: Number($("sDeliv").value) || 0 }),
   sAuto: () => ({ autoExit: $("sAuto").checked }),
   sAcc: () => ({ allowAccumulate: $("sAcc").checked }),
   sDist: () => ({ autoDistribute: $("sDist").checked }),

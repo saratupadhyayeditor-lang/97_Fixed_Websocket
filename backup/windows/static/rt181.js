@@ -1346,7 +1346,7 @@ function shell() {
         </div>
         <div id="rtEngineExtra" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:8px;border-top:1px dashed #4a4a80;padding-top:8px;font-size:12px">
           <span style="color:#c4a9ff;font-weight:700;font-size:12px;white-space:nowrap">Engine controls:</span>
-          <span class="rtom-f" title="Live available balance (paper me virtual wallet, real me Dhan funds). Ye read-only hai.">Available balance <b id="rtEngAvailBal" style="color:#00d4aa">--</b></span>
+          <span class="rtom-f" title="This tab ka shared-margin available: allotment minus margin locked by running trades. Read-only.">Available balance <b id="rtEngAvailBal" style="color:#00d4aa">--</b></span>
           <label class="rtom-f" title="ON: agar required margin available se zyada hai (ya margin cap / funds nahi), to signal turant SKIP ho jayega - wo tarde late/retry par KABHI nahi khulegi. OFF: purana behaviour (margin free hone par wahi signal baad me fill ho sakta hai)."><input type="checkbox" data-set="skipOnMarginBlock" style="accent-color:#00d4aa"> Skip if no margin (no late entry)</label>
           <label class="rtom-f" title="Scan pass budget. ON: har scan pass max ~400ms chalta hai aur agla pass rotated start se chalta hai, isliye ek slow symbol baaki strategies ko stall nahi karta. OFF: purana unbounded full scan - har pass me saari eligible strategies evaluate hoti hain, koi 400ms cap aur rotation nahi. Default ON."><input type="checkbox" data-set="passBudgetOn" style="accent-color:#00d4aa"> Pass budget</label>
           <label class="rtom-f"><input type="checkbox" data-set="slAuto"> SL auto (ATR-hunting-aware)</label>
@@ -1405,8 +1405,8 @@ function shell() {
         <label class="rtom-f" style="color:#ffb74d"><input type="checkbox" id="rtEngPointTrailSl"> Trail SL Pts <input type="number" id="rtEngPointTrailSlPts" step="0.05" min="0" style="width:56px" placeholder="pts"></label>
         <label class="rtom-f" id="rtEngPtsFromPctWrap" style="color:#80cbc4;display:none" title="ON: Point Trail 'Pts' ko Manual Trail SL % se har strike ke premium par auto calculate kiya jayega (points = entry premium x % / 100, minimum 1 tick). Isse % hi single source ban jata hai."><input type="checkbox" id="rtEngPtsFromPct"> Pts = % (auto)</label>
         <label class="rtom-f" style="color:#ffb74d"><input type="checkbox" id="rtEngTrailSl"> Trail SL <input type="number" id="rtEngTrailSlPct" step="0.5" min="0" style="width:56px" placeholder="%"> %</label>
-        <label class="rtom-f" style="color:#66ccff" title="Net Take-Profit: charges aur slippage ke baad ka NET profit track hota hai. Jab net profit is minimum rupee amount ko cross karega tab feature arm hoga; uske baad peak net se 'Giveback %' (default 25%) neeche aate hi exit. Paper aur real dono engines par kaam karta hai."><input type="checkbox" id="rtEngNetTp"> Net TP <input type="number" id="rtEngNetTpMin" step="50" min="0" style="width:72px" placeholder="min ₹"> ₹</label>
-        <label class="rtom-f" style="color:#66ccff" title="Peak net profit ka kitna % giveback hone par exit karna hai. Blank ya 0 = auto 25%. Example: peak ₹4000, giveback 25% -> exit ₹3000.">Giveback <input type="number" id="rtEngNetTpGiveback" step="1" min="0" max="99" style="width:56px" placeholder="25 auto"> %</label>
+        <label class="rtom-f" style="color:#66ccff" title="Net Take-Profit (hard target): charges aur slippage ke baad ka NET profit jis rupee target ko touch karega, usi par position book ho jayegi - target se upar ride karke give-back nahi hota. Example: target ₹300 set kiya to ₹300 net profit par hi exit. Paper aur real dono engines par kaam karta hai."><input type="checkbox" id="rtEngNetTp"> Net TP target <input type="number" id="rtEngNetTpMin" step="50" min="0" style="width:72px" placeholder="target ₹"> ₹</label>
+        <label class="rtom-f" style="display:none" title="Deprecated: Net TP ab hard target hai, give-back use nahi hota.">Giveback <input type="number" id="rtEngNetTpGiveback" step="1" min="0" max="99" style="width:56px" placeholder="25 auto"> %</label>
         <label class="rtom-f" title="Lot size (per-lot qty). Khaali chhodne par engine har contract ka actual lot size Dhan scrip-master se auto fetch karta hai.">Lot size <input type="number" id="rtEngLot" step="1" min="0" style="width:64px" placeholder="auto"></label>
         <label class="rtom-f">Lots <input type="number" id="rtEngLots" step="1" min="1" style="width:56px"></label>
         <label class="rtom-f" style="color:#ffd700"><input type="checkbox" id="rtEngAutoLots"> Auto-Lot qty (OI + volume + margin)</label>
@@ -1628,6 +1628,16 @@ function shell() {
       <div class="rt-engine-row">
         <b class="rt-cap">Top Gainers / Losers + Indices:</b>
         <button class="btn-action" data-toggle="moversOn" id="rtMoversToggle" style="width:auto;padding:3px 10px;margin:0;font-size:10px">Top Movers: OFF</button>
+        <span id="rtStockTrendWrap" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <button class="btn-action" data-toggle="stockTrendOn" id="rtStockTrendToggle" style="width:auto;padding:3px 10px;margin:0;font-size:10px;border-color:#4fc3f7;color:#4fc3f7" title="Strict ON/OFF - Stock Trend Following (Top Movers + Liquid F&amp;O). ON: har Top Gainer / Top Loser / Liquid stock apne CHART par apna trend following check karega (confirmation indicators) aur usi side par trade hoga - Top Gainer sirf CE (bullish filter), Top Loser sirf PE (bearish filter). Agar NIFTY Trend Following bhi ON ho to DONO ka side agree karna zaroori (strict double confirmation); ek hi ON ho to wahi decide karega. OFF = purana behaviour.">Stock Trend Following: OFF</button>
+          <span style="font-size:8px;color:#666">per-stock trend: Gainer=CE (bull), Loser=PE (bear)</span>
+          <label class="rtom-f" title="Stock Trend Following ke confirmation indicators - har Top Gainer / Top Loser / Liquid F&amp;O stock apne CHART par inhi indicators se trend read karega. Empty = NIFTY confirmation set, warna Auto-Trading preset.">Confirm indicators
+            <select id="rtStockTrendConfIndSelect" style="min-width:150px"><option value="">-- pick indicator --</option></select>
+          </label>
+          <button class="btn-action" id="rtStockTrendConfIndAdd" style="width:auto;padding:3px 10px;margin:0">Add</button>
+          <span id="rtStockTrendConfIndList" style="font-size:9px;color:#ccc;display:flex;flex-wrap:wrap;gap:4px;align-items:center"></span>
+          <input type="hidden" data-list="stockTrendConfInds">
+        </span>
         <label class="rtom-f">Top gainers <input type="number" data-set="moversGainers" min="0" step="1" style="width:56px"></label>
         <label class="rtom-f">Top losers <input type="number" data-set="moversLosers" min="0" step="1" style="width:56px"></label>
         <label class="rtom-f">Indices (set CE/PE leg)
@@ -1639,6 +1649,7 @@ function shell() {
         <input type="hidden" data-list="moversIndices">
       </div>
       <div id="rtMoversList" style="display:none;margin-top:4px;font-size:9px;color:#ccc;background:#12122a;border:1px solid #2d2d50;border-radius:4px;padding:6px 8px"></div>
+      <div id="rtStockTrendList" style="display:none;margin-top:4px;font-size:9px;color:#ccc;background:#101026;border:1px solid #1f3b52;border-radius:4px;padding:6px 8px"></div>
 
       <div class="rt-engine-row" id="rtLiquidRow">
         <b class="rt-cap" style="color:#4fc3f7">Liquid F&amp;O Stocks:</b>
@@ -1699,6 +1710,9 @@ function shell() {
           <input type="checkbox" data-set="reversalGuardOn" id="rtReversalGuardCb" style="accent-color:#ffb74d"> Reversal detector (strict)
         </label>
         <span style="font-size:8px;color:#666;flex-basis:100%">OFF by default. ON = range/warning blocks new entries; running positions never force-closed.</span>
+        <label class="rtom-f" style="color:#ffcc80;font-weight:bold;border:1px solid #7a5a1f;background:#241d0f;border-radius:4px;padding:3px 9px" title="ON: jab kisi trend following (Commodities / Indices) ka side closed-candle par CONFIRM flip hota hai, us underlying ki PURANI (opposite) side ki jo position pehle khuli thi wo apne aap band ho jayegi (neutral/held read par kuch nahi hota, isliye wobble par churn nahi). OFF (default): flip sirf naye opposite-side entries ko strictly block karta hai; purani position apne SL/trail/target par chalti rehti hai.">
+          <input type="checkbox" data-set="exitOnTrendFlip" id="rtExitTrendFlipCb" style="accent-color:#ffcc80"> Exit open position on trend flip
+        </label>
       </div>
 
       <div class="rt-engine-row">
@@ -2028,6 +2042,10 @@ function shell() {
     hideSet("moversGainers");
     hideSet("moversLosers");
     hide(rt.querySelector("#rtMoversList"));
+    // Per-stock stock trend toggle belongs to the PT1/Realtime1 F&O-stock book
+    // only; indices/commodities books follow their own per-index trend.
+    hide(rt.querySelector("#rtStockTrendWrap"));
+    hide(rt.querySelector("#rtStockTrendList"));
     hide(rt.querySelector("#rtMoversTplRow"));
     hide(rt.querySelector("#rtScannerRemovedRow"));
     // NIFTY Trend Following is not used on any indices/commodities book: each
@@ -2183,6 +2201,7 @@ function shell() {
     // Top Movers / NIFTY trend / indices / commodities sections.
     hide(rt.querySelector("#rtMoversToggle")?.closest(".rt-engine-row"));
     hide(rt.querySelector("#rtMoversList"));
+    hide(rt.querySelector("#rtStockTrendList"));
     hide(rt.querySelector("#rtScannerRemovedRow"));
     hideRow("rtNiftyTrendToggle");
     hide(rt.querySelector("#rtNiftyTrendList"));
@@ -2781,11 +2800,19 @@ function availableMargin() {
 // and the top funds pill. Called on every snapshot and account refresh.
 function updateBalanceReadouts() {
   const bal = availableMargin();
-  const txt = bal != null ? fmtMoney(bal) : "--";
   const fp = document.getElementById("rtFundsPill");
-  if (fp) fp.textContent = "Funds: " + txt;
+  if (fp) fp.textContent = "Funds: " + (bal != null ? fmtMoney(bal) : "--");
+  // Engine controls shows the SHARED-MARGIN amount this tab can actually lock
+  // (its allotment minus margin held by running trades), not the broker wallet
+  // that every live tab shares. For paper books the two are already equal; for
+  // live books the cap is the real per-tab budget, so showing the full Dhan
+  // balance here made every tab look identical and wrong.
+  const m = (STATE && STATE.margin) || null;
+  const avail = m && m.available != null ? num(m.available)
+    : m && m.budget != null ? num(m.budget)
+    : bal;
   const ab = document.getElementById("rtEngAvailBal");
-  if (ab) ab.textContent = txt;
+  if (ab) ab.textContent = avail != null ? fmtMoney(avail) : "--";
 }
 
 // ---------------------------------------------------------------------------
@@ -5488,6 +5515,7 @@ function syncTrendLegLock() {
 function renderAllChips() {
   renderChips("moversIndices", "rtMoversIndicesList", "index");
   renderChips("niftyTrendConfInds", "rtNiftyTrendConfIndList", "indicator");
+  renderChips("stockTrendConfInds", "rtStockTrendConfIndList", "indicator");
   renderChips("entryPrimaryFilters", "rtEntryPrimaryList", "filterkey");
   if (PAPER2) {
     renderChips("indexTrendConfInds", "rtIndexTrendConfIndList", "indicator");
@@ -5925,6 +5953,7 @@ function populateAstSelects() {
     (r) => r.i.name
   );
   fill("rtNiftyTrendConfIndSelect", trendInds, (r) => `${r.i.name || r.i.id}${r.i.cat ? " · " + r.i.cat : ""}`);
+  fill("rtStockTrendConfIndSelect", trendInds, (r) => `${r.i.name || r.i.id}${r.i.cat ? " · " + r.i.cat : ""}`);
   fill("rtIndexTrendConfIndSelect", trendInds, (r) => `${r.i.name || r.i.id}${r.i.cat ? " · " + r.i.cat : ""}`);
   fill("rtCommTrendConfIndSelect", trendInds, (r) => `${r.i.name || r.i.id}${r.i.cat ? " · " + r.i.cat : ""}`);
   astSelectsPopulated = true;
@@ -5948,6 +5977,7 @@ function wirePicker(selectId, addId, key, listId, kind) {
 function wireAstPickers() {
   wirePicker("rtMoversIndicesSelect", "rtMoversIndicesAdd", "moversIndices", "rtMoversIndicesList", "index");
   wirePicker("rtNiftyTrendConfIndSelect", "rtNiftyTrendConfIndAdd", "niftyTrendConfInds", "rtNiftyTrendConfIndList", "indicator");
+  wirePicker("rtStockTrendConfIndSelect", "rtStockTrendConfIndAdd", "stockTrendConfInds", "rtStockTrendConfIndList", "indicator");
   wirePicker("rtEntryPrimarySelect", "rtEntryPrimaryAdd", "entryPrimaryFilters", "rtEntryPrimaryList", "filterkey");
   if (PAPER2) {
     wirePicker("rtIndexTrendConfIndSelect", "rtIndexTrendConfIndAdd", "indexTrendConfInds", "rtIndexTrendConfIndList", "indicator");
@@ -6396,10 +6426,12 @@ function renderInstTrendStatus() {
       const voteText = (Array.isArray(r.votes) ? r.votes : [])
         .map((v) => indicatorName(v.id) + " " + vLabel(Number(v.side)))
         .join(", ");
+      const isSideways = r.sideways === true || trend === "SIDEWAYS";
       html +=
         '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:1px 0">' +
         '<b style="color:#ddd;min-width:90px">' + esc(r.name || ("#" + r.securityId)) + "</b>" +
         '<span style="color:' + col + ';font-weight:bold">' + esc(trend) + "</span>" +
+        (isSideways ? '<span style="color:#ff8a65;font-weight:bold">no trade</span>' : "") +
         '<span>Leg: <b style="color:' + (leg ? col : "#888") + '">' + esc(legText) + "</b></span>" +
         '<span style="color:' + flipCol + '">' + esc(flip) + "</span>" +
         (voteText ? '<span style="color:#888;font-size:10px">(' + esc(voteText) + ")</span>" : "") +
@@ -6421,6 +6453,63 @@ function renderInstTrendStatus() {
     s.commTrendConfInds,
     "Commodity add karo / trend read ka wait karo."
   );
+}
+
+function renderStockTrendStatus() {
+  const box = document.getElementById("rtStockTrendList");
+  if (!box) return;
+  const s = (STATE && STATE.settings) || {};
+  // Stock Trend Following belongs only to the F&O-stock book (Realtime 1 /
+  // Paper Trade 1); indices/commodities/equity/2-3 engines never show it.
+  const offBook = PAPER2 || PAPER3 || INDICES_ONLY || COMMODITIES_ONLY || EQUITY_ONLY;
+  if (offBook || !s.stockTrendOn) {
+    box.style.display = "none";
+    return;
+  }
+  box.style.display = "block";
+  const rows = (STATE && STATE.stockTrendStatus) || [];
+  const ownInds = (s.stockTrendConfInds && s.stockTrendConfInds.length) ? s.stockTrendConfInds : null;
+  const inds = ownInds || ((s.niftyTrendConfInds && s.niftyTrendConfInds.length) ? s.niftyTrendConfInds : []);
+  const indLabel = inds.map((id) => indicatorName(id)).join(", ");
+  const indSrc = ownInds ? "" : (s.niftyTrendConfInds && s.niftyTrendConfInds.length ? " (NIFTY set)" : " (Auto-Trading preset)");
+  const dual = !!s.niftyTrendOn;
+  let html =
+    '<div style="color:#888;margin-bottom:3px">Per-stock trend - Top Gainer = CE only / Top Loser = PE only (own trend confirms or blocks, never flips)' +
+    (dual ? " + NIFTY (strict double confirmation)" : "") +
+    " - indicators: " + esc((indLabel || "engine preset") + indSrc) + "</div>";
+  if (!Array.isArray(rows) || !rows.length) {
+    html += '<div style="color:#666">No stocks in play / trend read pending (needs Dhan connection + candles).</div>';
+    box.innerHTML = html;
+    return;
+  }
+  for (const r of rows) {
+    const trend = String(r.trend || "NEUTRAL").toUpperCase();
+    const col = trend === "BULLISH" ? "#00d4aa" : trend === "BEARISH" ? "#ef5350" : trend === "SIDEWAYS" ? "#ff8a65" : "#ffd700";
+    const pinnedSide = String(r.pinnedSide || "");
+    const ownSide = String(r.ownSide || "");
+    const tradeSide = String(r.tradeSide || r.leg || "");
+    const pinned = !!pinnedSide;
+    const isSideways = r.sideways === true || trend === "SIDEWAYS";
+    const blocked = r.blocked === true || (pinned && ownSide && ownSide !== pinnedSide);
+    const confirmed = pinned && !blocked && ownSide === pinnedSide;
+    const sideCol = isSideways ? "#ff8a65" : blocked ? "#ef5350" : (tradeSide === "CE" ? "#00d4aa" : tradeSide === "PE" ? "#ef5350" : "#888");
+    let tag = "";
+    if (isSideways) {
+      tag = ' <span style="color:#ff8a65;font-weight:bold">SIDEWAYS - no trade</span>';
+    } else if (pinned) {
+      if (r.confirmed === true || confirmed) tag = ' <span style="color:#00d4aa">confirmed</span>';
+      else if (blocked) tag = ' <span style="color:#ef5350">BLOCKED (own ' + esc(ownSide || "flat") + ')</span>';
+      else tag = ' <span style="color:#888">awaiting own read</span>';
+    }
+    html +=
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:1px 0">' +
+      '<b style="color:#ddd;min-width:100px">' + esc(r.name || ("#" + r.securityId)) + "</b>" +
+      '<span>Side: <b style="color:' + sideCol + '">' + esc(tradeSide || "-") + "</b></span>" +
+      '<span style="color:' + col + '">own ' + esc(trend) + "</span>" +
+      tag +
+      "</div>";
+  }
+  box.innerHTML = html;
 }
 
 function renderRoutingStatus() {
@@ -6528,6 +6617,7 @@ function syncInterlocks() {
   renderTimeStatus();
   renderNiftyStatus();
   renderInstTrendStatus();
+  renderStockTrendStatus();
   renderRoutingStatus();
 
   // --- Trades per strategy ---
@@ -6867,6 +6957,8 @@ function syncAstToggles(s) {
     manualOn
   );
   set("rtNiftyTrendToggle", trendOn, "Trend Follow: " + (trendOn ? "ON" : "OFF") + suffix, manualOn);
+  const stockTrendOn = !!s.stockTrendOn;
+  set("rtStockTrendToggle", stockTrendOn, "Stock Trend Following: " + (stockTrendOn ? "ON" : "OFF"));
   set("rtCommodityToggle", commOn, "Commodities: " + (commOn ? "ON" : "OFF") + suffix, manualOn);
   if (PAPER2) {
     const idxTrendOn = !!s.indexTrendOn;
@@ -7559,11 +7651,15 @@ function renderClosed(s) {
   // Prefer the full on-demand ledger; fall back to the snapshot's newest slice
   // before the first `/closed` fetch resolves.
   const fromCache = !!(CLOSED_CACHE && CLOSED_CACHE.length);
-  const list = fromCache ? CLOSED_CACHE : ((s && s.closed) || []);
+  const full = fromCache ? CLOSED_CACHE : ((s && s.closed) || []);
+  // The trading tab only shows the LAST 5 closed trades. The full day's ledger
+  // (every close since the current IST trading day began) lives in the Trade
+  // Stats tab, which resets itself when a new trading day starts.
+  const list = full.slice(0, 5);
   const source = fromCache ? "c" : "s";
   const on = chargesOn();
   const cnt = document.getElementById("rtClosedCount");
-  if (cnt) cnt.textContent = "(" + list.length + ")";
+  if (cnt) cnt.textContent = "(" + list.length + (full.length > list.length ? " of " + full.length + ", last 5" : "") + ")";
   const idOf = (c) => String((c && c.id) || "");
   // The 1s snapshot poll repaints the whole pane. The closed ledger only changes
   // when a trade actually exits, so when the same newest-first list comes back
@@ -7750,32 +7846,107 @@ async function loadAstSections() {
 }
 
 
+// Condition -> Entry Time-Gap diagnostic. Appended to the very bottom of THIS
+// engine tab so every tab (paper/live) shows its own measured gap between the
+// moment the entry condition first held (metAt) and the moment the trade was
+// actually placed (entryAt). Data comes from the engine's entry-timing rows.
+function ensureEntryGapSection() {
+  let sec = document.getElementById("rtEntryGapSection");
+  if (sec) return sec;
+  const rt = document.getElementById("tab-realtime");
+  if (!rt) return null;
+  sec = document.createElement("div");
+  sec.id = "rtEntryGapSection";
+  sec.className = "account-section";
+  sec.style.cssText = "margin:8px 8px 12px;border:1px solid #4a2d7e;border-radius:4px;background:#0b0b1c;padding:6px 8px";
+  sec.innerHTML = `
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px">
+      <b style="color:#b39ddb;font-size:11px;text-transform:uppercase;letter-spacing:1px">Condition \u2192 Entry Time Gap (Diagnostic)</b>
+      <span id="rtEtCount" style="font-size:9px;color:#888">0 event(s)</span>
+      <span style="flex:1"></span>
+      <button class="btn-action" id="rtEntryGapClear" style="width:auto;padding:2px 10px;margin:0;font-size:10px" title="Clear the entry-timing diagnostic rows for this tab">Clear</button>
+    </div>
+    <div id="rtEtSummary" style="display:flex;gap:14px;flex-wrap:wrap;font-size:10px;color:#c8c8e0;margin:2px 0 5px"></div>
+    <div id="rtEtBody" class="rt-scroll" style="max-height:220px;padding:2px 4px;font-size:10px"></div>
+    <div style="font-size:8px;color:#666;margin-top:3px">Gap = entry condition meet hua (held) se trade fill hone (placed) tak ka measured time. Green = Strict SLA ke andar, red = SLA se zyada.</div>`;
+  rt.appendChild(sec);
+  const clr = sec.querySelector("#rtEntryGapClear");
+  if (clr)
+    clr.onclick = async () => {
+      try {
+        await API.entryTimingSet({ action: "clear" });
+      } catch (e) {
+        /* ignore */
+      }
+      AST.entryTiming = [];
+      astTimingSig = "";
+      renderEntryTiming();
+    };
+  return sec;
+}
+
 function renderEntryTiming() {
+  const sec = ensureEntryGapSection();
+  if (!sec) return;
   const body = document.getElementById("rtEtBody");
   const cnt = document.getElementById("rtEtCount");
+  const sum = document.getElementById("rtEtSummary");
   if (cnt) cnt.textContent = AST.entryTiming.length + " event(s)";
   if (!body) return;
   const rows = AST.entryTiming.slice(-60).reverse();
-  const sig = rows.length + ":" + (rows.length ? String(rows[0].entryAt || rows[0].metAt || "") + ":" + num(rows[0].delayMs) : "");
+  const sig =
+    rows.length +
+    ":" +
+    (rows.length ? String(rows[0].entryAt || rows[0].metAt || "") + ":" + num(rows[0].delayMs) : "") +
+    ":" +
+    num(((STATE && STATE.settings) || {}).strictEntrySlaSecs);
   if (sig === astTimingSig) return;
   astTimingSig = sig;
+  const slaMs = Math.max(0, num(((STATE && STATE.settings) || {}).strictEntrySlaSecs) || 3) * 1000;
+  // A gap above one day is never a real execution latency - it is a
+  // zero/test-clock stamp or a wall-clock jump. Ignore such rows in the
+  // summary and show "n/a" for them instead of a multi-decade number.
+  const MAX_GAP_MS = 24 * 60 * 60 * 1000;
+  const gapOf = (r) => {
+    const n = Math.max(0, num(r && r.delayMs));
+    return n > 0 && n <= MAX_GAP_MS ? n : 0;
+  };
+  const gaps = rows.map(gapOf).filter((v) => v > 0);
+  const avg = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : 0;
+  const max = gaps.length ? Math.max.apply(null, gaps) : 0;
+  const last = rows.length ? gapOf(rows[0]) : 0;
+  const within = gaps.filter((v) => v <= slaMs).length;
+  const late = gaps.filter((v) => v > slaMs).length;
+  if (sum)
+    sum.innerHTML =
+      `<span>Entries <b style="color:#eaeaf5">${rows.length}</b></span>` +
+      `<span>Avg gap <b style="color:#ffd479">${(avg / 1000).toFixed(2)}s</b></span>` +
+      `<span>Max gap <b class="${max > slaMs ? "rt-neg" : "rt-pos"}">${(max / 1000).toFixed(2)}s</b></span>` +
+      `<span>Last gap <b class="${last > slaMs ? "rt-neg" : "rt-pos"}">${(last / 1000).toFixed(2)}s</b></span>` +
+      `<span>Within SLA <b class="rt-pos">${within}</b></span>` +
+      `<span>Late &gt; ${(slaMs / 1000).toFixed(1)}s <b class="rt-neg">${late}</b></span>`;
   body.innerHTML = rows.length
     ? rows
         .map((r) => {
           const held = r.metAt ? fmtLogTime(r.metAt) : "-";
           const placed = r.entryAt ? fmtLogTime(r.entryAt) : "-";
-          const delayS = num(r.delayMs) / 1000;
+          const gapMs = gapOf(r);
+          const gapS = gapMs / 1000;
           const win = num(r.ordersWindow);
-          return `<div style="display:flex;gap:8px;padding:1px 2px;border-bottom:1px solid #16163a">
-            <b style="color:#b39ddb">${esc(r.strategyName || r.strategyId || "")}</b>
-            <span style="color:#888">held ${esc(held)} · placed ${esc(placed)}</span>
+          const bogusGap = Math.max(0, num(r.delayMs)) > MAX_GAP_MS;
+          const late = !bogusGap && gapMs > slaMs;
+          return `<div style="display:flex;gap:8px;padding:1px 2px;border-bottom:1px solid #16163a;white-space:nowrap">
+            <b style="color:#b39ddb;min-width:120px;overflow:hidden;text-overflow:ellipsis">${esc(r.strategyName || r.strategyId || "")}</b>
+            <span style="color:#888">held ${esc(held)}</span>
+            <span style="color:#888">placed ${esc(placed)}</span>
             <span style="color:#666">orders ${win}</span>
-            <span style="margin-left:auto" class="${delayS > 0 ? "rt-neg" : "rt-pos"}">delay ${delayS.toFixed(1)}s</span>
+            <span style="margin-left:auto" class="${late ? "rt-neg" : "rt-pos"}">gap ${bogusGap ? "n/a" : gapS.toFixed(2) + "s"}${late ? " LATE" : ""}</span>
           </div>`;
         })
         .join("")
-    : `<div style="color:#666">No alignment episodes recorded yet.</div>`;
+    : `<div style="color:#666">No entries recorded yet. Gap yahan dikhega jab condition meet hoke trade fill hogi.</div>`;
 }
+
 
 
 // ---------------------------------------------------------------------------

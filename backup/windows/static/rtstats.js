@@ -405,6 +405,70 @@ function render() {
 }
 
 // ---------------------------------------------------------------------------
+// Closed Trades - last trading day
+// ---------------------------------------------------------------------------
+// The trading tabs' own "Closed Trades" panel keeps only the last handful. The
+// full ledger for the CURRENT trading day lives here. It is fetched from the
+// engine's `/closed` endpoint (already filtered to the IST day start) and is
+// rebuilt from scratch each poll, so when a new trading day starts the previous
+// day's rows vanish automatically and only the new day's closes appear.
+let CLOSED_DAY_LAST = "";
+
+function closedUID(c) {
+  return String((c && (c.id || (c.tradingSymbol + "_" + (c.closedAt || "")))) || "");
+}
+
+function rsClosedRowHTML(c) {
+  const charges = c.charges != null ? n(c.charges) : 0;
+  const net = (c.netPnl != null) ? n(c.netPnl) : n(c.pnl);
+  const sideCol = String(c.side || "").toUpperCase().startsWith("S") ? "#ef5350" : "#00d4aa";
+  const et = c.openedAt ? fmtClock(c.openedAt) : "--";
+  const ct = c.closedAt ? fmtClock(c.closedAt) : "--";
+  const qty = n(c.qty);
+  return `<tr>
+      <td><span style="color:#fff">${esc(c.tradingSymbol || c.securityId || "")}</span><br><span style="font-size:8px;color:#666"><span style="color:${sideCol}">${esc(c.side || "")}</span>${c.strategy ? " · " + esc(c.strategy) : ""}</span></td>
+      <td>${qty}</td>
+      <td>${fmt2(c.entry)} &rarr; ${fmt2(c.exit)}</td>
+      <td class="${pnlCls(net)}">${signed(net)}</td>
+      <td style="color:#888">${charges ? money(charges) : "--"}</td>
+      <td style="color:#ff9800">${esc(c.reason || c.reasonLabel || "")}</td>
+      <td style="color:#888">${et !== "--" ? et + " → " : "-- → "}${ct}</td>
+    </tr>`;
+}
+
+async function renderClosedToday() {
+  const body = el("rsClosedBody");
+  const cnt = el("rsClosedCount");
+  const dayEl = el("rsClosedDay");
+  if (!body) return;
+  let data = null;
+  try {
+    const r = await fetch(API_BASE + "/closed", { cache: "no-store" });
+    data = await r.json();
+  } catch (e) {
+    data = null;
+  }
+  const list = (data && (data.closed || data)) || [];
+  const rows = Array.isArray(list) ? list : [];
+  if (cnt) cnt.textContent = "(" + rows.length + ")";
+  if (dayEl) {
+    const ss = data && data.sessionStart ? n(data.sessionStart) : 0;
+    dayEl.textContent = ss ? "since " + fmtDT(ss) : "";
+  }
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="7" style="color:#666;font-size:10px;padding:8px">No closed trades for the current trading day yet.</td></tr>`;
+    CLOSED_DAY_LAST = "";
+    return;
+  }
+  // Newest-first (server already returns this). Rebuild whenever the set of
+  // rows (or their net) changed; otherwise skip the DOM churn on the 1s poll.
+  const sig = rows.length + "|" + closedUID(rows[0]) + "|" + closedUID(rows[rows.length - 1]) + "|" + rows.map((c) => n((c.netPnl != null) ? c.netPnl : c.pnl)).join(",");
+  if (sig === CLOSED_DAY_LAST) return;
+  CLOSED_DAY_LAST = sig;
+  body.innerHTML = rows.map(rsClosedRowHTML).join("");
+}
+
+// ---------------------------------------------------------------------------
 // CSV export
 // ---------------------------------------------------------------------------
 function exportCsv() {
@@ -544,6 +608,20 @@ function shell() {
       </table>
     </div>
 
+    <h3 style="display:flex;align-items:center;gap:8px">Closed Trades &mdash; last trading day
+      <span id="rsClosedCount" style="text-transform:none;color:#666;font-weight:normal;font-size:10px">(0)</span>
+      <span id="rsClosedDay" style="text-transform:none;color:#666;font-weight:normal;font-size:9px"></span>
+    </h3>
+    <div class="rs-wrap" style="max-height:340px">
+      <table class="rs-table">
+        <thead><tr>
+          <th>Option</th><th>Qty</th><th>Entry &rarr; Exit</th><th>P&amp;L (net)</th>
+          <th>Charges (deducted)</th><th>Reason</th><th>Entry &rarr; Exit time</th>
+        </tr></thead>
+        <tbody id="rsClosedBody"></tbody>
+      </table>
+    </div>
+
     <h3>Strategy-wise breakdown <span id="rsStrategyNote" style="font-size:9px;color:#888;text-transform:none;margin-left:8px"></span></h3>
     <div class="rs-wrap" style="max-height:230px">
       <table class="rs-table">
@@ -665,7 +743,8 @@ export function bootRtStats() {
   wire();
   loadTurnoverPrefs();
   refresh();
+  renderClosedToday();
   setInterval(() => {
-    if (active()) refresh();
+    if (active()) { refresh(); renderClosedToday(); }
   }, 3000);
 }
