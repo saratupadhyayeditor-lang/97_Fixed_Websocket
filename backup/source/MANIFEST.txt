@@ -1,13 +1,23 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : d803589 (latest working tree commit)
+Source commit : 74fcbc4 (latest; daily-change + version-label fix on top of d803589)
 Version       : 0.1.32
 Created       : 2026-12-06
-Archive       : algodhan-rust-source-d803589.zip
+Archive       : algodhan-rust-source-74fcbc4.zip
 
-What this snapshot adds (on top of v0.1.55 / 1fe0458)
------------------------------------------------------
+What this snapshot adds (on top of d803589)
+-------------------------------------------
+- Sidebar daily change stays live on a cold / limited feed (74fcbc4): the
+  sidebar paints a real LTP even before a previous close is known, and the REST
+  quote fallback also triggers when the app's own /ws is open but upstream
+  stock/commodity quotes have gone silent - so prices no longer freeze silently
+  (fresh installs used to show only static symbol names).
+- Windows installer: corrected the hard-coded `DisplayVersion 0.1.55` to the
+  real `0.1.32`.
+
+What d803589 adds (on top of v0.1.55 / 1fe0458)
+-----------------------------------------------
 - Paper fill basis unified (A3/A5): every paper row / risk / snapshot is
   marked and evaluated on the SAME basis (MID for paper, LTP for live)
   through `mark_price`. Entry/exit fill and the margin pre-check use the mid,
@@ -60,7 +70,7 @@ Matching Windows build (../windows)
   algo-server.exe                                 backend server (x86_64-pc-windows-gnu)
   algo-desktop.exe                                desktop shell
   WebView2Loader.dll                              WebView2 loader
-  algo-server-windows-x86_64-d803589.zip          latest binary package (server + shell + UI)
+  algo-server-windows-x86_64-74fcbc4.zip          latest binary package (server + shell + UI)
   algo-desktop-windows-x86_64.zip                 portable folder package
   algo-desktop-windows-x86_64-portable.exe        single-file portable launcher
   SHA256SUMS                                      checksums for all of the above
