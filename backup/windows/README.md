@@ -3,6 +3,27 @@
 Pre-built Windows x86_64 binaries for this repo, built from the exact source in
 this commit. Everything needed to install and run on Windows is here.
 
+Refresh (2026-12-08, v0.1.32, source e4cf0cd) — cross-compiled from Linux
+(`x86_64-pc-windows-gnu`, mingw-w64) + NSIS:
+
+- **Real bid/ask paper fills (new)**: `PaperSpread::with_real` applies the live
+  ask-bid width read from the quote cache (synthetic 0.1% fallback when a quote
+  is missing) to both the per-position mark and the entry fill. NET TP,
+  trailing SL and fixed SL logic are unchanged; only the fill/mark spread
+  becomes realistic, so a stock-option round trip books the real cross-spread.
+  Expect a slightly higher cost per round trip vs the old flat synthetic spread.
+- **Stock-leg trend-following unlock (fix)**: with `strict_trend_lock` on and the
+  NIFTY trend feature off, the fill-time trend confirmation no longer force-
+  activates NIFTY. Previously a stock leg armed by the stock's own trend was
+  rejected at fill with "trend confirmation failed". The gate now mirrors the
+  `stock_leg_trend_ok` arming condition.
+- Static UI `.gz` assets rebuilt after the HTML updates.
+
+Note: the unsigned single-file `algo-desktop-windows-x86_64-portable.exe` in this
+folder is from the earlier 74fcbc4 build; the installer (`AlgoTradingSetup.exe`),
+`algo-server.exe`, `algo-desktop.exe` and the bundle zips here are freshly built
+from e4cf0cd.
+
 Refresh (2026-12-06, v0.1.32, source 74fcbc4) — cross-compiled from Linux
 (`x86_64-pc-windows-gnu`, mingw-w64) + NSIS:
 

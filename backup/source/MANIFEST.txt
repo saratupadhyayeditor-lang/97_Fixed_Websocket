@@ -1,90 +1,43 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : 74fcbc4 (latest; daily-change + version-label fix on top of d803589)
+Source commit : e4cf0cd (latest; real bid/ask fills + stock-leg trend lock fix)
 Version       : 0.1.32
-Created       : 2026-12-06
-Archive       : algodhan-rust-source-74fcbc4.zip
+Created       : 2026-12-08
+Archive       : algodhan-rust-source-e4cf0cd.zip
 
-What this snapshot adds (on top of d803589)
+What this snapshot adds (on top of 74fcbc4)
 -------------------------------------------
-- Sidebar daily change stays live on a cold / limited feed (74fcbc4): the
-  sidebar paints a real LTP even before a previous close is known, and the REST
-  quote fallback also triggers when the app's own /ws is open but upstream
-  stock/commodity quotes have gone silent - so prices no longer freeze silently
-  (fresh installs used to show only static symbol names).
-- Windows installer: corrected the hard-coded `DisplayVersion 0.1.55` to the
-  real `0.1.32`.
+- Real bid/ask paper execution: PaperSpread::with_real applies the live
+  ask-bid width read from the quote cache (synthetic 0.1% fallback when a
+  quote is missing) for both the per-position mark and the entry fill. NET TP,
+  trailing SL and fixed SL logic are unchanged; only the spread used for the
+  fill / mark becomes realistic. Stock-option round trips therefore book the
+  real cross-spread instead of a flat synthetic one.
+- Stock-leg trend-following lock fix: trend_entry_confirmation used to
+  re-activate NIFTY necessity whenever strict_trend_lock was on, even with the
+  NIFTY trend feature switched off. As a result a stock leg armed by the stock
+  trend was rejected at fill time with "trend confirmation failed". The fill
+  gate now mirrors the arming gate (stock_leg_trend_ok): NIFTY is only forced
+  when the NIFTY direction feature is actually on; strict_trend_lock merely
+  tightens the stock's own-trend requirement.
+- Static UI .gz assets regenerated after the HTML updates.
 
-What d803589 adds (on top of v0.1.55 / 1fe0458)
------------------------------------------------
-- Paper fill basis unified (A3/A5): every paper row / risk / snapshot is
-  marked and evaluated on the SAME basis (MID for paper, LTP for live)
-  through `mark_price`. Entry/exit fill and the margin pre-check use the mid,
-  so the display, the trigger level and the booked P&L agree.
-- Paper round-trip books exactly one full spread (B8): entry books half and
-  exit books half, so a paper round trip equals `(exit - entry) * qty` minus
-  charges - no double-counted / missing half-spread.
-- Silent exit failures now logged (A1): the four `close_position` sites
-  (F&O expiry, TREND_EXIT, Super-Order reconcile, square-off-all) log an
-  error instead of swallowing it, so a stuck position is debuggable.
-- Poison-safe backup locks (A2): `backup.rs` recovers from a poisoned mutex
-  (`unwrap_or_else(into_inner)`) instead of panicking.
-- Delayed-exit log clarity (A4/A6): the delayed-exit log prints the actually
-  booked fill (from the closed row) plus the trigger; the option doc comment
-  matches the behaviour.
-- Tests: paper mid mark/open-risk and paper round-trip spread booking covered.
-
-Carried from v0.1.55 / 1fe0458
-------------------------------
-- Strict "+green" premium strike (a strike is +green only when its premium is
-  genuinely rising - positive, above the previous close and the change is not
-  negative; unknown / flat / falling is never green).
-- Premium-chart double confirmation (`premiumConfirmOn`, default OFF).
-- Internet-restore auto-reconnect, pre-market rate-limit fix, new-token park
-  breakout, per-index trend follower in Paper Trade 2.
+Carried from 74fcbc4 / d803589 / v0.1.55 (1fe0458)
+--------------------------------------------------
+- Sidebar daily change stays live on a cold / limited feed (74fcbc4).
+- Windows installer reports the real DisplayVersion (74fcbc4).
+- Paper fill basis unified on mid; paper round-trip books one full spread (B8).
+- Silent exit failures logged; poison-safe backup locks; delayed-exit log clarity.
+- Strict "+green" premium strike; premium-chart double confirmation.
+- Peak high-water tracking so NET TP / trailing SL give-back is measured from
+  the true net peak and books the level (not the live mark).
 
 Contents
 --------
-All tracked source files of the Rust workspace, desktop app, web UI and build
-scripts as of the source commit above:
-
-  Cargo.toml, Cargo.lock, README.md, .cargo, .github, .gitignore
-  ci/
-  crates/   (server, dhan, web, client, client-generator, static web UI)
-  desktop/  (Windows desktop shell, installer script, icons, assets)
-
-The tracked `crates/server/data/*.json` sample engine state is included so the
-archive is a complete copy of the committed tree.
-
-Excluded on purpose
--------------------
-  target/ and desktop/target/   build artifacts
-  backup/                       this backup folder itself (no recursion);
-                                prebuilt Windows binaries live in ../windows
-  crates/server/data/algodhan_brokers.json   broker credentials (not committed)
-
-Matching Windows build (../windows)
------------------------------------
-  AlgoTradingSetup.exe                            installer (v0.1.32)
-  algo-server.exe                                 backend server (x86_64-pc-windows-gnu)
-  algo-desktop.exe                                desktop shell
-  WebView2Loader.dll                              WebView2 loader
-  algo-server-windows-x86_64-74fcbc4.zip          latest binary package (server + shell + UI)
-  algo-desktop-windows-x86_64.zip                 portable folder package
-  algo-desktop-windows-x86_64-portable.exe        single-file portable launcher
-  SHA256SUMS                                      checksums for all of the above
-
-Build from this source archive
-------------------------------
-Linux server:
-
-  cd algodhan-rust-source
-  cargo build --release -p algo-server
-
-Windows server + desktop (cross-compile from Linux with mingw-w64):
-
-  cd algodhan-rust-source
-  cargo build --release --target x86_64-pc-windows-gnu -p algo-server
-  cargo build --release --target x86_64-pc-windows-gnu --manifest-path desktop/Cargo.toml
-  makensis -DSTAGE=<staged-files> -DOUTDIR=<output-dir> desktop/scripts/installer-windows.nsi
+This archive is the complete tracked source tree for commit e4cf0cd:
+  .cargo/  .github/  .gitignore  Cargo.lock  Cargo.toml  README.md
+  ci/  crates/ (incl. crates/server/data tracked settings)  desktop/
+Build artifacts (target/, desktop/target/), the backup/ folder itself, and
+machine-specific untracked runtime state (broker accounts, holdings, caches)
+are intentionally excluded.
