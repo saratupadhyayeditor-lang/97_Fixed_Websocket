@@ -3,6 +3,25 @@
 Pre-built Windows x86_64 binaries for this repo, built from the exact source in
 this commit. Everything needed to install and run on Windows is here.
 
+Refresh (2026-12-08, v0.1.32, source 039dbef) — cross-compiled from Linux
+(`x86_64-pc-windows-gnu`, mingw-w64) + NSIS:
+
+- **Auto square-off safe default (fix)**: `auto_square_off_time`,
+  `next_day_square_off_time` and `fno_expiry_square_off_time` now default to
+  empty (`""`) = never auto-flatten until the operator explicitly sets a HH:MM
+  time AND enables the checkbox. A leftover default (15:20) could previously
+  flatten a running paper engine even though it was never configured; that is
+  fixed.
+- **Paper UI gating**: Bid/Ask (real cross-spread) and Slippage controls are
+  gated behind `paper_bid_ask_on`; SL/Target stays live-gated; a disabled
+  trend-following feature leaves no hidden trend blocks.
+- Freshly built from 039dbef: `algo-server.exe`, `algo-desktop.exe`,
+  `WebView2Loader.dll`, `AlgoTradingSetup.exe` and the bundle zips
+  (`algo-server-windows-x86_64-039dbef.zip`, `algo-desktop-windows-x86_64.zip`).
+  Static UI `.gz` assets rebuilt after the HTML updates.
+- Note: the unsigned single-file `algo-desktop-windows-x86_64-portable.exe` is
+  still the earlier 74fcbc4 build.
+
 Refresh (2026-12-08, v0.1.32, source e4cf0cd) — cross-compiled from Linux
 (`x86_64-pc-windows-gnu`, mingw-w64) + NSIS:
 
@@ -21,8 +40,8 @@ Refresh (2026-12-08, v0.1.32, source e4cf0cd) — cross-compiled from Linux
 
 Note: the unsigned single-file `algo-desktop-windows-x86_64-portable.exe` in this
 folder is from the earlier 74fcbc4 build; the installer (`AlgoTradingSetup.exe`),
-`algo-server.exe`, `algo-desktop.exe` and the bundle zips here are freshly built
-from e4cf0cd.
+`algo-server.exe`, `algo-desktop.exe` and the bundle zips were built from e4cf0cd
+(superseded by the 039dbef refresh above).
 
 Refresh (2026-12-06, v0.1.32, source 74fcbc4) — cross-compiled from Linux
 (`x86_64-pc-windows-gnu`, mingw-w64) + NSIS:

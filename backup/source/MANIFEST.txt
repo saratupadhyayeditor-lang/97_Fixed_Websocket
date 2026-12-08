@@ -1,13 +1,26 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : e4cf0cd (latest; real bid/ask fills + stock-leg trend lock fix)
+Source commit : 039dbef (latest; square-off safe default + paper UI gating)
 Version       : 0.1.32
 Created       : 2026-12-08
-Archive       : algodhan-rust-source-e4cf0cd.zip
+Archive       : algodhan-rust-source-039dbef.zip
 
-What this snapshot adds (on top of 74fcbc4)
+What this snapshot adds (on top of e4cf0cd)
 -------------------------------------------
+- Auto square-off safe default: auto_square_off_time, next_day_square_off_time
+  and fno_expiry_square_off_time now default to empty ("") = never auto-flatten
+  until the operator explicitly sets a HH:MM time AND the enable checkbox is on.
+  Previously a leftover default (15:20) could flatten a running paper engine even
+  though the operator never configured it.
+- Paper pages: Bid/Ask (real cross-spread) and Slippage controls are gated
+  behind the paper_bid_ask_on checkbox; SL/Target remains live-gated; a disabled
+  trend-following feature leaves no hidden trend blocks in the decision path.
+- Persisted paper state snapshots (paper2/paper3) refreshed.
+- Static UI .gz assets regenerated after the HTML updates.
+
+Carried from e4cf0cd
+--------------------
 - Real bid/ask paper execution: PaperSpread::with_real applies the live
   ask-bid width read from the quote cache (synthetic 0.1% fallback when a
   quote is missing) for both the per-position mark and the entry fill. NET TP,
@@ -35,7 +48,7 @@ Carried from 74fcbc4 / d803589 / v0.1.55 (1fe0458)
 
 Contents
 --------
-This archive is the complete tracked source tree for commit e4cf0cd:
+This archive is the complete tracked source tree for commit 039dbef:
   .cargo/  .github/  .gitignore  Cargo.lock  Cargo.toml  README.md
   ci/  crates/ (incl. crates/server/data tracked settings)  desktop/
 Build artifacts (target/, desktop/target/), the backup/ folder itself, and
