@@ -411,6 +411,15 @@ pub struct MarketState {
     /// feed is stale for the GIFT NIFTY index, so normal writers must not clobber
     /// the candle-derived value supplied by the corrector (see `lock_key`).
     locked_keys: Arc<Mutex<HashSet<String>>>,
+    /// Per-quote running LTP high-water. The published `quotes` map only ever
+    /// holds the LATEST print, so a position guardian that wakes on coalesced
+    /// ticks reads the latest value and never sees a brief intra-tick spike that
+    /// already got overwritten - which under-recorded the profit peak and made a
+    /// give-back trail cut far below the real high. This map ratchets the true
+    /// high at the exact moment every quote is written (the single write
+    /// chokepoint, `set_quote_owned`) so the peak can never be missed. It is a
+    /// separate map so the published quote payload and UI are unchanged.
+    high_water: Arc<Mutex<HashMap<String, f64>>>,
 }
 
 /// A live, tick-maintained candle series.
@@ -451,6 +460,7 @@ impl MarketState {
             bar_index: Arc::new(Mutex::new(HashMap::new())),
             tick_notify: Arc::new(Notify::new()),
             locked_keys: Arc::new(Mutex::new(HashSet::new())),
+            high_water: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -678,8 +688,10 @@ impl MarketState {
     pub fn set_quote_owned(&self, key: String, value: Value) {
         let Ok(mut g) = self.quotes.lock() else { return };
         let mut value = value;
+        let mut last_ltp = 0.0;
         if let Some(ltp) = value.get("ltp").and_then(|v| v.as_f64()) {
             if ltp > 0.0 {
+                last_ltp = ltp;
                 let prev = g
                     .get(&key)
                     .and_then(|e| e.get("ltp"))
@@ -692,7 +704,46 @@ impl MarketState {
                 }
             }
         }
-        g.insert(key, value);
+        g.insert(key.clone(), value);
+        drop(g);
+        // Ratchet the high-water at the write point (the ONLY place the latest
+        // LTP is captured). A guardian that wakes on coalesced ticks then reads
+        // this map and sees the true spike instead of only the surviving print.
+        if last_ltp > 0.0 {
+            self.raise_high(&key, last_ltp);
+        }
+    }
+
+    /// Raise the recorded high-water LTP for `key` to at least `ltp`.
+    fn raise_high(&self, key: &str, ltp: f64) {
+        if let Ok(mut h) = self.high_water.lock() {
+            let e = h.entry(key.to_string()).or_insert(0.0);
+            if ltp > *e {
+                *e = ltp;
+            }
+        }
+    }
+
+    /// Highest LTP seen for `key` since the last `reset_high` (0.0 if none).
+    pub fn high_of(&self, key: &str) -> f64 {
+        self.high_water
+            .lock()
+            .ok()
+            .and_then(|h| h.get(key).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// Seed/reset the high-water for `key` to `seed` (the entry price). Called
+    /// when a position opens so the peak is measured from entry, never from a
+    /// higher print that happened before the trade existed. `seed <= 0` clears it.
+    pub fn reset_high(&self, key: &str, seed: f64) {
+        if let Ok(mut h) = self.high_water.lock() {
+            if seed > 0.0 {
+                h.insert(key.to_string(), seed);
+            } else {
+                h.remove(key);
+            }
+        }
     }
 
     /// Push a batch of quotes to every `/ws` subscriber.
@@ -1027,6 +1078,48 @@ mod tests {
         assert!(ist_session_started(ist(9, 15)));
         assert!(ist_session_started(ist(15, 30)));
         assert!(ist_session_started(ist(23, 30)));
+    }
+
+    #[test]
+    fn high_water_keeps_intra_tick_peak_after_a_lower_print() {
+        let m = MarketState::new();
+        let key = quote_key(101, "NFO");
+        // A brief spike to 105 ...
+        m.set_quote(key.clone(), json!({ "ltp": 105.0 }));
+        // ... then the price falls back before the guardian wakes. The published
+        // quote only keeps the LATEST print, ...
+        m.set_quote(key.clone(), json!({ "ltp": 96.5 }));
+        // ... but the high-water must still remember the spike.
+        assert_eq!(m.high_of(&key), 105.0);
+        // The published cache itself is unchanged: it holds the latest print.
+        let latest = m
+            .quotes
+            .lock()
+            .unwrap()
+            .get(&key)
+            .unwrap()
+            .get("ltp")
+            .unwrap()
+            .as_f64()
+            .unwrap();
+        assert_eq!(latest, 96.5);
+    }
+
+    #[test]
+    fn high_water_resets_to_entry_seed_and_only_rises() {
+        let m = MarketState::new();
+        let key = quote_key(202, "NFO");
+        m.set_quote(key.clone(), json!({ "ltp": 130.0 }));
+        // A new position enters at 100: the peak is measured from entry, not from
+        // the pre-entry 130 print.
+        m.reset_high(&key, 100.0);
+        assert_eq!(m.high_of(&key), 100.0);
+        // A later print above entry ratchets it up.
+        m.set_quote(key.clone(), json!({ "ltp": 112.0 }));
+        assert_eq!(m.high_of(&key), 112.0);
+        // A print below entry never lowers it.
+        m.set_quote(key.clone(), json!({ "ltp": 90.0 }));
+        assert_eq!(m.high_of(&key), 112.0);
     }
 
     #[test]

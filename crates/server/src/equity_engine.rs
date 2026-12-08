@@ -60,14 +60,15 @@ pub struct Settings {
     /// running profit. `0` disables it (only the fixed stop applies).
     pub trail_sl_on: bool,
     pub trail_sl_pct: f64,
-    /// Net Take-Profit (hard target): book the position the moment the NET
-    /// profit (delivery charges already deducted) reaches `net_tp_min` rupees.
-    /// It exits exactly on the configured target and never rides past it to give
-    /// a slice back. `0` rupees (or the switch OFF) disables it.
+    /// Net Take-Profit switch. When ON, a trade arms the moment its NET profit
+    /// peak crosses `net_tp_min` rupees, then books the position once the net
+    /// profit gives back `net_tp_giveback_pct` percent of that peak.
     pub net_tp_on: bool,
+    /// Net-TP activation floor (rupees). The give-back exit only arms after the
+    /// net-profit peak has reached this many rupees. `0` disables the exit.
     pub net_tp_min: f64,
-    /// Deprecated: Net TP is now a hard target, so no give-back trailing stop is
-    /// applied. Kept only so older saved settings still load.
+    /// Percent of the net-profit peak to give back before booking. `0` (or a
+    /// blank field) means the automatic 25% default.
     pub net_tp_giveback_pct: f64,
     /// Daily square-off: exit EVERY open position at a fixed IST time each day
     /// so the freed margin is redeployed into the freshest, highest-probability
@@ -515,33 +516,35 @@ fn breadth_pct(rows: &[Value]) -> f64 {
 /// Percentage trailing stop: give back `pct` percent of the RUNNING profit.
 /// Only meaningful once `peak` is positive, so the stop never arms off entry.
 /// Delivery equity is long-only here, so the formula only needs the buy side.
-fn equity_trail_stop(entry: f64, peak: f64, pct: f64) -> f64 {
-    if pct <= 0.0 || peak <= 0.0 {
-        return 0.0;
+/// Percentage Trail SL give-back (net-profit based, like Net TP but with no
+/// rupee floor): arms the moment the trade is in net profit, then books once the
+/// live net gives back `pct` percent of its peak. Never acts in a loss.
+fn equity_trail_sl_giveback_hit(net_now: f64, net_peak: f64, pct: f64) -> bool {
+    if net_peak <= 0.0 || pct <= 0.0 || pct >= 100.0 {
+        return false;
     }
-    let giveback = peak * pct / 100.0;
-    entry + peak - giveback
+    net_now <= net_peak * (1.0 - pct / 100.0)
 }
 
-/// Price at which a round trip on `qty` exactly breaks even after delivery
-/// charges. A trail stop is never allowed below this, so a trailing exit can
-/// never book a NET loss - which is exactly what used to churn the book to death
-/// (521 same-day "trail" exits, median +Rs 3, all eaten by charges).
-fn equity_breakeven_price(entry: f64, qty: i64) -> f64 {
-    if entry <= 0.0 || qty <= 0 {
-        return entry;
+/// Net Take-Profit give-back exit. The trade arms once its NET-profit peak has
+/// reached `floor` rupees, then books the moment the live net profit gives back
+/// `giveback_pct` percent of that peak (e.g. floor 500, peak 600, 20% -> exit at
+/// 480). A non-positive or out-of-range percent falls back to the 25% default.
+fn equity_net_tp_giveback_hit(
+    net_now: f64,
+    net_peak: f64,
+    floor: f64,
+    giveback_pct: f64,
+) -> bool {
+    if floor <= 0.0 || net_peak < floor {
+        return false;
     }
-    // Charges are ~ the same on both legs, so approximate the per-share drag with
-    // the round-trip cost at the entry price.
-    let charges = equity_charges(entry, entry, qty);
-    entry + charges / qty as f64
-}
-
-/// Net Take-Profit hard target: true the moment the live NET profit reaches the
-/// configured rupee target, so the trade books exactly on it instead of riding
-/// past it and giving a slice back. `target <= 0` disables the exit.
-fn equity_net_tp_hit(net_now: f64, target: f64) -> bool {
-    target > 0.0 && net_now >= target
+    let pct = if giveback_pct > 0.0 && giveback_pct < 100.0 {
+        giveback_pct
+    } else {
+        25.0
+    };
+    net_now <= net_peak * (1.0 - pct / 100.0)
 }
 
 /// Round-trip delivery charges for a long equity trade. Reuses the realtime
@@ -1615,28 +1618,14 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
                 if px > t.peak_price {
                     t.peak_price = round2(px);
                 }
-                // Percentage trail + Net TP bookkeeping runs on every mark, so
-                // the persisted stop and net peak are always current before the
-                // exit checks below read them.
-                if settings.trail_sl_on && t.entry_price > 0.0 {
-                    let peak = (t.peak_price - t.entry_price).max(0.0);
-                    let stop = equity_trail_stop(t.entry_price, peak, settings.trail_sl_pct);
-                    // Only arm once the trailing level has climbed ABOVE the
-                    // charge break-even. A trail that arms below it exits at a
-                    // net loss on a tiny wiggle (the 521 same-day churn trades);
-                    // until it clears costs the fixed stop is the only risk exit.
-                    let be = equity_breakeven_price(t.entry_price, t.qty);
-                    if stop >= be && stop > t.trail_stop {
-                        t.trail_stop = round2(stop);
-                    }
-                }
                 // Net P&L is always computed so the UI can show it even when
-                // Net TP is off; only the peak tracking is gated by the switch.
+                // Net TP is off; the peak feeds both Net TP and the Trail SL
+                // give-back, so it is tracked when either switch is on.
                 let net = round2(
                     (px - t.entry_price) * t.qty as f64 - equity_charges(t.entry_price, px, t.qty),
                 );
                 t.net_now = net;
-                if settings.net_tp_on && net > t.net_peak {
+                if (settings.net_tp_on || settings.trail_sl_on) && net > t.net_peak {
                     t.net_peak = net;
                 }
             }
@@ -1683,14 +1672,20 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
             .and_then(|x| x.as_str())
             .unwrap_or("");
         let days = (today_ist() - (t.opened_at + 19_800) / 86_400).max(0);
-        // Net Take-Profit: a hard target. Fire the moment the live net profit
-        // reaches the configured rupee target - never ride past it and give back
-        // a percentage of a higher peak.
+        // Net Take-Profit give-back: armed once the net peak crosses the rupee
+        // floor, exits when the live net gives back the set percentage of peak.
         let net_now = round2(
             (px - t.entry_price) * t.qty as f64 - equity_charges(t.entry_price, px, t.qty),
         );
-        let hit_net_tp = settings.net_tp_on && equity_net_tp_hit(net_now, settings.net_tp_min);
-        let hit_trail = t.trail_stop > 0.0 && px <= t.trail_stop;
+        let hit_net_tp = settings.net_tp_on
+            && equity_net_tp_giveback_hit(
+                net_now,
+                t.net_peak,
+                settings.net_tp_min,
+                settings.net_tp_giveback_pct,
+            );
+        let hit_trail = settings.trail_sl_on
+            && equity_trail_sl_giveback_hit(net_now, t.net_peak, settings.trail_sl_pct);
         let reason = if daily_due && t.opened_date != today {
             Some("Daily square-off (scheduled)")
         } else if px <= t.stop {
@@ -2248,25 +2243,37 @@ mod tests {
     }
 
     #[test]
-    fn trail_stop_arms_only_in_profit_and_gives_back_pct() {
-        // No peak -> not armed, so the fixed stop owns the trade.
-        assert_eq!(equity_trail_stop(100.0, 0.0, 25.0), 0.0);
-        assert_eq!(equity_trail_stop(100.0, 10.0, 0.0), 0.0);
-        // Peak Rs 20 profit, give back 25% -> stop at 100 + 20 - 5 = 115.
-        assert!((equity_trail_stop(100.0, 20.0, 25.0) - 115.0).abs() < 1e-9);
-        // 50% give-back of the same peak.
-        assert!((equity_trail_stop(100.0, 20.0, 50.0) - 110.0).abs() < 1e-9);
+    fn trail_sl_giveback_arms_in_profit_only() {
+        // No net profit / in loss -> never armed.
+        assert!(!equity_trail_sl_giveback_hit(-50.0, -10.0, 20.0));
+        assert!(!equity_trail_sl_giveback_hit(0.0, 0.0, 20.0));
+        // In profit: 10% off a 100 peak is inside the 20% band -> hold.
+        assert!(!equity_trail_sl_giveback_hit(90.0, 100.0, 20.0));
+        // 20% off peak 100 = 80 -> exit at or under 80.
+        assert!(equity_trail_sl_giveback_hit(80.0, 100.0, 20.0));
+        assert!(equity_trail_sl_giveback_hit(50.0, 100.0, 20.0));
+        // Zero percent disables it.
+        assert!(!equity_trail_sl_giveback_hit(0.0, 100.0, 0.0));
     }
 
     #[test]
-    fn net_tp_books_exactly_at_the_rupee_target() {
-        // Zero target disables it entirely.
-        assert!(!equity_net_tp_hit(5_000.0, 0.0));
-        // Below the target: hold.
-        assert!(!equity_net_tp_hit(999.0, 1_000.0));
-        // At or above the target: book immediately - no give-back trailing.
-        assert!(equity_net_tp_hit(1_000.0, 1_000.0));
-        assert!(equity_net_tp_hit(1_500.0, 1_000.0));
+    fn net_tp_arms_at_floor_then_exits_on_giveback() {
+        // Below the floor the exit never arms.
+        assert!(!equity_net_tp_giveback_hit(0.0, 400.0, 500.0, 20.0));
+        // Peak crossed 500; a dip to 500 is still inside the 20% band.
+        assert!(!equity_net_tp_giveback_hit(500.0, 600.0, 500.0, 20.0));
+        // 20% off peak 600 = 480 -> exit at or under 480.
+        assert!(equity_net_tp_giveback_hit(480.0, 600.0, 500.0, 20.0));
+        assert!(equity_net_tp_giveback_hit(400.0, 600.0, 500.0, 20.0));
+        // Floor 0 disables the exit entirely.
+        assert!(!equity_net_tp_giveback_hit(0.0, 600.0, 0.0, 20.0));
+    }
+
+    #[test]
+    fn net_tp_giveback_zero_means_auto_25() {
+        // 600 - 25% = 450.
+        assert!(!equity_net_tp_giveback_hit(460.0, 600.0, 500.0, 0.0));
+        assert!(equity_net_tp_giveback_hit(450.0, 600.0, 500.0, 0.0));
     }
 
     #[test]

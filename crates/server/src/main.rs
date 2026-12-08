@@ -241,7 +241,14 @@ async fn autoexp_save(Json(v): Json<serde_json::Value>) -> impl IntoResponse {
     Json(autoexp::save(&v))
 }
 
-#[tokio::main]
+// The process runs a dozen independent engine tabs, each with its own
+// engine/guard/scanner/nifty-watch loop. On a 2-core box the default
+// `worker_threads = num_cpus` (2) let a single CPU-bound scan burst on one
+// worker block the HTTP/snapshot handlers on the other, so every tab's
+// LTP/PnL froze for ~1s at a time. Give the runtime scheduling headroom so
+// I/O (REST, HTTP, the 1s snapshot poll) always has a free worker even while
+// the scanner computes.
+#[tokio::main(worker_threads = 8)]
 async fn main() {
     tracing_subscriber::fmt().with_target(false).init();
     client_auth::init();

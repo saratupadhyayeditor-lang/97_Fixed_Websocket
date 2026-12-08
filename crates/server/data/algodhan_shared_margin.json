@@ -2,8 +2,8 @@
   "paperTotal": 5000000.0,
   "realTotal": 0.0,
   "realSource": "dhan",
-  "realLive": 11.18,
-  "realFetchedAt": 1796575352,
+  "realLive": 22.36,
+  "realFetchedAt": 1796709279,
   "engines": {
     "equitypaper": {
       "enabled": true,
