@@ -1,0 +1,12 @@
+{
+  "accounts": {
+    "dhan": {
+      "enabled": false,
+      "fields": {
+        "accessToken": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJ1c2VyUmVnaW9uIjoiUjEiLCJpc3MiOiJkaGFuIiwicGFydG5lcklkIjoiIiwiZXhwIjoxNzk2ODIwMzc5LCJpYXQiOjE3OTY3MzM5NzksInRva2VuQ29uc3VtZXJUeXBlIjoiU0VMRiIsIndlYmhvb2tVcmwiOiIiLCJkaGFuQ2xpZW50SWQiOiIxMTA5Mjk0NDUzIn0.xMCJh8HG8s__pL-rFcS7awwJfW68nHne32BLxjA6C-uqlT0rjFuAQ-qTKyp6PTdcBZXs0sy_KZUhRPxj3p4Peg",
+        "clientId": "1109294453"
+      }
+    }
+  },
+  "updatedAt": 1796750177
+}

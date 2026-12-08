@@ -1267,7 +1267,7 @@ impl Default for Settings {
             lot_size: 0.0,
             lots: 1.0,
             skip_on_margin_block: false,
-            sl_auto: true,
+            sl_auto: false,
             tf_1min: true,
             tf_5min: false,
             mtf: false,
@@ -1315,12 +1315,16 @@ impl Default for Settings {
             start_after: "09:15".into(),
             no_trade_after_enabled: false,
             no_trade_after: "15:30".into(),
+            // Strict, opt-in square-off: an UNSET time ("") must never fire.
+            // A leftover/default cutoff firing the moment the toggle is (or
+            // ever becomes) truthy has flattened books the operator never
+            // scheduled -- so the time stays empty until explicitly set.
             auto_square_off_enabled: false,
-            auto_square_off_time: "15:20".into(),
+            auto_square_off_time: "".into(),
             next_day_square_off_enabled: false,
-            next_day_square_off_time: "09:16".into(),
+            next_day_square_off_time: "".into(),
             fno_expiry_square_off_enabled: false,
-            fno_expiry_square_off_time: "14:00".into(),
+            fno_expiry_square_off_time: "".into(),
             fno_expiry_no_trade_day_enabled: false,
             trade_sessions: Vec::new(),
             option_type: "ATM".into(),
@@ -1524,7 +1528,7 @@ impl Default for Settings {
             broker_charges: true,
             auto_lot_volume_pct: 1.0,
             auto_lot_oi_pct: 1.0,
-            slice_on: true,
+            slice_on: false,
             slice_lot_limit: 20.0,
             slice_lots: 5.0,
             iceberg_auto_on: false,
@@ -2082,7 +2086,11 @@ impl PaperSpread {
     fn cross(&self, mark: f64, is_buy: bool, frac: f64, slip_bps: f64) -> f64 {
         let c = self.full(mark) * frac.max(0.0);
         let crossed = if is_buy { mark + c } else { (mark - c).max(0.05) };
-        paper_fill_price(crossed, is_buy, slip_bps)
+        // Slippage is part of the same paper cost model as the bid/ask spread:
+        // it applies ONLY while the Bid/Ask option is enabled. Checkbox OFF =
+        // no spread and no slippage at all.
+        let slip = if self.on { slip_bps } else { 0.0 };
+        paper_fill_price(crossed, is_buy, slip)
     }
 
     /// Cross HALF the spread per side: a BUY fills at `mark + half`, a SELL at
@@ -2097,21 +2105,6 @@ impl PaperSpread {
     /// which keeps the conservative whole-spread assumption for real broker fills.
     fn fill_full(&self, mark: f64, is_buy: bool, slip_bps: f64) -> f64 {
         self.cross(mark, is_buy, 1.0, slip_bps)
-    }
-
-    /// Use the REAL live bid/ask spread (`ask - bid`) for this instrument when
-    /// the feed has a usable two-sided quote, so paper fills cross the actual
-    /// market spread instead of a synthetic estimate. Falls back to the
-    /// configured synthetic spread (the original behaviour) when the feed has no
-    /// bid/ask yet. Because this only changes the spread WIDTH that `full()`
-    /// reports, it feeds the entry fill AND the exit fill inside `net_at` -
-    /// so the NET-TP / trail-SL gates keep their exact logic but now cost the
-    /// real spread.
-    fn with_real(self, real: Option<f64>) -> Self {
-        match real {
-            Some(r) if r > 0.0 => PaperSpread { on: true, rs: r, pct: 0.0 },
-            _ => self,
-        }
     }
 }
 
@@ -12756,6 +12749,11 @@ impl RealtimeState {
                 entry_filters,
                 filter_flip_on,
                 broker_trail_owned,
+                manual_sl_live,
+                ai_sl_live,
+                sl_auto_live,
+                rr_on_live,
+                ai_tp_on_live,
             ) = {
                 let Some(d) = self.doc() else { return };
                 let Some(p) = d.positions.iter().find(|p| js(p, "id") == id) else { continue };
@@ -12795,12 +12793,11 @@ impl RealtimeState {
                     d.settings.net_tp_min,
                     d.settings.net_tp_giveback_pct,
                     d.settings.paper_slippage_bps,
-                    PaperSpread::from(&d.settings)
-                        .with_real(self.real_spread(ji(p, "securityId"), &js(p, "exchangeSegment"))),
-                    // Charges are a real cost on every engine: real Dhan trades
-                    // settle them broker-side (so the ledger shows gross) but the
-                    // Net TP decision must still deduct them.
-                    !self.paper || d.settings.broker_charges,
+                    PaperSpread::from(&d.settings),
+                    // Broker-charges toggle is authoritative on every engine,
+                    // paper AND live: OFF settles the Net TP decision gross with
+                    // no hidden deduction, ON deducts the round-trip charges.
+                    d.settings.broker_charges,
                     jb(p, "breakevenDone"),
                     jb(p, "partialDone"),
                     ji(p, "openedAt"),
@@ -12824,6 +12821,11 @@ impl RealtimeState {
                     // the trail broker-side only; the engine must not ratchet a
                     // second stop for the same trade.
                     broker_owns_position_trail(p),
+                    d.settings.manual_sl,
+                    d.settings.ai_sl,
+                    d.settings.sl_auto,
+                    d.settings.rr_enabled,
+                    d.settings.ai_tp_pct,
                 )
             };
             if ltp <= 0.0 {
@@ -12881,6 +12883,12 @@ impl RealtimeState {
             let is_buy = side == "BUY";
             // The overall SL captured at entry is the immutable hard floor.
             let mut overall_sl = if overall_sl > 0.0 { overall_sl } else { pos_sl };
+            // Live SL switches are authoritative: when every SL switch is OFF the
+            // stop is strictly disabled on running trades too, so an entry-time
+            // frozen level can never keep firing after the operator unticks SL.
+            if !(manual_sl_live || ai_sl_live || sl_auto_live) {
+                overall_sl = 0.0;
+            }
 
             // --- Brain exit suite (Auto Trading only) ------------------------
             // Runs before the ordinary SL / trail / target checks so a hard exit
@@ -13159,7 +13167,9 @@ impl RealtimeState {
                 && ((is_buy && ltp <= overall_sl) || (!is_buy && ltp >= overall_sl));
             let hit_trail = sl_trailed
                 && ((is_buy && ltp <= sl) || (!is_buy && ltp >= sl));
-            let hit_tp = tp > 0.0 && ((is_buy && ltp >= tp) || (!is_buy && ltp <= tp));
+            let hit_tp = (rr_on_live || ai_tp_on_live || ai_trail_on)
+                && tp > 0.0
+                && ((is_buy && ltp >= tp) || (!is_buy && ltp <= tp));
             // Target Lab auto-exit: the frozen plan is expressed on the
             // UNDERLYING, so it is evaluated against the underlying's live price
             // (index spot / commodity future), never the option premium.
@@ -13917,27 +13927,6 @@ impl RealtimeState {
     /// traded LTP so condition and execution are the same price.
     fn mark_price(&self, sec_id: i64, exch: &str) -> f64 {
         self.ltp_of(sec_id, exch)
-    }
-
-    /// Live bid/ask spread (`ask - bid`) for an instrument, read from the same
-    /// segment-aware quote cache the fills mark against. `None` when the feed has
-    /// no usable two-sided quote yet (cold / unsubscribed leg), in which case the
-    /// paper fill falls back to the configured synthetic spread. This is what
-    /// lets the execution layer pay the market's real spread - entry at the ask,
-    /// exit at the bid - instead of a fixed bps estimate.
-    fn real_spread(&self, sec_id: i64, exch: &str) -> Option<f64> {
-        if sec_id <= 0 {
-            return None;
-        }
-        let q = self.dhan.market.quotes.lock().ok()?;
-        let v = q.get(&crate::market::quote_key(sec_id, exch))?;
-        let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        if bid > 0.0 && ask > 0.0 && ask >= bid {
-            Some(ask - bid)
-        } else {
-            None
-        }
     }
 
     fn position_ltp(&self, id: &str) -> f64 {
@@ -16634,14 +16623,10 @@ impl RealtimeState {
         // signal LTP - so the % stop/target sit exactly where the trade filled,
         // the way a real broker anchors SL/TP to the fill. Live keeps its fill.
         let level_ref = if self.paper {
-            // Real market execution: cross the ACTUAL live bid/ask spread for the
-            // contract being entered (falling back to the configured synthetic
-            // spread when the feed has no two-sided quote yet), plus adverse
-            // slippage, tick-snapped. Every level (Overall SL, TP, Trail) is
-            // measured from this executed price, so fills and levels sit where a
-            // real broker would put them.
-            let spread = PaperSpread::from(&settings)
-                .with_real(self.real_spread(strat.security_id, &exch));
+            // Cross half the configured bid/ask spread (only when the bid/ask
+            // option is enabled) plus adverse slippage, tick-snapped. Every level
+            // (Overall SL, TP, Trail) is measured from this executed price.
+            let spread = PaperSpread::from(&settings);
             round_to_tick_size(spread.fill(exec_ref, is_buy_entry, settings.paper_slippage_bps), tick)
         } else {
             exec_ref
@@ -26824,13 +26809,14 @@ mod gate_tests {
         assert_eq!(s.etf_top_n, 5.0, "riser top-N default is 5");
     }
 
-    /// Next-day square-off is ETF-only, strict and opt-in: default OFF at 09:16,
-    /// and only rows opened on an EARLIER day are carried candidates.
+    /// Next-day square-off is ETF-only, strict and opt-in: default OFF with no
+    /// time (an unset time never fires), and only rows opened on an EARLIER day
+    /// are carried candidates.
     #[tokio::test]
     async fn next_day_square_off_defaults_and_candidates() {
         let s = Settings::default();
         assert!(!s.next_day_square_off_enabled, "strict next-day exit is opt-in");
-        assert_eq!(s.next_day_square_off_time, "09:16");
+        assert_eq!(s.next_day_square_off_time, "", "no time = never fires until set");
 
         let day_start = 1_700_000_000_000_i64;
         let rows = vec![
@@ -30704,9 +30690,18 @@ mod gate_tests {
     }
 
     #[test]
-    fn paper_exec_fill_matches_slippage_only_when_spread_off() {
+    fn paper_fill_slippage_only_when_bid_ask_on() {
         let mut s = Settings::default();
         s.paper_slippage_bps = 5.0;
+        // Bid/Ask OFF: neither spread nor slippage is applied - fill == mark.
+        assert!((paper_entry_fill(100.0, true, &s) - 100.0).abs() < 1e-9);
+        assert!((paper_entry_fill(100.0, false, &s) - 100.0).abs() < 1e-9);
+        assert!((paper_exec_fill(100.0, true, &s) - 100.0).abs() < 1e-9);
+        assert!((paper_exec_fill(100.0, false, &s) - 100.0).abs() < 1e-9);
+        // Bid/Ask ON (zero-width spread): slippage applies on top of the mark.
+        s.paper_bid_ask_on = true;
+        s.paper_bid_ask_rs = 0.0;
+        s.paper_bid_ask_pct = 0.0;
         assert!((paper_entry_fill(100.0, true, &s) - paper_fill_price(100.0, true, 5.0)).abs() < 1e-9);
         assert!((paper_entry_fill(100.0, false, &s) - paper_fill_price(100.0, false, 5.0)).abs() < 1e-9);
         assert!((paper_exec_fill(100.0, true, &s) - paper_fill_price(100.0, true, 5.0)).abs() < 1e-9);
@@ -32786,6 +32781,8 @@ mod gate_tests {
     fn rr_target_overrides_ai_tp() {
         let mut s = Settings::default();
         s.ai_tp_pct = true;
+        // RR needs a stop distance to size against, so arm the ATR stop.
+        s.sl_auto = true;
         // Without RR the AI TP wins (the passed-in AI level).
         let (_, tp, _, _) = levels_for(&s, &json!({}), "BUY", 100.0, 95.0, 112.0, 3.0);
         assert!((tp - 112.0).abs() < 1e-9);
@@ -32891,8 +32888,8 @@ mod gate_tests {
         assert_eq!(s.order_per_sec, 6);
         assert_eq!(s.start_after, "09:15");
         assert_eq!(s.no_trade_after, "15:30");
-        assert_eq!(s.auto_square_off_time, "15:20");
-        assert_eq!(s.fno_expiry_square_off_time, "14:00");
+        assert_eq!(s.auto_square_off_time, "", "strict: unset square-off time never fires");
+        assert_eq!(s.fno_expiry_square_off_time, "", "strict: unset expiry time never fires");
         assert!(s.fno_expiry_square_off_enabled == false);
         assert!(s.fno_expiry_no_trade_day_enabled == false);
         assert!(!s.start_after_enabled && !s.no_trade_after_enabled && !s.auto_square_off_enabled);

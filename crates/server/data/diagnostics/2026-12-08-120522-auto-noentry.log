@@ -1,0 +1,1411 @@
+# Algo live diagnostics capture
+# reason: auto-noentry
+# captured: 2026-12-08 12:05:22 IST
+
+## SNAPSHOT
+{
+  "atIst": "2026-12-08 12:05:22",
+  "atMs": 1796711722121,
+  "brokers": {
+    "accounts": {
+      "dhan": {
+        "accessToken": {
+          "present": true,
+          "required": true,
+          "secret": true
+        },
+        "clientId": {
+          "present": true,
+          "required": true,
+          "secret": false
+        }
+      }
+    },
+    "enabled": [],
+    "note": "Values are never included - only present/absent.",
+    "partial": [],
+    "present": [
+      "dhan"
+    ],
+    "secretMask": "********"
+  },
+  "clock": {
+    "hostTz": "(unset)",
+    "isWeekend": false,
+    "istDate": "2026-12-08",
+    "istMinuteOfDay": 725,
+    "istTime": "12:05:22",
+    "nowMs": 1796711722121,
+    "nseSessionOpen": true,
+    "weekday": 2
+  },
+  "engines": [
+    {
+      "armed": true,
+      "blockers": {
+        "at": 1796711722106,
+        "blockers": [
+          {
+            "ageMs": 30720,
+            "code": "no-instruments",
+            "count": 513,
+            "detail": "No tradeable instruments resolved - open a chart symbol, enable Top Movers or Commodities, and tick at least one indicator filter",
+            "firstMs": 1796706047274,
+            "fresh": true,
+            "lastMs": 1796711691386,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": true,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": true,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": false,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 0,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "realtime",
+      "engineOn": true,
+      "margin": {
+        "cap": 7.45,
+        "capIsZero": false,
+        "free": 7.45,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.0,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.3,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.3,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 30.6,
+        "loopPasses": 4385,
+        "scanAgeSec": 30.7,
+        "scanPasses": 4384,
+        "scannerAgeSec": 0.5
+      }
+    },
+    {
+      "armed": true,
+      "blockers": {
+        "at": 1796711722106,
+        "blockers": [
+          {
+            "ageMs": 69248,
+            "code": "no-instruments",
+            "count": 697,
+            "detail": "No tradeable instruments resolved - open a chart symbol, enable Top Movers or Commodities, and tick at least one indicator filter",
+            "firstMs": 1796706219979,
+            "fresh": false,
+            "lastMs": 1796711652858,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": true,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": true,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": false,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 0,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "realtime2",
+      "engineOn": true,
+      "margin": {
+        "cap": 7.45,
+        "capIsZero": false,
+        "free": 7.45,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.0,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.3,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.3,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 69.1,
+        "loopPasses": 5825,
+        "scanAgeSec": 69.2,
+        "scanPasses": 5824,
+        "scannerAgeSec": 0.5
+      }
+    },
+    {
+      "armed": true,
+      "blockers": {
+        "at": 1796711722106,
+        "blockers": [
+          {
+            "ageMs": 72126,
+            "code": "no-instruments",
+            "count": 583,
+            "detail": "No tradeable instruments resolved - open a chart symbol, enable Top Movers or Commodities, and tick at least one indicator filter",
+            "firstMs": 1796706103971,
+            "fresh": false,
+            "lastMs": 1796711649980,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": true,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": true,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": false,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 0,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "realtime3",
+      "engineOn": true,
+      "margin": {
+        "cap": 7.45,
+        "capIsZero": false,
+        "free": 7.45,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.0,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.3,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.3,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 72.0,
+        "loopPasses": 4972,
+        "scanAgeSec": 72.1,
+        "scanPasses": 4971,
+        "scannerAgeSec": 0.5
+      }
+    },
+    {
+      "armed": true,
+      "blockers": {
+        "at": 1796711722107,
+        "blockers": [
+          {
+            "ageMs": 36,
+            "code": "gate",
+            "count": 1150,
+            "detail": "ADANIENT [scan bearish] - indicator gate not satisfied: ok=false primary=0/0 pass=7/13 score=54% strict=false brain=true thr=56",
+            "firstMs": 1796710291019,
+            "fresh": true,
+            "lastMs": 1796711722071,
+            "level": "info",
+            "samples": [
+              "ADANIPOWER [scan bearish]",
+              "NTPC [scan bearish]",
+              "MPHASIS [scan bearish]",
+              "TECHM [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 174,
+            "code": "margin",
+            "count": 323,
+            "detail": "TECHM [scan bearish] -> TECHM-Dec2026-940-PE: trade blocked: required margin 74700 > available 21525 (Margin 300000 - locked 278475 by 6 running trades)",
+            "firstMs": 1796711111445,
+            "fresh": true,
+            "lastMs": 1796711721933,
+            "level": "warn",
+            "samples": [
+              "ADANIENT [scan bearish]",
+              "TECHM [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 302,
+            "code": "already-running",
+            "count": 785,
+            "detail": "ADANIPOWER [scan bearish] - a position is already open (one-position rule)",
+            "firstMs": 1796710291428,
+            "fresh": true,
+            "lastMs": 1796711721805,
+            "level": "info",
+            "samples": [
+              "MAXHEALTH [scan bearish]",
+              "NTPC [scan bearish]",
+              "ADANIPOWER [scan bearish]",
+              "FEDERALBNK [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 610726,
+            "code": "order-error",
+            "count": 155,
+            "detail": "ADANIENT [scan bearish] -> ADANIENT-Dec2026-2500-PE: stock trend: per-stock trend NEUTRAL - strict no-entry",
+            "firstMs": 1796710291164,
+            "fresh": false,
+            "lastMs": 1796711111381,
+            "level": "warn",
+            "samples": [
+              "ADANIENT [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 610751,
+            "code": "duplicate",
+            "count": 2,
+            "detail": "ADANIPORTS [scan bearish] -> ADANIPORTS-Dec2026-1880-PE - same strike already has a running position",
+            "firstMs": 1796710941584,
+            "fresh": false,
+            "lastMs": 1796711111356,
+            "level": "info",
+            "samples": [
+              "FEDERALBNK [scan bearish]",
+              "ADANIPORTS [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 612370,
+            "code": "no-premium",
+            "count": 7,
+            "detail": "ADANIPORTS [scan bearish] - PE premium chart warming (contract seeding)",
+            "firstMs": 1796710817785,
+            "fresh": false,
+            "lastMs": 1796711109737,
+            "level": "info",
+            "samples": [
+              "GLENMARK [scan bearish]",
+              "FEDERALBNK [scan bearish]",
+              "POLICYBZR [scan bearish]",
+              "PNBHOUSING [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 1317654,
+            "code": "stock-trend",
+            "count": 2,
+            "detail": "ADANIENT [scan bearish] - per-stock trend NEUTRAL - strict no-entry",
+            "firstMs": 1796710377152,
+            "fresh": false,
+            "lastMs": 1796710404453,
+            "level": "info",
+            "samples": [
+              "ADANIENT [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 1341032,
+            "code": "trend",
+            "count": 53,
+            "detail": "NTPC [scan bearish] -> NTPC-Dec2026-320-PE: trend confirmation: NTPC own trend NEUTRAL vs entry BEARISH(PE) - stock trend following blocked",
+            "firstMs": 1796710297603,
+            "fresh": false,
+            "lastMs": 1796710381075,
+            "level": "warn",
+            "samples": [
+              "NTPC [scan bearish]"
+            ]
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": true,
+        "closedTrades": 1,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": true,
+        "filterMode": true,
+        "lastSquareOffDay": "20794",
+        "lots": 3.0,
+        "moversOn": true,
+        "openPositions": 6,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 0,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "paper",
+      "engineOn": true,
+      "margin": {
+        "cap": 300000.0,
+        "capIsZero": false,
+        "free": 21525.0,
+        "locked": 278475.0,
+        "openPositions": 6
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 115,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.0,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.3,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.3,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": 610.8,
+        "loopAgeSec": 0.3,
+        "loopPasses": 13828,
+        "scanAgeSec": 0.3,
+        "scanPasses": 13828,
+        "scannerAgeSec": 0.4
+      }
+    },
+    {
+      "armed": true,
+      "blockers": {
+        "at": 1796711722121,
+        "blockers": [
+          {
+            "ageMs": 394,
+            "code": "already-running",
+            "count": 1308,
+            "detail": "MIDCPNIFTY [scan bearish] - is bar ka signal already entered (next bar open par retry hoga)",
+            "firstMs": 1796710252008,
+            "fresh": true,
+            "lastMs": 1796711721727,
+            "level": "info",
+            "samples": [
+              "NIFTY 50 [scan bullish]",
+              "BANK NIFTY [scan bearish]",
+              "SENSEX [scan bullish]",
+              "MIDCPNIFTY [scan bullish]"
+            ]
+          },
+          {
+            "ageMs": 7086,
+            "code": "no-premium",
+            "count": 35,
+            "detail": "NIFTY 50 [scan bearish] - dual run needs spot + premium, PE premium chart warming (contract seeding)",
+            "firstMs": 1796710863604,
+            "fresh": true,
+            "lastMs": 1796711715035,
+            "level": "info",
+            "samples": [
+              "BANK NIFTY [scan bearish]",
+              "NIFTY 50 [scan bearish]",
+              "SENSEX [scan bearish]",
+              "FINNIFTY [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 22082,
+            "code": "same-underlying",
+            "count": 19,
+            "detail": "MIDCPNIFTY [scan bearish] -> MIDCPNIFTY-Dec2026-14575-PE - MIDCPNIFTY-Dec2026-14600-CE already running on MIDCPNIFTY",
+            "firstMs": 1796710801174,
+            "fresh": true,
+            "lastMs": 1796711700039,
+            "level": "info",
+            "samples": [
+              "FINNIFTY [scan bearish]",
+              "SENSEX [scan bullish]",
+              "NIFTY 50 [scan bullish]",
+              "NIFTY 50 [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 22086,
+            "code": "margin",
+            "count": 23,
+            "detail": "BANK NIFTY [scan bearish] -> BANKNIFTY-Dec2026-64200-PE: trade blocked: required margin 77283 > available 45651.75 (Margin 300000 - locked 254348.25 by 4 running trades)",
+            "firstMs": 1796710381234,
+            "fresh": true,
+            "lastMs": 1796711700035,
+            "level": "warn",
+            "samples": [
+              "BANK NIFTY [scan bearish]"
+            ]
+          },
+          {
+            "ageMs": 442097,
+            "code": "duplicate",
+            "count": 22,
+            "detail": "MIDCPNIFTY [scan bullish] -> MIDCPNIFTY-Dec2026-14600-CE - same strike already has a running position",
+            "firstMs": 1796710320005,
+            "fresh": false,
+            "lastMs": 1796711280024,
+            "level": "info",
+            "samples": [
+              "MIDCPNIFTY [scan bullish]",
+              "NIFTY 50 [scan bullish]",
+              "FINNIFTY [scan bullish]",
+              "SENSEX [scan bullish]"
+            ]
+          },
+          {
+            "ageMs": 618401,
+            "code": "instant-trend",
+            "count": 1,
+            "detail": "SENSEX [scan bullish] - instant trend: waiting for a committed trend side",
+            "firstMs": 1796711103720,
+            "fresh": false,
+            "lastMs": 1796711103720,
+            "level": "info",
+            "samples": [
+              "SENSEX [scan bullish]"
+            ]
+          },
+          {
+            "ageMs": 811900,
+            "code": "sideways",
+            "count": 54,
+            "detail": "NIFTY 50 [scan bullish] - sideways regime 1min - strict no-entry, trend following overridden (ADX 18.9, CHOP 61.9, slope 0.49 ATR, score 4)",
+            "firstMs": 1796710254799,
+            "fresh": false,
+            "lastMs": 1796710910221,
+            "level": "info",
+            "samples": [
+              "BANK NIFTY [scan bearish]",
+              "FINNIFTY [scan bullish]",
+              "NIFTY 50 [scan bullish]",
+              "SENSEX [scan bullish]"
+            ]
+          },
+          {
+            "ageMs": 996470,
+            "code": "order-error",
+            "count": 1,
+            "detail": "NIFTY 50 [scan bullish] -> NIFTY-Dec2026-26100-CE: sideways: sideways regime 1min - strict no-entry, trend following overridden (ADX 17.5, CHOP 50.6, slope 0.50 ATR, score 3)",
+            "firstMs": 1796710725651,
+            "fresh": false,
+            "lastMs": 1796710725651,
+            "level": "warn",
+            "samples": [
+              "NIFTY 50 [scan bullish]"
+            ]
+          },
+          {
+            "ageMs": 1458406,
+            "code": "cooldown",
+            "count": 4,
+            "detail": "MIDCPNIFTY [scan bullish] - re-entry cooldown active after its last exit",
+            "firstMs": 1796710260236,
+            "fresh": false,
+            "lastMs": 1796710263715,
+            "level": "info",
+            "samples": [
+              "NIFTY 50 [scan bullish]",
+              "BANK NIFTY [scan bearish]",
+              "SENSEX [scan bullish]",
+              "MIDCPNIFTY [scan bullish]"
+            ]
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": true,
+        "closedTrades": 3,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": true,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 3.0,
+        "moversOn": true,
+        "openPositions": 4,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 900100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 0,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "paper2",
+      "engineOn": true,
+      "margin": {
+        "cap": 300000.0,
+        "capIsZero": false,
+        "free": 45651.75,
+        "locked": 254348.25,
+        "openPositions": 4
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 74,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.0,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.0,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.0,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": 956.3,
+        "loopAgeSec": 0.0,
+        "loopPasses": 13352,
+        "scanAgeSec": 0.4,
+        "scanPasses": 12229,
+        "scannerAgeSec": 0.6
+      }
+    },
+    {
+      "armed": false,
+      "blockers": {
+        "at": 1796711722121,
+        "blockers": [
+          {
+            "ageMs": 404,
+            "code": "engine-state",
+            "count": 3839,
+            "detail": "engine is OFF - turn on AI Smart Trading to evaluate signals",
+            "firstMs": 1796706637369,
+            "fresh": true,
+            "lastMs": 1796711721717,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": false,
+        "closedTrades": 14,
+        "commodityOn": true,
+        "enabledStrategies": 0,
+        "engineOn": false,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 3.0,
+        "moversOn": false,
+        "openPositions": 3,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 0,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "paper3",
+      "engineOn": false,
+      "margin": {
+        "cap": 300000.0,
+        "capIsZero": false,
+        "free": 143925.0,
+        "locked": 156075.0,
+        "openPositions": 3
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.0,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.0,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.0,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 0.4,
+        "loopPasses": 14961,
+        "scanAgeSec": 5085.3,
+        "scanPasses": 4124,
+        "scannerAgeSec": 0.4
+      }
+    },
+    {
+      "armed": false,
+      "blockers": {
+        "at": 1796711722121,
+        "blockers": [
+          {
+            "ageMs": 407,
+            "code": "engine-state",
+            "count": 4429,
+            "detail": "engine is OFF - turn on AI Smart Trading to evaluate signals",
+            "firstMs": 1796705865892,
+            "fresh": true,
+            "lastMs": 1796711721714,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": false,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": false,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": false,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 3,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "paper4",
+      "engineOn": false,
+      "margin": {
+        "cap": 0.0,
+        "capIsZero": true,
+        "free": 0.0,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.1,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.0,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.0,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 0.4,
+        "loopPasses": 12549,
+        "scanAgeSec": null,
+        "scanPasses": 0,
+        "scannerAgeSec": 0.5
+      }
+    },
+    {
+      "armed": false,
+      "blockers": {
+        "at": 1796711722121,
+        "blockers": [
+          {
+            "ageMs": 35568,
+            "code": "engine-state",
+            "count": 406,
+            "detail": "engine is OFF - turn on AI Smart Trading to evaluate signals",
+            "firstMs": 1796705865892,
+            "fresh": true,
+            "lastMs": 1796711686553,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": false,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": false,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": false,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 3,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "etf",
+      "engineOn": false,
+      "margin": {
+        "cap": 0.0,
+        "capIsZero": true,
+        "free": 0.0,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.1,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.0,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.0,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 35.2,
+        "loopPasses": 1081,
+        "scanAgeSec": null,
+        "scanPasses": 0,
+        "scannerAgeSec": 0.5
+      }
+    },
+    {
+      "armed": false,
+      "blockers": {
+        "at": 1796711722121,
+        "blockers": [
+          {
+            "ageMs": 419,
+            "code": "engine-state",
+            "count": 4425,
+            "detail": "engine is OFF - turn on AI Smart Trading to evaluate signals",
+            "firstMs": 1796705865893,
+            "fresh": true,
+            "lastMs": 1796711721702,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": false,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": false,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": false,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 3,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "etfpaper",
+      "engineOn": false,
+      "margin": {
+        "cap": 0.0,
+        "capIsZero": true,
+        "free": 0.0,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.1,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.0,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.0,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 0.4,
+        "loopPasses": 12549,
+        "scanAgeSec": null,
+        "scanPasses": 0,
+        "scannerAgeSec": 0.0
+      }
+    },
+    {
+      "armed": false,
+      "blockers": {
+        "at": 1796711722121,
+        "blockers": [
+          {
+            "ageMs": 404,
+            "code": "engine-state",
+            "count": 4423,
+            "detail": "engine is OFF - turn on AI Smart Trading to evaluate signals",
+            "firstMs": 1796705865898,
+            "fresh": true,
+            "lastMs": 1796711721717,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": false,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": false,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": false,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": false,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 0,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "autoexp",
+      "engineOn": false,
+      "margin": {
+        "cap": 0.0,
+        "capIsZero": true,
+        "free": 0.0,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.1,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.0,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.0,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 0.4,
+        "loopPasses": 12548,
+        "scanAgeSec": null,
+        "scanPasses": 0,
+        "scannerAgeSec": 0.5
+      }
+    },
+    {
+      "armed": false,
+      "blockers": {
+        "at": 1796711722121,
+        "blockers": [
+          {
+            "ageMs": 405,
+            "code": "engine-state",
+            "count": 4427,
+            "detail": "engine is OFF - turn on AI Smart Trading to evaluate signals",
+            "firstMs": 1796705865899,
+            "fresh": true,
+            "lastMs": 1796711721716,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": false,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": false,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": true,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": true,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 3,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "aitrader",
+      "engineOn": false,
+      "margin": {
+        "cap": 0.0,
+        "capIsZero": true,
+        "free": 0.0,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.1,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.0,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.0,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 0.4,
+        "loopPasses": 12552,
+        "scanAgeSec": null,
+        "scanPasses": 0,
+        "scannerAgeSec": 0.5
+      }
+    },
+    {
+      "armed": false,
+      "blockers": {
+        "at": 1796711722121,
+        "blockers": [
+          {
+            "ageMs": 162336,
+            "code": "engine-state",
+            "count": 543,
+            "detail": "engine is OFF - turn on AI Smart Trading to evaluate signals",
+            "firstMs": 1796705865899,
+            "fresh": false,
+            "lastMs": 1796711559785,
+            "level": "warn",
+            "samples": []
+          }
+        ],
+        "ok": true
+      },
+      "doc": {
+        "armed": false,
+        "closedTrades": 0,
+        "commodityOn": false,
+        "enabledStrategies": 0,
+        "engineOn": false,
+        "filterMode": true,
+        "lastSquareOffDay": "",
+        "lots": 1.0,
+        "moversOn": true,
+        "openPositions": 0,
+        "premiumOnly": false,
+        "requireCondition": true,
+        "scanBarClose": false,
+        "scanIntervalMs": 100,
+        "scanIntervalOn": false,
+        "selected": 0,
+        "strategies": 3,
+        "tradeLimit": false,
+        "tradeLimitCount": 5
+      },
+      "engine": "aitraderlive",
+      "engineOn": false,
+      "margin": {
+        "cap": 0.0,
+        "capIsZero": true,
+        "free": 0.0,
+        "locked": 0.0,
+        "openPositions": 0
+      },
+      "runtime": {
+        "connected": true,
+        "entriesPlaced": 0,
+        "feed": {
+          "feedLive": true,
+          "feed_started_age_sec": 5811.1,
+          "feed_up": true,
+          "internetUp": true,
+          "last_activity_age_sec": 0.0,
+          "last_pong_age_sec": 2.7,
+          "last_tick_age_sec": 0.0,
+          "parkedSec": 0,
+          "persist": 247,
+          "pong_received": true,
+          "pong_status": "pong received from dhan",
+          "rateHoldRemainingSec": 0.0,
+          "rateLimited": false,
+          "reconnect_parked_sec": 0.0,
+          "status": "success",
+          "subscribed": 247,
+          "ws_running": true
+        },
+        "lastEntryAgeSec": null,
+        "loopAgeSec": 161.9,
+        "loopPasses": 1432,
+        "scanAgeSec": null,
+        "scanPasses": 0,
+        "scannerAgeSec": 0.6
+      }
+    }
+  ],
+  "equity": {
+    "live": {
+      "autoBuy": true,
+      "autoPush": false,
+      "capital": 500000.0,
+      "closedTrades": 0,
+      "dailyExitDay": 0,
+      "dailyExitOn": false,
+      "dailyExitTime": "15:20",
+      "effectiveCapital": 0.0,
+      "enabled": false,
+      "invested": 0.0,
+      "lastError": "",
+      "lastRun": 0,
+      "mode": "live",
+      "openPositions": 0,
+      "pendingPush": 0
+    },
+    "paper": {
+      "autoBuy": true,
+      "autoPush": false,
+      "capital": 500000.0,
+      "closedTrades": 0,
+      "dailyExitDay": 0,
+      "dailyExitOn": false,
+      "dailyExitTime": "15:20",
+      "effectiveCapital": 1250000.0,
+      "enabled": false,
+      "invested": 0.0,
+      "lastError": "",
+      "lastRun": 0,
+      "mode": "paper",
+      "openPositions": 0,
+      "pendingPush": 0
+    }
+  },
+  "instrumentMasters": {},
+  "ok": true,
+  "scripMaster": {
+    "cacheAgeSecs": 7589,
+    "contracts": 161238,
+    "hasFutureExpiry": true,
+    "nearestExpiry": "2026-12-08",
+    "status": "ready"
+  },
+  "server": {
+    "dataDir": "/tmp/81_Fixed_NoTrades/crates/server/data",
+    "exe": "/tmp/81_Fixed_NoTrades/target/release/algo-server",
+    "pid": 25816,
+    "uptimeSec": 5844.9,
+    "version": "0.1.32"
+  },
+  "sharedMargin": {
+    "engines": {
+      "aitrader": {
+        "amount": 0.0,
+        "cap": 0.0,
+        "enabled": false,
+        "group": "paper",
+        "mode": "pct",
+        "pct": 0.0
+      },
+      "aitraderlive": {
+        "amount": 0.0,
+        "cap": 0.0,
+        "enabled": false,
+        "group": "realtime",
+        "mode": "pct",
+        "pct": 0.0
+      },
+      "autoexp": {
+        "amount": 0.0,
+        "cap": 0.0,
+        "enabled": false,
+        "group": "paper",
+        "mode": "pct",
+        "pct": 0.0
+      },
+      "equitylive": {
+        "amount": 0.0,
+        "cap": 0.0,
+        "enabled": false,
+        "group": "realtime",
+        "mode": "pct",
+        "pct": 0.0
+      },
+      "equitypaper": {
+        "amount": 0.0,
+        "cap": 1250000.0,
+        "enabled": true,
+        "group": "paper",
+        "mode": "pct",
+        "pct": 25.0
+      },
+      "etf": {
+        "amount": 0.0,
+        "cap": 0.0,
+        "enabled": false,
+        "group": "realtime",
+        "mode": "pct",
+        "pct": 0.0
+      },
+      "etfpaper": {
+        "amount": 0.0,
+        "cap": 0.0,
+        "enabled": false,
+        "group": "paper",
+        "mode": "pct",
+        "pct": 0.0
+      },
+      "paper": {
+        "amount": 300000.0,
+        "cap": 300000.0,
+        "enabled": true,
+        "group": "paper",
+        "mode": "rs",
+        "pct": 100.0
+      },
+      "paper2": {
+        "amount": 300000.0,
+        "cap": 300000.0,
+        "enabled": true,
+        "group": "paper",
+        "mode": "rs",
+        "pct": 100.0
+      },
+      "paper3": {
+        "amount": 300000.0,
+        "cap": 300000.0,
+        "enabled": true,
+        "group": "paper",
+        "mode": "rs",
+        "pct": 25.0
+      },
+      "paper4": {
+        "amount": 0.0,
+        "cap": 0.0,
+        "enabled": false,
+        "group": "paper",
+        "mode": "pct",
+        "pct": 0.0
+      },
+      "realtime": {
+        "amount": 0.0,
+        "cap": 7.45,
+        "enabled": true,
+        "group": "realtime",
+        "mode": "pct",
+        "pct": 100.0
+      },
+      "realtime2": {
+        "amount": 0.0,
+        "cap": 7.45,
+        "enabled": true,
+        "group": "realtime",
+        "mode": "pct",
+        "pct": 100.0
+      },
+      "realtime3": {
+        "amount": 0.0,
+        "cap": 7.45,
+        "enabled": true,
+        "group": "realtime",
+        "mode": "pct",
+        "pct": 100.0
+      }
+    },
+    "ok": true,
+    "paper": {
+      "allotted": 2150000.0,
+      "allottedPct": 43.0,
+      "total": 5000000.0
+    },
+    "paperTotal": 5000000.0,
+    "realtime": {
+      "allotted": 22.36,
+      "allottedPct": 100.0,
+      "fetchedAt": 1796711692,
+      "live": 22.36,
+      "manual": 0.0,
+      "source": "dhan",
+      "total": 22.36
+    },
+    "realtimeFetchedAt": 1796711692,
+    "realtimeLive": 22.36,
+    "realtimeSource": "dhan",
+    "realtimeTotal": 22.36
+  }
+}
+
+## SERVER LOG TAIL
+(server.log not found at /tmp/81_Fixed_NoTrades/crates/server/data/server.log)
