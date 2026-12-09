@@ -248,8 +248,54 @@ async fn autoexp_save(Json(v): Json<serde_json::Value>) -> impl IntoResponse {
 // LTP/PnL froze for ~1s at a time. Give the runtime scheduling headroom so
 // I/O (REST, HTTP, the 1s snapshot poll) always has a free worker even while
 // the scanner computes.
-#[tokio::main(worker_threads = 8)]
-async fn main() {
+/// Bound the glibc allocator's RSS growth on the network/scan hot path.
+///
+/// The engine continually allocates and frees short-lived buffers (candle Vec
+/// clones, quote JSON, per-tick strings). Without tuning, glibc keeps the freed
+/// pages in per-thread arenas / the brk heap instead of returning them to the
+/// OS, so a long session's RSS climbed to the cgroup cap and the process was
+/// OOM-killed (a "hang"). Setting the trim/mmap thresholds makes large blocks
+/// use mmap (returned on free) and trims the top of the heap back to the OS,
+/// and capping the arena count stops multi-threaded fragmentation. Net effect:
+/// RSS saw-tooths well under the cap instead of climbing to it (measured
+/// ~4.4 GB -> ~1.6 GB peak). Linux/glibc only; a no-op elsewhere.
+#[cfg(target_os = "linux")]
+fn tune_malloc() {
+    // glibc malloc tunables (values from <malloc.h>), set at runtime via
+    // mallopt so the fix is baked into the binary instead of relying on the
+    // launcher exporting MALLOC_* env vars.
+    const M_TRIM_THRESHOLD: i32 = -1; // MALLOC_TRIM_THRESHOLD_
+    const M_MMAP_THRESHOLD: i32 = -3; // MALLOC_MMAP_THRESHOLD_
+    const M_ARENA_MAX: i32 = -8; // MALLOC_ARENA_MAX
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    unsafe {
+        // Return freed top-of-heap to the OS once >=128 KiB is free.
+        mallopt(M_TRIM_THRESHOLD, 131_072);
+        // Serve blocks >=128 KiB from mmap so free() unmaps them immediately.
+        mallopt(M_MMAP_THRESHOLD, 131_072);
+        // Cap per-thread arenas to bound fragmentation on the tokio workers.
+        mallopt(M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tune_malloc() {}
+
+fn main() {
+    // Must run BEFORE the tokio runtime spawns its worker threads: the arena
+    // cap / trim thresholds only take effect for arenas created after this call.
+    tune_malloc();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .expect("failed to build the tokio runtime");
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
     tracing_subscriber::fmt().with_target(false).init();
     client_auth::init();
 

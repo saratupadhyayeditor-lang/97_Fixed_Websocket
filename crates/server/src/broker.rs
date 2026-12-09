@@ -2215,7 +2215,7 @@ impl DhanState {
         // base catalog plus only the most recent strikes; the scanner and the
         // option-chain tab re-register the rest over the live command channel as
         // they are needed (same path the healthy first connect always used).
-        const MAX_INITIAL_EXTRA: usize = 600;
+        const MAX_INITIAL_EXTRA: usize = 250;
         let mut subs = feed_subscriptions();
         let mut extras = self.market.extra_secs();
         if extras.len() > MAX_INITIAL_EXTRA {

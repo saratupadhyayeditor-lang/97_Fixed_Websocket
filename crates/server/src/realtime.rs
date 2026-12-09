@@ -515,12 +515,14 @@ pub struct Settings {
     pub strike_count: i64,
     /// Manual "Green walk limit": how many strikes from ATM the +green /
     /// fastest-rising scan may inspect (per direction, as the "Execute Trade In"
-    /// mode asks) while looking for a rising premium. `0` (default) follows
-    /// "Number of Strikes". A positive value only NARROWS the search inside the
-    /// operator's own ladder - it can never widen it, and the number of legs
-    /// booked always follows `strike_count` (or `fastest_count` in fastest mode).
-    /// This is the operator's brake against the scan skipping to a deep-ITM
-    /// strike.
+    /// mode asks) while looking for a rising premium. This is the SEARCH WINDOW,
+    /// decoupled from how many legs get booked: the scan may look up to this many
+    /// strikes for a rising premium, but the number of legs booked always follows
+    /// `strike_count` (or `fastest_count` in fastest mode). `0` (default) follows
+    /// "Number of Strikes" for the window too. A positive value WIDENS or NARROWS
+    /// the search independently of the leg count (search 10, trade 1), and is the
+    /// operator's knob to cap the subscription walk without losing the +green
+    /// skip-to-the-next-strike behaviour.
     pub green_walk_limit: i64,
     /// "Only +green premium strikes": when ON, the engine walks the strikes in
     /// the direction chosen by the "Execute Trade In" dropdown (`strike_mode`) and
@@ -3044,6 +3046,13 @@ pub struct RealtimeState {
     /// which is what produced hundreds of `no-premium` blocker hits and kept the
     /// option chain / quote surface busy.
     no_premium_until: Arc<Mutex<HashMap<String, i64>>>,
+    /// Epoch-ms of the last REST refresh of the open-position option legs. The
+    /// Dhan websocket does not reliably push ticks for every option strike
+    /// (illiquid legs / Full-mode gaps), so the executed-trade LTP/PnL would sit
+    /// frozen and then jump when a stale row landed. This throttles a bounded
+    /// background REST quote fetch of just the open legs into the same quote
+    /// cache `ltp_of` reads, so PnL advances smoothly without blocking the engine.
+    leg_refresh_at: Arc<AtomicI64>,
 }
 
 /// One row of the per-instrument trend readout. `prev` is the instrument's last
@@ -4373,6 +4382,7 @@ impl RealtimeState {
             scanner_heartbeat: Arc::new(AtomicI64::new(0)),
             scanner_busy: Arc::new(AtomicBool::new(false)),
             no_premium_until: Arc::new(Mutex::new(HashMap::new())),
+            leg_refresh_at: Arc::new(AtomicI64::new(0)),
             seed_inflight: Arc::new(Mutex::new(std::collections::HashSet::new())),
             seed_resync: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -6635,6 +6645,31 @@ impl RealtimeState {
                 })
                 .unwrap_or_default();
             if !open.is_empty() {
+                // Keep the open option-leg LTP fresh with a bounded REST refresh
+                // that runs OFF this engine loop. The websocket feed does not
+                // reliably push ticks for every option strike, so the quote cache
+                // - and therefore the executed-trade PnL - would sit frozen and
+                // then jump when a stale row landed. This spawns the fetch (never
+                // awaited here) for just the open legs, gated by the single Dhan
+                // data slot so it cannot starve the scanner / index poll, and
+                // throttled so at most one refresh is in flight per interval.
+                let now_leg = now_ms();
+                if now_leg - self.leg_refresh_at.load(Ordering::Relaxed) >= 1500
+                    && self.dhan.is_connected().await
+                    && self.dhan.market.try_rest(Duration::from_millis(400))
+                {
+                    self.leg_refresh_at.store(now_leg, Ordering::Relaxed);
+                    let dhan = self.dhan.clone();
+                    let legs = open.clone();
+                    tokio::spawn(async move {
+                        if let Some(real) = dhan.fetch_rest_quotes(&legs).await {
+                            for (k, v) in real {
+                                dhan.market.set_quote(k, v);
+                            }
+                        }
+                        dhan.market.rest_finished();
+                    });
+                }
                 // Open-leg LTP/PnL is marked straight from the live websocket
                 // quote cache below. The old timed REST quote poll is gone: it
                 // ran on a fixed 1.2s cadence, was skipped whenever the operator
@@ -13918,14 +13953,33 @@ impl RealtimeState {
         }
     }
 
-    /// The price this engine marks against. Every engine - paper or live - marks
-    /// at the last-traded LTP, so the booked entry, the running mark, the SL/TP
-    /// triggers and the exit all share ONE basis: the same LTP the entry
-    /// condition read off the forming candle. Paper used to mark at the bid/ask
-    /// midpoint, which made the booked fill disagree with the LTP the signal
-    /// fired on (a phantom entry-side loss). It now fills and marks at the
-    /// traded LTP so condition and execution are the same price.
+    /// The price this engine marks against.
+    ///
+    /// Paper books mark open legs to the **live bid/ask midpoint** (from the
+    /// same quote cache `ltp_of` reads, kept fresh by the open-leg REST
+    /// refresher in `refresh`). An option's LTP only ticks on an actual trade,
+    /// so an illiquid strike's last-traded LTP freezes while its bid/ask keep
+    /// moving - the executed-trade PnL then sits stuck and jumps whenever a
+    /// stale row finally lands. Mid keeps the running PnL / SL / TP advancing
+    /// and is the realistic value the leg could be exited at. It falls back to
+    /// the traded LTP when depth is absent (index / equity / cold leg).
+    ///
+    /// Live books always mark at the traded LTP: they must trigger on a price
+    /// the broker can actually fill, never a synthetic mid the order book may
+    /// not honour. (The entry fill itself is booked at LTP on both paths - see
+    /// `paper_entry_fill` - so this only moves the *mark*, not the fill.)
     fn mark_price(&self, sec_id: i64, exch: &str) -> f64 {
+        if self.paper {
+            if let Ok(q) = self.dhan.market.quotes.lock() {
+                if let Some(v) = q.get(&crate::market::quote_key(sec_id, exch)) {
+                    let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    if bid > 0.0 && ask > 0.0 && ask >= bid {
+                        return (bid + ask) / 2.0;
+                    }
+                }
+            }
+        }
         self.ltp_of(sec_id, exch)
     }
 
@@ -14056,20 +14110,18 @@ impl RealtimeState {
         settings.strike_count.max(0) as usize
     }
 
-    /// How far (in ladder slots from ATM) the +green execution walk may look.
-    /// Bounded to the operator's own leg count so a green strike is NEVER sourced
-    /// outside the selected ladder; an explicit "Green walk limit" can only
-    /// narrow it further. 0 = unbounded legacy search (single-leg mode).
+    /// How far (in ladder slots from ATM) the +green scan may look. This is the
+    /// SEARCH WINDOW and is decoupled from the leg count: a positive
+    /// "Green walk limit" is used as-is (search 10, trade `strike_count`), while
+    /// `0` falls back to the operator's leg count. 0 is only returned when both
+    /// are unset (legacy single-leg resolution), which the caller treats as
+    /// unbounded. Keeping the window bounded is what stops the Leg Book builder
+    /// from walking (and subscribing) the whole 85-198 strike ladder.
     fn exec_walk_bound(settings: &Settings, mode: &str) -> usize {
-        let legs = Self::requested_strike_legs(settings, mode);
-        if legs == 0 {
-            return 0;
-        }
         if settings.green_walk_limit > 0 {
-            (settings.green_walk_limit.max(1) as usize).min(legs)
-        } else {
-            legs
+            return settings.green_walk_limit.max(1) as usize;
         }
+        Self::requested_strike_legs(settings, mode)
     }
 
     /// Resolve an index/underlying strategy into a concrete option contract:
@@ -14202,14 +14254,13 @@ impl RealtimeState {
         // (falling) strike off the explicit strike mode.
         let enforce_green = Self::enforce_green_filter(for_build, settings);
         let strike_idx = if enforce_green {
-            // Bound the execution walk to the operator's own ladder so a green
-            // strike is never sourced several strikes from ATM (deep ITM). The
-            // Leg-Book builder stays unbounded so its ranked picks are unchanged.
-            let max_steps = if for_build {
-                0
-            } else {
-                Self::exec_walk_bound(settings, &settings.strike_mode)
-            };
+            // Bound the +green walk to the SEARCH WINDOW (green walk limit, else
+            // the leg count) for BOTH the execution path AND the Leg Book builder.
+            // The builder used to walk the whole ladder (max_steps = 0), which
+            // resolved/subscribed 85-198 strikes per underlying and bloated the
+            // feed; binding it to the same window keeps subscriptions to a handful
+            // per underlying while still skipping minus strikes to the next one.
+            let max_steps = Self::exec_walk_bound(settings, &settings.strike_mode);
             match self.pick_strike_pref(strat, exch, &expiry, &strikes, idx, ot, settings, provisional, !self.indices_commodities_only(), max_steps) {
                 Some(i) => i,
                 None => return None,
@@ -14335,18 +14386,10 @@ impl RealtimeState {
         };
         let ot = self.target_option_side(strat, settings);
         let mode = Self::effective_green_walk_mode(&settings.strike_mode, !self.indices_commodities_only());
-        // Execution only: never let the green walk wander past the operator's
-        // own ladder (see `exec_walk_bound`). The Leg-Book builder keeps the
-        // full window so its ranked +green picks are unchanged.
-        // Execution never walks outside the operator's ladder: the candidate
-        // window is exactly the requested leg count (or the smaller explicit
-        // "Green walk limit"). This is what stops the +green skip from booking a
-        // strike several steps away from the selected Above/Below-ATM ladder.
-        let slots = if for_build {
-            0
-        } else {
-            Self::exec_walk_bound(settings, &settings.strike_mode)
-        };
+        // Candidate search window = the +green walk bound (green walk limit, else
+        // the leg count). Applied to every caller so nothing walks the whole
+        // 85-198 strike ladder and bloats the feed subscription set.
+        let slots = Self::exec_walk_bound(settings, &settings.strike_mode);
         let order: Vec<usize> = {
             let walk = Self::chain_window_order(strikes.len(), idx, mode, ot.eq_ignore_ascii_case("CE"));
             if slots > 0 {
@@ -14527,7 +14570,15 @@ impl RealtimeState {
                 full_idx = i;
             }
         }
-        let w = crate::optionchain::OPTION_CHAIN_WINDOW;
+        // Bound the rising-strike scan to the SEARCH WINDOW (green walk limit,
+        // else the full option-chain window). Resolving every strike in the chain
+        // on each movers pass is what pushed the subscription set and CPU up; only
+        // the ATM +/- window is inspected now.
+        let w = if settings.green_walk_limit > 0 {
+            settings.green_walk_limit.max(1) as usize
+        } else {
+            crate::optionchain::OPTION_CHAIN_WINDOW
+        };
         let lo = full_idx.saturating_sub(w);
         let hi = (full_idx + w + 1).min(all_strikes.len());
         let ot = self.target_option_side(strat, settings);
@@ -27059,24 +27110,30 @@ mod gate_tests {
     }
 
     #[test]
-    fn exec_walk_never_leaves_the_selected_ladder() {
+    fn exec_walk_bound_is_the_search_window() {
         use RealtimeState as R;
         let mut s = Settings::default();
         s.strike_count = 2;
-        // The walk is bounded by the exact leg count - never widened.
+        // With no explicit window the search follows the exact leg count.
         // "Above including ATM" + 2 = ATM plus one above (2 legs).
         assert_eq!(R::exec_walk_bound(&s, "above_atm"), 2);
         assert_eq!(R::exec_walk_bound(&s, "above"), 2);
-        // An explicit green walk limit can only NARROW the window.
+        // An explicit green walk limit is the SEARCH WINDOW, decoupled from the
+        // leg count: search 5, trade `strike_count` (2 here).
         s.green_walk_limit = 5;
-        assert_eq!(R::exec_walk_bound(&s, "above_atm"), 2);
+        assert_eq!(R::exec_walk_bound(&s, "above_atm"), 5);
+        // Search 10 / trade 1: the window is 10 even though only one leg fires.
+        s.strike_count = 1;
+        s.green_walk_limit = 10;
+        assert_eq!(R::exec_walk_bound(&s, "above_atm"), 10);
         s.green_walk_limit = 1;
         assert_eq!(R::exec_walk_bound(&s, "above_atm"), 1);
         // Unset count keeps the legacy unbounded walk (0).
         s.strike_count = 0;
         s.green_walk_limit = 0;
         assert_eq!(R::exec_walk_bound(&s, "above"), 0);
-        // With 2 strikes, "Above including ATM" sees ATM and ATM+1.
+        // With 2 strikes and no explicit window, "Above including ATM" sees ATM
+        // and ATM+1.
         s.strike_count = 2;
         let walk = R::chain_window_order(21, 10, "above_atm", true);
         let bound = R::exec_walk_bound(&s, "above_atm");
