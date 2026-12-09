@@ -1,56 +1,35 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : 039dbef (latest; square-off safe default + paper UI gating)
+Source commit : 74b4526 (fix/subscribe: bound +green strike walk to search window)
 Version       : 0.1.32
-Created       : 2026-12-08
-Archive       : algodhan-rust-source-039dbef.zip
+Created       : 2026-12-09
+Archive       : algodhan-rust-source-74b4526.zip
 
-What this snapshot adds (on top of e4cf0cd)
+What this snapshot adds (on top of 039dbef)
 -------------------------------------------
-- Auto square-off safe default: auto_square_off_time, next_day_square_off_time
-  and fno_expiry_square_off_time now default to empty ("") = never auto-flatten
-  until the operator explicitly sets a HH:MM time AND the enable checkbox is on.
-  Previously a leftover default (15:20) could flatten a running paper engine even
-  though the operator never configured it.
-- Paper pages: Bid/Ask (real cross-spread) and Slippage controls are gated
-  behind the paper_bid_ask_on checkbox; SL/Target remains live-gated; a disabled
-  trend-following feature leaves no hidden trend blocks in the decision path.
-- Persisted paper state snapshots (paper2/paper3) refreshed.
-- Static UI .gz assets regenerated after the HTML updates.
+- Bounded +green strike walk (fix for data "ruk-ruk"/stutter + reconnect churn):
+  * exec_walk_bound: "Green walk limit" is now the SEARCH WINDOW, decoupled from
+    "Number of Strikes" (search 10, trade 1). Removed the min(limit, legs) clamp
+    that limited the +green scan to the leg count and deadlocked entries when the
+    ATM strike was red or cold.
+  * resolve_option_strategy / resolve_option_strategies: the Leg Book builder now
+    uses the same bounded window (was max_steps/slots = 0 = the full 85-198 strike
+    ladder). It no longer walks/subscribes the entire ladder.
+  * rising_strike_list: scans only the ATM +/- green_walk_limit window instead of
+    the full option chain on every movers pass.
+  * broker: MAX_INITIAL_EXTRA 600 -> 250 so a reconnect does not replay hundreds
+    of stale option strikes.
+  * test: exec_walk_bound_is_the_search_window.
 
-Carried from e4cf0cd
+Net effect: option subscriptions drop sharply, the websocket read task stops
+bursting (smooth ticks), and the +green scan still skips minus strikes to the
+next one within the bounded window.
+
+Carried from 039dbef
 --------------------
-- Real bid/ask paper execution: PaperSpread::with_real applies the live
-  ask-bid width read from the quote cache (synthetic 0.1% fallback when a
-  quote is missing) for both the per-position mark and the entry fill. NET TP,
-  trailing SL and fixed SL logic are unchanged; only the spread used for the
-  fill / mark becomes realistic. Stock-option round trips therefore book the
-  real cross-spread instead of a flat synthetic one.
-- Stock-leg trend-following lock fix: trend_entry_confirmation used to
-  re-activate NIFTY necessity whenever strict_trend_lock was on, even with the
-  NIFTY trend feature switched off. As a result a stock leg armed by the stock
-  trend was rejected at fill time with "trend confirmation failed". The fill
-  gate now mirrors the arming gate (stock_leg_trend_ok): NIFTY is only forced
-  when the NIFTY direction feature is actually on; strict_trend_lock merely
-  tightens the stock's own-trend requirement.
-- Static UI .gz assets regenerated after the HTML updates.
-
-Carried from 74fcbc4 / d803589 / v0.1.55 (1fe0458)
---------------------------------------------------
-- Sidebar daily change stays live on a cold / limited feed (74fcbc4).
-- Windows installer reports the real DisplayVersion (74fcbc4).
-- Paper fill basis unified on mid; paper round-trip books one full spread (B8).
-- Silent exit failures logged; poison-safe backup locks; delayed-exit log clarity.
-- Strict "+green" premium strike; premium-chart double confirmation.
-- Peak high-water tracking so NET TP / trailing SL give-back is measured from
-  the true net peak and books the level (not the live mark).
-
-Contents
---------
-This archive is the complete tracked source tree for commit 039dbef:
-  .cargo/  .github/  .gitignore  Cargo.lock  Cargo.toml  README.md
-  ci/  crates/ (incl. crates/server/data tracked settings)  desktop/
-Build artifacts (target/, desktop/target/), the backup/ folder itself, and
-machine-specific untracked runtime state (broker accounts, holdings, caches)
-are intentionally excluded.
+- Auto square-off safe default (never auto-flatten unless explicitly configured).
+- Bid/Ask + Slippage gated behind paper_bid_ask_on.
+- Real bid/ask paper fills + stock-leg trend lock fix.
+- mallopt allocator tuning + sync main so a long session never hangs.
+- Windows build 0.1.32 (server, desktop, NSIS installer, bundles).
