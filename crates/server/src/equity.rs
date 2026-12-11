@@ -33,6 +33,16 @@ use crate::scrip;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 const SCAN_TTL_SECS: i64 = 6 * 3600;
+/// Hard cap on one full-universe scan. The scan holds a 2y daily candle series
+/// for every candidate (thousands of symbols). On slow/external fetches
+/// ("fetching option metrics") it can otherwise run for hours, pinning hundreds
+/// of MB and starving the box into near-OOM reclaim stalls that freeze every
+/// tab. On expiry the future is dropped, releasing that memory.
+const SCAN_MAX_SECS: u64 = 240;
+/// Daily candles kept per symbol after scoring. Enough for the 200-DMA / pattern
+/// / backtest windows the scan reads, but not the full 2y (halves the series
+/// footprint over a multi-thousand-name universe).
+const SERIES_KEEP: usize = 320;
 const CHART_CHUNK: usize = 8;
 const MAX_UNIVERSE: usize = 900;
 const MAX_FUNDAMENTALS: usize = 220;
@@ -3333,6 +3343,10 @@ async fn scan(dhan: &DhanState) -> Result<(), String> {
             }
             let deliv = bhav.get(&u.symbol).map(|b| b.deliv_pct).unwrap_or(0.0);
             let (score, snap, patterns) = tech(&cs, bench6, deliv);
+            if cs.len() > SERIES_KEEP {
+                let drop_n = cs.len() - SERIES_KEEP;
+                cs.drain(0..drop_n);
+            }
             series.insert(u.symbol.clone(), cs);
             technical.push((u.clone(), score, snap, patterns));
         }
@@ -4070,15 +4084,20 @@ pub fn spawn_refresher(dhan: DhanState) {
         tokio::time::sleep(Duration::from_secs(45)).await;
         loop {
             let age = now_secs() - DONE_AT.load(Ordering::Relaxed);
-            // Respect the operator's Auto-scan cadence: with Auto-scan ON the
-            // effective TTL is the chosen minutes, so a newer scan brings newly
-            // listed / newly liquid names into the equity book on its own.
-            let ttl = cache()
+            // Only auto-refresh when the operator has actually armed Auto-scan.
+            // The old unconditional 6h-TTL auto-start meant a default box (Auto-
+            // scan OFF) still launched a full-universe 2y-candle scan on boot and
+            // again whenever it went stale. That scan pins hundreds of MB for
+            // minutes-to-hours, and on a small box the resulting near-OOM reclaim
+            // froze every tab. A manual Refresh still scans on demand; users who
+            // want background freshness turn Auto-scan ON (bounded by
+            // SCAN_MAX_SECS). With Auto-scan ON the TTL is the chosen minutes.
+            let (auto, ttl) = cache()
                 .lock()
                 .ok()
-                .map(|c| auto_scan_secs(&c.filters))
-                .unwrap_or(SCAN_TTL_SECS);
-            if age > ttl && !BUSY.load(Ordering::SeqCst) {
+                .map(|c| (c.filters.auto_scan, auto_scan_secs(&c.filters)))
+                .unwrap_or((false, SCAN_TTL_SECS));
+            if auto && age > ttl && !BUSY.load(Ordering::SeqCst) {
                 start_scan(dhan.clone());
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -4091,16 +4110,39 @@ pub fn start_scan(dhan: DhanState) -> bool {
         return false;
     }
     tokio::spawn(async move {
-        if let Err(e) = scan(&dhan).await {
-            if let Ok(mut c) = cache().lock() {
-                c.busy = false;
-                if c.stage != "failed" {
-                    c.stage = "failed".to_string();
+        // Bound the whole scan. A stalled external fetch (e.g. "fetching option
+        // metrics") would otherwise keep the full per-symbol candle series alive
+        // indefinitely and pin hundreds of MB. `timeout` drops the scan future
+        // on expiry, so the series/technical buffers are freed immediately.
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(SCAN_MAX_SECS), scan(&dhan)).await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if let Ok(mut c) = cache().lock() {
+                    c.busy = false;
+                    if c.stage != "failed" {
+                        c.stage = "failed".to_string();
+                    }
+                    push_error(&mut c, format!("scan aborted: {e}"));
+                    c.note = format!("scan aborted: {e}");
                 }
-                push_error(&mut c, format!("scan aborted: {e}"));
-                c.note = format!("scan aborted: {e}");
+            }
+            Err(_) => {
+                if let Ok(mut c) = cache().lock() {
+                    c.busy = false;
+                    c.stage = "timeout".to_string();
+                    push_error(
+                        &mut c,
+                        format!("scan timed out after {SCAN_MAX_SECS}s - aborted to free memory"),
+                    );
+                    c.note = format!("scan timed out after {SCAN_MAX_SECS}s");
+                }
             }
         }
+        // Record completion so the Auto-scan TTL clock resets instead of the
+        // refresher immediately re-launching into the same slow universe.
+        DONE_AT.store(now_secs(), Ordering::Relaxed);
         BUSY.store(false, Ordering::SeqCst);
     });
     true

@@ -8976,10 +8976,16 @@ function deriveLink(d) {
   if (d.link) return d.link;
   if (!d.connected) return "offline";
   if (!istMarketOpen()) return "closed";
-  // Any frame (trade tick OR heartbeat) within 15s counts as live, so a quiet
-  // market with no trade ticks is not misread as a disconnect.
-  const age = d.last_activity_age_sec != null ? d.last_activity_age_sec : d.last_tick_age_sec;
-  if (age != null && age < 15) return "live";
+  // A live socket is proven by the broker feed actually streaming
+  // (feed_up/ws_running) with heartbeats still landing - NOT by trade ticks,
+  // which legitimately dry up for 10-30s on quiet option strikes. A tight
+  // tick-age threshold here made the pill flap to "disconnected" on every
+  // quiet spell (and during brief CPU stalls) even though the feed was fine.
+  const actAge = d.last_activity_age_sec != null ? d.last_activity_age_sec : d.last_tick_age_sec;
+  const pongAge = d.last_pong_age_sec;
+  const heartOk = pongAge == null || pongAge < 40;
+  const actOk = actAge == null || actAge < 40;
+  if (d.feed_up && d.ws_running && d.pong_received !== false && heartOk && actOk) return "live";
   if (!d.feed_up && d.ws_running && d.feed_started_age_sec != null && d.feed_started_age_sec < 30) {
     return "connecting";
   }

@@ -3840,6 +3840,31 @@ fn anti_fake_read(c: &[Candle], bull: bool, s: &Settings) -> FakeMoveRead {
 /// single JSON endpoint instead of one route per engine.
 static ENGINES: OnceLock<Mutex<HashMap<&'static str, RealtimeState>>> = OnceLock::new();
 
+/// Process-wide gate for CPU-heavy engine work (scans AND snapshot builds).
+///
+/// Every armed engine wants to scan every loop (~100ms when "Engine Scan" is
+/// OFF), and the dashboard snapshot rebuild (`snap_of`) is itself a multi-second
+/// CPU-heavy pass. On a 2-core box, letting a scan and a rebuild (or several of
+/// either) run at the same time pegs BOTH cores, so the feed reader and HTTP
+/// handlers wait for a worker and every tab freezes then jumps. This single
+/// shared gate admits at most `nproc-1` such tasks at once (one on a 2-core box),
+/// leaving a core free for the feed/HTTP. An engine that cannot get the permit
+/// skips THIS pass and retries on its next tick; a snapshot rebuild that cannot
+/// get it is simply served the existing cached copy - nothing is ever queued
+/// behind a slow task.
+static HEAVY_GATE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn heavy_gate() -> Arc<tokio::sync::Semaphore> {
+    HEAVY_GATE
+        .get_or_init(|| {
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2);
+            Arc::new(tokio::sync::Semaphore::new(cpus.saturating_sub(1).max(1)))
+        })
+        .clone()
+}
+
 fn engine_registry() -> &'static Mutex<HashMap<&'static str, RealtimeState>> {
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -6469,8 +6494,12 @@ impl RealtimeState {
                         }
                         // Autonomous brain: while Auto Trading is ON, refresh the
                         // regime + filter ranking (throttled internally) before the
-                        // entry scan reads those settings.
-                        self.brain_tick().await;
+                        // entry scan reads those settings. Shares the heavy gate so
+                        // it can never compute at the same time as a scan/rebuild on
+                        // this 2-core box; skipped passes simply retry next tick.
+                        if let Ok(_brain_permit) = heavy_gate().try_acquire_owned() {
+                            self.brain_tick().await;
+                        }
                         // "Engine Scan" throttle. Three cases:
                         //   OFF            -> scan every loop (historical ~100ms).
                         //   ON + bar-close -> scan the instant the selected
@@ -6486,10 +6515,17 @@ impl RealtimeState {
                             now_ms().saturating_sub(last_scan) >= scan_ms
                         };
                         if due {
-                            self.scan_signals().await;
-                            last_scan = now_ms();
-                            if scan_bc {
-                                last_bar_bucket = now_ms() / scan_bar_close_step_ms(&scan_bc_tf);
+                            // Cap concurrent CPU-heavy scans process-wide so
+                            // several armed engines can never occupy every async
+                            // worker at once (which starves the feed reader and
+                            // HTTP, freezing the tabs). No permit => skip this
+                            // pass and retry on the next tick; nothing queues.
+                            if let Ok(_scan_permit) = heavy_gate().try_acquire_owned() {
+                                self.scan_signals().await;
+                                last_scan = now_ms();
+                                if scan_bc {
+                                    last_bar_bucket = now_ms() / scan_bar_close_step_ms(&scan_bc_tf);
+                                }
                             }
                         }
                         }
@@ -12735,6 +12771,13 @@ impl RealtimeState {
         Some(any_failed)
     }
 
+    /// An open position whose last live LTP is older than this is treated as a
+    /// dead/stale exit feed: the engine can no longer trust its own SL/target
+    /// numbers, so it alerts instead of cutting silently on an unknown price.
+    /// Sized so a genuinely dead websocket is caught within seconds while an
+    /// illiquid commodity/option strike's normal no-trade gap does not flap.
+    const EXIT_FEED_STALE_MS: i64 = 15_000;
+
     async fn manage_positions(&self) {
         let ids: Vec<String> = {
             let Some(d) = self.doc() else { return };
@@ -12863,6 +12906,76 @@ impl RealtimeState {
                     d.settings.ai_tp_pct,
                 )
             };
+            // --- Exit feed-health guard -----------------------------------
+            // Every SL/target/trail below is computed from the engine's OWN live
+            // LTP, never the broker's marked PnL. If that LTP is missing (0) or
+            // frozen by a dead feed the engine would either skip the exit or cut
+            // on a price the broker has already moved away from - the exact
+            // "book PnL != broker PnL" loss. Measure the quote's true write age,
+            // flag the position for the UI, and alert once per transition so the
+            // operator sees the degraded feed instead of a silent no-op. A live
+            // trade's real protection is a broker-side stop, so warn when it has
+            // none.
+            let feed_key = crate::market::quote_key(security_id, &security_exch);
+            let age_ms = self.dhan.market.quote_age_ms(&feed_key);
+            let feed_stale = ltp <= 0.0
+                || age_ms.map(|a| a > Self::EXIT_FEED_STALE_MS).unwrap_or(true);
+            let (was_stale, has_broker_sl) = self
+                .doc()
+                .and_then(|d| {
+                    d.positions
+                        .iter()
+                        .find(|p| js(p, "id") == id)
+                        .map(|p| (jb(p, "feedStale"), !jarr(p, "superOrders").is_empty()))
+                })
+                .unwrap_or((false, false));
+            let stale_code = format!("exit-feed-stale:{id}");
+            let unprotected_code = format!("exit-unprotected:{id}");
+            if feed_stale {
+                if let Some(mut d) = self.doc() {
+                    if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
+                        p["feedStale"] = json!(true);
+                        p["ltpAgeMs"] = match age_ms {
+                            Some(a) => json!(a),
+                            None => Value::Null,
+                        };
+                    }
+                }
+                if !was_stale {
+                    let detail = if ltp <= 0.0 {
+                        format!(
+                            "exit feed DOWN for {id} ({security_exch} {security_id}): no live LTP - app-side SL/target cannot fire"
+                        )
+                    } else {
+                        format!(
+                            "exit feed STALE for {id} ({security_exch} {security_id}): LTP {} is {}ms old - SL/target may cut on a price the broker has moved away from",
+                            round2(ltp),
+                            age_ms.unwrap_or(0)
+                        )
+                    };
+                    self.note_blocker("warn", &stale_code, &id, &detail);
+                    self.log("warn", &detail);
+                    if !self.paper && !has_broker_sl {
+                        let w = format!(
+                            "exit UNPROTECTED: live position {id} has no broker-side SL leg and its feed is stale/down - keep Super/Forever SL on so the broker protects it if the feed dies"
+                        );
+                        self.note_blocker("error", &unprotected_code, &id, &w);
+                        self.log("error", &w);
+                    }
+                }
+            } else if was_stale {
+                if let Some(mut d) = self.doc() {
+                    if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
+                        p["feedStale"] = json!(false);
+                        p["ltpAgeMs"] = Value::Null;
+                    }
+                }
+                self.clear_blocker_codes(&[stale_code.as_str(), unprotected_code.as_str()]);
+                self.log(
+                    "info",
+                    &format!("exit feed RECOVERED for {id}: live LTP {:.2} back", ltp),
+                );
+            }
             if ltp <= 0.0 {
                 continue;
             }
@@ -13129,6 +13242,32 @@ impl RealtimeState {
             let net_best = net_at(best);
             if net_best > net_peak {
                 net_peak = net_best;
+            }
+            // Risk-coherence safeguard: once a trade has been meaningfully in
+            // profit (its net peak reached the operator's rupee arm floor), ratchet
+            // the hard stop to at least breakeven. Without this a green trade
+            // could give the whole move back and hand back a full-size stop (the
+            // book's -10% SL vs a small net-TP win is what inverted its risk:
+            // reward). It never widens the stop and only fires after real profit,
+            // so it cannot turn a winner into a loser.
+            if net_tp_on && !breakeven_done && net_tp_min > 0.0 && net_peak >= net_tp_min {
+                let better = if is_buy {
+                    entry > overall_sl
+                } else {
+                    overall_sl <= 0.0 || entry < overall_sl
+                };
+                if better {
+                    overall_sl = entry;
+                }
+                if let Some(mut d) = self.doc() {
+                    if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
+                        if better {
+                            p["overallSl"] = json!(round2(entry));
+                            p["sl"] = json!(round2(entry));
+                        }
+                        p["breakevenDone"] = json!(true);
+                    }
+                }
             }
             // Net Take-Profit give-back: armed once the net peak has crossed the
             // rupee floor, exits when the live net gives back the set percentage
@@ -14797,26 +14936,32 @@ impl RealtimeState {
     /// plus sign (tick-to-tick) and the +green decision. `None` when there is no
     /// usable positive LTP. State-free so it is trivially testable.
     ///
-    /// Strict rule: a strike is +green ONLY when it is genuinely above its
-    /// previous close AND its published change is not negative. An unknown
-    /// previous close, a flat print (`ltp == prev`) or a minus change is NEVER
-    /// green - a falling / minus premium must never be selected. This is
-    /// deliberately stricter than the old "unknown/dipped is still eligible"
-    /// behaviour, which is exactly how a minus / falling premium could slip
-    /// through.
+    /// +green follows the OPTION CHAIN's own "+": the premium is above its
+    /// previous close (the published `change`). The live tick direction is only a
+    /// FALLBACK when no day-change is published (`change == 0`). Requiring the
+    /// last tick to also be up (the old rule) rejected chain-green strikes whose
+    /// latest print happened to dip, which made "Only +green" reject every strike
+    /// and block all entries. A minus day-change is still never green.
     fn premium_signs_from(ltp: f64, prev_ltp: f64, change: f64) -> Option<(bool, bool)> {
         if ltp <= 0.0 {
             return None;
         }
         let ltp_plus = prev_ltp > 0.0 && ltp > prev_ltp;
-        let chg_plus = ltp_plus && change >= 0.0;
+        let chg_plus = if change > 0.0 {
+            true
+        } else if change < 0.0 {
+            false
+        } else {
+            // No day-change published yet: fall back to the live tick direction.
+            ltp_plus
+        };
         Some((ltp_plus, chg_plus))
     }
 
-    /// True when a strike's premium is strictly "+green": it is above its
-    /// previous close and its published change is not negative. A flat print, a
-    /// minus change or an unknown previous close is never green - a falling /
-    /// minus premium is never selected.
+    /// True when a strike's premium is "+green": its published day-change is
+    /// positive (or, when no change is published yet, its live tick is up). A
+    /// minus day-change is never green - a red / falling premium is never
+    /// selected.
     fn premium_is_green(ltp: f64, prev_ltp: f64, change: f64) -> bool {
         matches!(Self::premium_signs_from(ltp, prev_ltp, change), Some((_, true)))
     }
@@ -15950,6 +16095,105 @@ impl RealtimeState {
         None
     }
 
+    /// Execution-instant reversal / extension / fake-move gate for every leg
+    /// that is NOT already covered by `trend_entry_confirmation`.
+    ///
+    /// It runs for normal (non-synthetic) option legs AND for the synthetic
+    /// Top-Movers / Liquid-F&O scanner legs. The latter matter because those
+    /// legs are only generated by `movers_on`, not by a trend-following master,
+    /// so `trend_entry_confirmation` returns `None` for them and the anti-chase /
+    /// anti-fake / reversal guards never ran at all - which is why Paper Trade 1
+    /// (the movers-only book) kept buying call premiums that had already spiked
+    /// (+60%/+110% intraday) right before they reverted, then rode them down to
+    /// the wide stop. Synthetic index / commodity trend legs are skipped here
+    /// because `trend_entry_confirmation` already ran the identical checks for
+    /// them. Every check fails OPEN when its series is unreadable, so a feed gap
+    /// never turns into a blocked entry (the trend gates already fail closed).
+    async fn non_synthetic_entry_guards(
+        &self,
+        strat: &Strategy,
+        s: &Settings,
+    ) -> Result<(), String> {
+        if strat.manual {
+            return Ok(());
+        }
+        // Synthetic index / commodity legs are gated inside
+        // `trend_entry_confirmation`; synthetic movers / liquid legs are not.
+        if strat.synthetic && !(strat.movers_leg || strat.liquid_leg) {
+            return Ok(());
+        }
+        let Some(u) = underlying_strategy(strat) else {
+            return Ok(());
+        };
+        let tf = engine_tf(s, strat);
+        let want = if strategy_is_bull(strat) { 1i64 } else { -1i64 };
+        // Live price already crossed back through the trend bar the side was
+        // read on: the latch is stale, drop the entry and let the next scan arm.
+        if let Some(reason) =
+            self.live_reversal_block(u.security_id, &u.exchange_segment, &tf, want)
+        {
+            return Err(reason);
+        }
+        self.anti_fake_entry_ok(
+            u.security_id,
+            &u.exchange_segment,
+            &u.instrument,
+            &tf,
+            want > 0,
+            s,
+        )
+        .await?;
+        // Anti-chase: refuse an entry already extended past EMA9 in the trade
+        // direction (buying the extended top / selling the extended bottom).
+        self.entry_not_extended_ok(
+            u.security_id,
+            &u.exchange_segment,
+            &u.instrument,
+            &tf,
+            want > 0,
+            s,
+        )
+        .await
+    }
+
+    /// Execution-instant premium-chart confirmation ("Premium confirm"). When the
+    /// operator switches it ON, a resolved option leg must have its OWN premium
+    /// forming bar moving with the position at the fill instant: a CE printing a
+    /// red forming premium bar (or a PE printing a green one) is a leg already
+    /// rolling over, so the fill is refused. This used to be an inert setting
+    /// that never touched the entry path. Fails OPEN when the premium series is
+    /// not readable yet, so a cold option feed never blocks a valid entry.
+    async fn premium_entry_confirm_ok(&self, strat: &Strategy, s: &Settings) -> Result<(), String> {
+        if !s.premium_confirm_on || strat.manual || !is_option_leg(strat) {
+            return Ok(());
+        }
+        let tf = engine_tf(s, strat);
+        let Ok(c) = self
+            .live_candles(
+                strat.security_id,
+                &strat.exchange_segment,
+                &strat.instrument,
+                &tf,
+            )
+            .await
+        else {
+            return Ok(());
+        };
+        let Some(last) = c.last() else { return Ok(()) };
+        let bull = strategy_is_bull(strat);
+        let ltp = self.ltp_of(strat.security_id, &strat.exchange_segment);
+        let close = if ltp > 0.0 { ltp } else { last.close };
+        if !spot_candle_color_ok(bull, last.open, close) {
+            return Err(format!(
+                "premium confirm: {} forming premium bar {} - premium not moving with the {} leg",
+                strat.trading_symbol,
+                if bull { "is red" } else { "is green" },
+                if bull { "CE" } else { "PE" }
+            ));
+        }
+        Ok(())
+    }
+
     /// Execution-instant re-check of the ticked Indicator-filter set (plus any
     /// saved strategy conditions). The scan decides an entry on the live forming
     /// bar, but the order is only booked AFTER two asynchronous latency windows -
@@ -16432,6 +16676,18 @@ impl RealtimeState {
             // into a flat/opposite trend.
             if let Some(reason) = self.entry_trend_check_skip(&settings, &strat).await {
                 return Err(format!("trend check: {reason}"));
+            }
+            // Non-synthetic legs used to skip the reversal / extension / fake
+            // guards that only synthetic legs ran. Apply them here so a normal
+            // paper/live leg cannot fill into an already-reversed or extended
+            // tape (the "wrong-trend" entries).
+            if let Err(reason) = self.non_synthetic_entry_guards(&strat, &settings).await {
+                return Err(format!("entry guard: {reason}"));
+            }
+            // Premium-chart confirmation for resolved option legs, wired from the
+            // operator's "Premium confirm" switch.
+            if let Err(reason) = self.premium_entry_confirm_ok(&strat, &settings).await {
+                return Err(reason);
             }
         }
         // Execution-instant Indicator-filter re-check: the scan's gate ran on the
@@ -17793,6 +18049,21 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
                 d.positions.retain(|p| js(p, "id") != id);
             }
             d.closed.push(closed);
+            // Entry-timing episode boundary: once the LAST position of a
+            // strategy closes, drop its "condition met" stamp so the next
+            // re-entry re-stamps its own fresh `metAt`. Without this the stamp
+            // stays frozen across re-entries of a continuously-true signal, and
+            // every later fill reported a cumulative (300s / 600s / ...) phantom
+            // gap instead of that entry's real condition->fill delay. Sibling
+            // legs of the same open burst keep the shared stamp while any leg is
+            // still running.
+            if !closed_strategy.is_empty()
+                && !d.positions.iter().any(|p| js(p, "strategyId") == closed_strategy)
+            {
+                if let Ok(mut m) = self.et_pending.lock() {
+                    m.remove(&closed_strategy);
+                }
+            }
         }
         // "Re-entry cooldown": start (or extend) the post-close window on the
         // strategy this position belonged to. Stamped at every close path
@@ -24656,14 +24927,34 @@ pub async fn snapshot(State(rt): State<RealtimeState>) -> impl IntoResponse {
         // Stale copy in hand: return it now, refresh in the background.
         Some((_, v)) => {
             if !rt.snap_building.swap(true, Ordering::AcqRel) {
-                let rt2 = rt.clone();
-                tokio::task::spawn_blocking(move || {
-                    let built = Arc::new(snap_of(&rt2));
-                    if let Ok(mut g) = rt2.snap_cache.lock() {
-                        *g = Some((Instant::now(), built));
+                // Only one snapshot rebuild may run process-wide at a time.
+                // If another engine is already building, serve this cached copy
+                // and let a later poll retry instead of stacking more CPU.
+                match heavy_gate().try_acquire_owned() {
+                    Ok(permit) => {
+                        let rt2 = rt.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let t0 = Instant::now();
+                            let built = Arc::new(snap_of(&rt2));
+                            let ms = t0.elapsed().as_millis();
+                            if ms >= 500 {
+                                tracing::info!(
+                                    "snapshot build {} took {}ms (heavy-gate serialised)",
+                                    rt2.engine_id(),
+                                    ms
+                                );
+                            }
+                            if let Ok(mut g) = rt2.snap_cache.lock() {
+                                *g = Some((Instant::now(), built));
+                            }
+                            rt2.snap_building.store(false, Ordering::Release);
+                        });
                     }
-                    rt2.snap_building.store(false, Ordering::Release);
-                });
+                    Err(_) => {
+                        rt.snap_building.store(false, Ordering::Release);
+                    }
+                }
             }
             Json((*v).clone())
         }
@@ -24671,9 +24962,13 @@ pub async fn snapshot(State(rt): State<RealtimeState>) -> impl IntoResponse {
         // the cache so the very next poll is served instantly.
         None => {
             let rt2 = rt.clone();
-            let built = tokio::task::spawn_blocking(move || Arc::new(snap_of(&rt2)))
-                .await
-                .unwrap_or_else(|_| Arc::new(Value::Null));
+            let permit = heavy_gate().acquire_owned().await.ok();
+            let built = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                Arc::new(snap_of(&rt2))
+            })
+            .await
+            .unwrap_or_else(|_| Arc::new(Value::Null));
             if let Ok(mut g) = rt.snap_cache.lock() {
                 *g = Some((Instant::now(), built.clone()));
             }
@@ -24709,6 +25004,8 @@ pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>
         let was_run_def = d.settings.run_in_default;
         let was_trade_def = d.settings.trade_in_default;
         let old_exclude = d.settings.scanner_exclude.clone();
+        let was_strict_sla_on = d.settings.strict_entry_sla_on;
+        let was_strict_sla_secs = d.settings.strict_entry_sla_secs;
         let mut cur = serde_json::to_value(&d.settings).unwrap_or(json!({}));
         if let (Some(map), Some(obj)) = (cur.as_object_mut(), v.as_object()) {
             for (k, val) in obj {
@@ -24752,6 +25049,31 @@ pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>
             // The Liquid F&O scanner shares the same blacklist, so a remove /
             // restore must re-rank it immediately too.
             rt.last_liquid.store(0, Ordering::Relaxed);
+        }
+        // Strict entry-SLA is a live diagnostic: the moment its gate is switched
+        // on/off (or the deadline changes) the existing entry-timing rows were
+        // measured under a different rule, so they must not pollute the new
+        // average / max / "late" counts. Clear the ring and any in-flight stamps
+        // so the panel reports only the entries governed by the current setting.
+        if d.settings.strict_entry_sla_on != was_strict_sla_on
+            || (d.settings.strict_entry_sla_secs - was_strict_sla_secs).abs() > f64::EPSILON
+        {
+            let sla_on = d.settings.strict_entry_sla_on;
+            let sla_secs = d.settings.strict_entry_sla_secs;
+            d.entry_timing.clear();
+            if let Ok(mut m) = rt.et_pending.lock() {
+                m.clear();
+            }
+            d.logs.push(json!({
+                "level": "info",
+                "msg": format!(
+                    "strict entry SLA changed ({} / {}s) - entry-timing diagnostic reset",
+                    if sla_on { "on" } else { "off" },
+                    sla_secs
+                ),
+                "t": now_ms(),
+            }));
+            if d.logs.len() > 600 { let n = d.logs.len(); d.logs.drain(0..n - 600); }
         }
         // Normalise the order-rate guard: orders/sec never means "unset" (fall
         // back to 6) and stays under the Dhan ceiling.
@@ -30797,22 +31119,23 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn mark_price_and_open_risk_use_ltp_for_paper_and_live() {
+    async fn mark_price_uses_mid_for_paper_and_ltp_for_live() {
         // One quote carries BOTH a last-traded LTP (105) and a different bid/ask
-        // mid (110) so the two marks are distinguishable. Both engines must now
-        // mark at the LTP so condition and execution share one basis.
+        // mid (110) so the two marks are distinguishable. Paper books mark at
+        // the live bid/ask midpoint (illiquid option LTPs freeze between
+        // trades); live books mark at the traded LTP the broker can fill.
         let paper = RealtimeState::new_paper(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
         seed_mid_ltp(&paper, 7_101, "NSE_FNO", 105.0, 108.0, 112.0);
         seed_open_position(&paper, "pp1", 7_101, "NSE_FNO", 100.0, 10, 90.0);
         assert!(
-            (paper.mark_price(7_101, "NSE_FNO") - 105.0).abs() < 1e-9,
-            "paper marks to last-traded LTP"
+            (paper.mark_price(7_101, "NSE_FNO") - 110.0).abs() < 1e-9,
+            "paper marks to the bid/ask midpoint"
         );
         assert!(
-            (paper.open_risk_rupees() - 150.0).abs() < 1e-9,
-            "paper open risk = (ltp 105 - sl 90) x 10"
+            (paper.open_risk_rupees() - 200.0).abs() < 1e-9,
+            "paper open risk = (mid 110 - sl 90) x 10"
         );
 
         let live = RealtimeState::new_realtime2(crate::broker::DhanState::new(
@@ -30831,10 +31154,10 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn snapshot_marks_paper_rows_to_ltp_with_expected_exit_pnl() {
-        // The displayed premium AND the running PnL must use the LTP basis (the
-        // same price the close books at), so a row's number never jumps when the
-        // trade is actually closed.
+    async fn snapshot_marks_paper_rows_to_mid_with_expected_exit_pnl() {
+        // The displayed premium AND the running PnL must use the paper mark (the
+        // bid/ask midpoint, the same price the close books at), so a row's number
+        // never jumps when the trade is actually closed.
         let rt = RealtimeState::new_paper(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
@@ -30855,9 +31178,9 @@ mod gate_tests {
             .find(|r| r["id"] == json!("sp1"))
             .expect("open position row present in snapshot");
         let shown_ltp = row["ltp"].as_f64().unwrap_or(0.0);
-        assert!((shown_ltp - 105.0).abs() < 1e-6, "paper row shows the ltp: {shown_ltp}");
-        // The close books at the raw LTP, so the running PnL is the raw move.
-        let expected = (105.0 - 100.0) * 10.0;
+        assert!((shown_ltp - 110.0).abs() < 1e-6, "paper row shows the mid: {shown_ltp}");
+        // The close books at the same paper mark (mid), so the running PnL is the mid move.
+        let expected = (110.0 - 100.0) * 10.0;
         let shown_pnl = row["pnl"].as_f64().unwrap_or(0.0);
         assert!(
             (shown_pnl - expected).abs() < 0.02,
@@ -33108,19 +33431,21 @@ mod gate_tests {
     }
 
     #[test]
-    fn premium_signs_require_plus_on_both_ltp_and_change() {
+    fn premium_signs_follow_day_change_with_tick_fallback() {
         // Rising print + positive change -> plus on both (green).
         assert_eq!(RealtimeState::premium_signs_from(10.0, 9.5, 1.0), Some((true, true)));
-        // Falling print even though still up on the day -> rejected.
-        assert_eq!(RealtimeState::premium_signs_from(10.0, 10.5, 1.0), Some((false, false)));
-        // Above the previous close but a minus change -> rejected.
+        // Up on the day even though the latest tick dipped -> still green.
+        // (Rejecting this blocked every chain-green strike when green was ON.)
+        assert_eq!(RealtimeState::premium_signs_from(10.0, 10.5, 1.0), Some((false, true)));
+        // A minus day-change is never green, even if the print ticked up.
         assert_eq!(RealtimeState::premium_signs_from(10.0, 9.5, -0.5), Some((true, false)));
-        // No prior print yet: strict -> unknown is NOT green.
-        assert_eq!(RealtimeState::premium_signs_from(10.0, 0.0, 0.5), Some((false, false)));
+        // Positive change with no prior print yet -> green (day-change decides).
+        assert_eq!(RealtimeState::premium_signs_from(10.0, 0.0, 0.5), Some((false, true)));
+        // Minus change with no prior print -> not green.
         assert_eq!(RealtimeState::premium_signs_from(10.0, 0.0, -0.5), Some((false, false)));
-        // A flat print is not a plus.
-        assert_eq!(RealtimeState::premium_signs_from(10.0, 10.0, 1.0), Some((false, false)));
-        // Above the previous close with the change not yet published -> green.
+        // Positive change on a flat print -> still green (day-change decides).
+        assert_eq!(RealtimeState::premium_signs_from(10.0, 10.0, 1.0), Some((false, true)));
+        // Change not published yet -> fall back to the live tick direction.
         assert_eq!(RealtimeState::premium_signs_from(10.0, 9.5, 0.0), Some((true, true)));
         assert_eq!(RealtimeState::premium_signs_from(10.0, 10.5, 0.0), Some((false, false)));
         // No usable live LTP -> unknown.
@@ -33128,20 +33453,20 @@ mod gate_tests {
     }
 
     #[test]
-    fn only_positive_requires_a_genuinely_rising_premium() {
-        // Above the previous close with a positive change -> green.
+    fn only_positive_requires_a_positive_day_change() {
+        // Positive change -> green.
         assert!(RealtimeState::premium_is_green(10.0, 9.5, 1.0));
-        // Below the previous close, even with a positive change -> not green.
-        assert!(!RealtimeState::premium_is_green(10.0, 10.5, 1.0));
+        // Up on the day even though the latest tick dipped -> green.
+        assert!(RealtimeState::premium_is_green(10.0, 10.5, 1.0));
         // Minus change on the day -> not green even though the print is up.
         assert!(!RealtimeState::premium_is_green(10.0, 9.5, -0.5));
-        // Above the previous close, change not published yet -> green.
+        // Change not published yet -> fall back to the live tick direction.
         assert!(RealtimeState::premium_is_green(10.0, 9.5, 0.0));
         assert!(!RealtimeState::premium_is_green(10.0, 10.5, 0.0));
-        // A flat print is not +green.
-        assert!(!RealtimeState::premium_is_green(10.0, 10.0, 1.0));
-        // Unknown previous close -> never green.
-        assert!(!RealtimeState::premium_is_green(10.0, 0.0, 0.5));
+        // Positive day-change on a flat print -> still green.
+        assert!(RealtimeState::premium_is_green(10.0, 10.0, 1.0));
+        // Positive day-change with no prior print yet -> green.
+        assert!(RealtimeState::premium_is_green(10.0, 0.0, 0.5));
         // No usable live LTP -> never green.
         assert!(!RealtimeState::premium_is_green(0.0, 9.0, 1.0));
     }

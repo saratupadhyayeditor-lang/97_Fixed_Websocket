@@ -60,8 +60,11 @@ const PONG_STATUS_SECS: f64 = 55.0;
 /// feed looked connected for hours while every panel was frozen and only a
 /// manual Connect fixed it. Once a socket has delivered at least one real
 /// market packet (`feed_up`), this much silence from the DATA stream is treated
-/// as a stalled feed and the socket is restarted automatically.
-const DATA_STALL_SECS: u64 = 60;
+/// as a stalled feed and the socket is restarted automatically. Kept generous
+/// (2 minutes) so a genuinely quiet but healthy feed - illiquid commodity /
+/// option strikes with no prints for a while - is not force-restarted every
+/// minute, which only added reconnect churn on top of Dhan's own socket resets.
+const DATA_STALL_SECS: u64 = 120;
 
 /// True when a socket that has already streamed a real market packet
 /// (`feed_up`) has delivered no data for `DATA_STALL_SECS`. Heartbeats do not
@@ -172,10 +175,11 @@ impl Drop for FeedStartingGuard {
 /// Base spacing between outbound Dhan DATA calls. Dhan meters these at ~1/s per
 /// user; 1050ms left zero headroom and 1200ms still tripped the `429 / 805`
 /// limit when a second client (preview + desktop, or mobile) shared the same
-/// token, because the account-level budget is global. A 1600ms gap leaves real
-/// headroom for that shared budget while the websocket remains the primary live
-/// quote path, so the extra REST spacing costs almost nothing in freshness.
-const DATA_GATE_MS: u64 = 1600;
+/// token, because the account-level budget is global. 2200ms leaves real
+/// headroom for that shared budget (two clients stay under the ceiling) while
+/// the websocket remains the primary live-quote path, so the extra REST spacing
+/// costs almost nothing in freshness and removes the biggest reconnect driver.
+const DATA_GATE_MS: u64 = 2200;
 /// First adaptive backoff the data gate takes after Dhan answers a call with a
 /// rate limit (`429 / 805`). Doubles per consecutive hit.
 const RATE_LIMIT_FIRST_PENALTY_SECS: u64 = 10;
@@ -191,9 +195,10 @@ const CONNECT_PROFILE_TIMEOUT: Duration = Duration::from_secs(8);
 /// to retry. A busier gate must never make the Connect button hang.
 const CONNECT_GATE_WAIT: Duration = Duration::from_secs(3);
 /// Maximum number of background candle-seed fetches allowed to be queued on the
-/// Dhan data gate at once. Keeps the reservation horizon bounded so the chart
-/// stays responsive even while a large watch universe is warming.
-const MAX_CONCURRENT_SEEDS: usize = 12;
+/// Dhan data gate at once. Kept low (6) so a burst of option-chain / chart seeds
+/// cannot saturate the ~1 req/s account budget and 429 the latency-sensitive
+/// operator calls.
+const MAX_CONCURRENT_SEEDS: usize = 6;
 
 /// Reservation state for the single global Dhan data gate.
 ///
@@ -952,7 +957,7 @@ impl DhanState {
             total,
         });
         tracing::warn!(
-            "Dhan rate limit hit; pausing data calls for {}s (adaptive, {} consecutive, session total {})",
+            "Dhan rate limit hit; pausing data calls for {}s (adaptive, {} consecutive, session total {}) - if this keeps repeating, another client/app is sharing this Dhan token (the data budget is account-wide)",
             h.penalty_secs,
             h.consecutive_limits,
             h.session_total
@@ -1874,6 +1879,13 @@ impl DhanState {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
+            // Respect an active Dhan rate-limit hold. A background backfill that
+            // keeps calling during the penalty only re-arms it and kept the feed
+            // churning; wait the hold out instead.
+            if self.rate_limited() {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
             let mut list = self.watch.lock().map(|g| g.clone()).unwrap_or_default();
             // Backfill the WHOLE sidebar catalog (indices / F&O / commodities),
             // not only the ids a `/api/quotes` poll happened to register. Which
@@ -2009,6 +2021,13 @@ impl DhanState {
             // (chart / option chain / quotes), then resume this pass.
             if self.user_active() {
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            // Respect an active Dhan rate-limit hold. The prev-close seeder used
+            // to fast-retry every 15s through a 429, which re-armed the penalty
+            // and starved the operator's chart. Wait the hold out instead.
+            if self.rate_limited() {
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
             let mut list = self.watch.lock().map(|g| g.clone()).unwrap_or_default();
@@ -2215,7 +2234,7 @@ impl DhanState {
         // base catalog plus only the most recent strikes; the scanner and the
         // option-chain tab re-register the rest over the live command channel as
         // they are needed (same path the healthy first connect always used).
-        const MAX_INITIAL_EXTRA: usize = 250;
+        const MAX_INITIAL_EXTRA: usize = 120;
         let mut subs = feed_subscriptions();
         let mut extras = self.market.extra_secs();
         if extras.len() > MAX_INITIAL_EXTRA {
@@ -2739,6 +2758,22 @@ impl DhanState {
                 // No session yet -> nothing to reconnect; wait for the operator
                 // to connect (the watchdog must never fabricate a login).
                 if !st.is_connected().await {
+                    was_offline = false;
+                    continue;
+                }
+                // A live supervisor owns its own capped reconnect backoff. Do NOT
+                // restart it from here: respawning reaped the in-backoff socket
+                // and reset its delay to 2s every INTERNET_RETRY_SECS, which is
+                // what produced the 2s/4s/8s reconnect churn on a single probe
+                // blip. Only revive a genuinely-dead supervisor below.
+                if st.feed_running() {
+                    was_offline = false;
+                    continue;
+                }
+                // Never fight a Dhan rate-limit / IP cooldown: let it run out and
+                // let the schedulers retry after it (a probe blip must not clear
+                // a rate-limit park).
+                if st.rate_limited() {
                     was_offline = false;
                     continue;
                 }

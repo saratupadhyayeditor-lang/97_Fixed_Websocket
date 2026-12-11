@@ -36,6 +36,16 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Wall-clock milliseconds since the Unix epoch. Used to stamp every quote write
+/// so a consumer can measure how old a price is (the published quote itself only
+/// carries the number, never when it arrived).
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Bucket size (seconds) of a chart timeframe for live bar patching. Weekly and
 /// longer frames are intentionally excluded (0 = not tick-patchable), because
 /// bucketing them needs calendar logic rather than a fixed step.
@@ -420,6 +430,12 @@ pub struct MarketState {
     /// chokepoint, `set_quote_owned`) so the peak can never be missed. It is a
     /// separate map so the published quote payload and UI are unchanged.
     high_water: Arc<Mutex<HashMap<String, f64>>>,
+    /// Wall-clock (ms) of the last LTP-bearing write per quote key. The published
+    /// quote only carries a price, not when it arrived, so the exit guardian
+    /// cannot tell a live price from one frozen by a dead feed. This map records
+    /// the write instant at the single write chokepoint (`set_quote_owned`) so a
+    /// missing/stale exit LTP is detected BEFORE it books a wrong SL/target.
+    quote_at: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 /// A live, tick-maintained candle series.
@@ -461,6 +477,7 @@ impl MarketState {
             tick_notify: Arc::new(Notify::new()),
             locked_keys: Arc::new(Mutex::new(HashSet::new())),
             high_water: Arc::new(Mutex::new(HashMap::new())),
+            quote_at: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -710,8 +727,26 @@ impl MarketState {
         // LTP is captured). A guardian that wakes on coalesced ticks then reads
         // this map and sees the true spike instead of only the surviving print.
         if last_ltp > 0.0 {
+            if let Ok(mut m) = self.quote_at.lock() {
+                m.insert(key.clone(), now_millis());
+            }
             self.raise_high(&key, last_ltp);
         }
+    }
+
+    /// Age in milliseconds of the last LTP-bearing write for `key`. `None` when
+    /// the key has never carried a live price (cold/never-subscribed leg) and no
+    /// write instant is known - callers treat that as "not fresh".
+    pub fn quote_age_ms(&self, key: &str) -> Option<i64> {
+        let at = self.quote_at.lock().ok().and_then(|m| m.get(key).copied())?;
+        if at <= 0 {
+            return None;
+        }
+        let now = now_millis();
+        if now <= 0 {
+            return None;
+        }
+        Some((now - at).max(0))
     }
 
     /// Raise the recorded high-water LTP for `key` to at least `ltp`.
@@ -1103,6 +1138,21 @@ mod tests {
             .as_f64()
             .unwrap();
         assert_eq!(latest, 96.5);
+    }
+
+    #[test]
+    fn quote_age_is_unknown_until_a_live_price_is_written() {
+        let m = MarketState::new();
+        let key = quote_key(202, "NFO");
+        // Never written -> no known write instant.
+        assert_eq!(m.quote_age_ms(&key), None);
+        // A zero/invalid LTP is not a price write, so the age stays unknown.
+        m.set_quote(key.clone(), json!({ "ltp": 0.0 }));
+        assert_eq!(m.quote_age_ms(&key), None);
+        // A real price stamps the write; the age is a small, non-negative value.
+        m.set_quote(key.clone(), json!({ "ltp": 42.0 }));
+        let age = m.quote_age_ms(&key).expect("age after a live write");
+        assert!((0..=5_000).contains(&age), "fresh write age should be tiny, got {age}");
     }
 
     #[test]

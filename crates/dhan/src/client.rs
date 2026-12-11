@@ -64,14 +64,18 @@ impl DhanClient {
         data_header: bool,
     ) -> Result<T> {
         let url = format!("{}{}", self.base, path);
+        // Dhan v2 requires BOTH `access-token` and `client-id` on every
+        // authorised endpoint. Sending `client-id` only on the data endpoints
+        // left order / position / candle calls ("/positions", "/charts/...")
+        // without it, which Dhan rejects as "DH-906 Invalid Token" even though
+        // the exact same token streams quotes fine over the websocket.
         let mut req = self
             .http
             .request(method, &url)
             .header("Accept", "application/json")
-            .header("access-token", &self.access_token);
-        if data_header {
-            req = req.header("client-id", &self.client_id);
-        }
+            .header("access-token", &self.access_token)
+            .header("client-id", &self.client_id);
+        let _ = data_header;
         if let Some(b) = body {
             req = req.header("Content-Type", "application/json").json(b);
         }

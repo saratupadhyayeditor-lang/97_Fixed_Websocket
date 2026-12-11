@@ -886,3 +886,195 @@ equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
 equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
 brokers configured: [String("dhan")]
 === end self-check ===
+--- 2026-12-10 13:54:25 ---
+=== startup self-check ===
+clock: 2026-12-10 13:54:25 (NSE session open = true)
+host TZ env: (unset)
+data dir: /tmp/81_Fixed_NoTrades/crates/server/data
+scrip master: loading (0 contracts, nearest future expiry: none)
+shared margin: paper cap Rs 300000, realtime cap Rs 7
+dhan connected: false
+engine realtime: on=true armed=true strategies=0 openPositions=0
+engine realtime2: on=true armed=true strategies=0 openPositions=0
+engine realtime3: on=true armed=true strategies=0 openPositions=0
+engine paper: on=true armed=true strategies=0 openPositions=0
+engine paper2: on=true armed=true strategies=0 openPositions=0
+engine paper3: on=true armed=true strategies=0 openPositions=0
+engine paper4: on=false armed=false strategies=0 openPositions=0
+engine etf: on=false armed=false strategies=0 openPositions=0
+engine etfpaper: on=false armed=false strategies=0 openPositions=0
+engine autoexp: on=false armed=false strategies=0 openPositions=0
+engine aitrader: on=false armed=false strategies=0 openPositions=0
+engine aitraderlive: on=false armed=false strategies=0 openPositions=0
+equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+brokers configured: [String("dhan")]
+=== end self-check ===
+--- 2026-12-10 14:44:21 ---
+=== startup self-check ===
+clock: 2026-12-10 14:44:20 (NSE session open = true)
+host TZ env: (unset)
+data dir: /tmp/81_Fixed_NoTrades/crates/server/data
+scrip master: loading (0 contracts, nearest future expiry: none)
+shared margin: paper cap Rs 300000, realtime cap Rs 7
+dhan connected: false
+engine realtime: on=true armed=true strategies=0 openPositions=0
+engine realtime2: on=true armed=true strategies=0 openPositions=0
+engine realtime3: on=true armed=true strategies=0 openPositions=0
+engine paper: on=true armed=true strategies=0 openPositions=0
+engine paper2: on=true armed=true strategies=0 openPositions=0
+engine paper3: on=true armed=true strategies=0 openPositions=0
+engine paper4: on=false armed=false strategies=0 openPositions=0
+engine etf: on=false armed=false strategies=0 openPositions=0
+engine etfpaper: on=false armed=false strategies=0 openPositions=0
+engine autoexp: on=false armed=false strategies=0 openPositions=0
+engine aitrader: on=false armed=false strategies=0 openPositions=0
+engine aitraderlive: on=false armed=false strategies=0 openPositions=0
+equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+brokers configured: [String("dhan")]
+=== end self-check ===
+--- 2026-12-11 11:45:57 ---
+=== startup self-check ===
+clock: 2026-12-11 11:45:57 (NSE session open = true)
+host TZ env: (unset)
+data dir: /tmp/81_Fixed_NoTrades/crates/server/data
+scrip master: loading (0 contracts, nearest future expiry: none)
+shared margin: paper cap Rs 300000, realtime cap Rs 7
+dhan connected: false
+engine realtime: on=true armed=true strategies=0 openPositions=0
+engine realtime2: on=true armed=true strategies=0 openPositions=0
+engine realtime3: on=true armed=true strategies=0 openPositions=0
+engine paper: on=true armed=true strategies=0 openPositions=0
+engine paper2: on=true armed=true strategies=0 openPositions=0
+engine paper3: on=false armed=false strategies=0 openPositions=0
+engine paper4: on=false armed=false strategies=0 openPositions=0
+engine etf: on=false armed=false strategies=0 openPositions=0
+engine etfpaper: on=false armed=false strategies=0 openPositions=0
+engine autoexp: on=false armed=false strategies=0 openPositions=0
+engine aitrader: on=false armed=false strategies=0 openPositions=0
+engine aitraderlive: on=false armed=false strategies=0 openPositions=0
+equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+brokers configured: [String("dhan")]
+=== end self-check ===
+--- 2026-12-11 12:48:03 ---
+=== startup self-check ===
+clock: 2026-12-11 12:48:03 (NSE session open = true)
+host TZ env: (unset)
+data dir: /tmp/81_Fixed_NoTrades/crates/server/data
+scrip master: loading (0 contracts, nearest future expiry: none)
+shared margin: paper cap Rs 300000, realtime cap Rs 7
+dhan connected: false
+engine realtime: on=true armed=true strategies=0 openPositions=0
+engine realtime2: on=true armed=true strategies=0 openPositions=0
+engine realtime3: on=true armed=true strategies=0 openPositions=0
+engine paper: on=true armed=true strategies=0 openPositions=0
+engine paper2: on=true armed=true strategies=0 openPositions=0
+engine paper3: on=false armed=false strategies=0 openPositions=0
+engine paper4: on=false armed=false strategies=0 openPositions=0
+engine etf: on=false armed=false strategies=0 openPositions=0
+engine etfpaper: on=false armed=false strategies=0 openPositions=0
+engine autoexp: on=false armed=false strategies=0 openPositions=0
+engine aitrader: on=false armed=false strategies=0 openPositions=0
+engine aitraderlive: on=false armed=false strategies=0 openPositions=0
+equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+brokers configured: [String("dhan")]
+=== end self-check ===
+--- 2026-12-11 13:22:42 ---
+=== startup self-check ===
+clock: 2026-12-11 13:22:41 (NSE session open = true)
+host TZ env: (unset)
+data dir: /tmp/81_Fixed_NoTrades/crates/server/data
+scrip master: loading (0 contracts, nearest future expiry: none)
+shared margin: paper cap Rs 300000, realtime cap Rs 7
+dhan connected: false
+engine realtime: on=true armed=true strategies=0 openPositions=0
+engine realtime2: on=true armed=true strategies=0 openPositions=0
+engine realtime3: on=true armed=true strategies=0 openPositions=0
+engine paper: on=true armed=true strategies=0 openPositions=0
+engine paper2: on=true armed=true strategies=0 openPositions=0
+engine paper3: on=false armed=false strategies=0 openPositions=0
+engine paper4: on=false armed=false strategies=0 openPositions=0
+engine etf: on=false armed=false strategies=0 openPositions=0
+engine etfpaper: on=false armed=false strategies=0 openPositions=0
+engine autoexp: on=false armed=false strategies=0 openPositions=0
+engine aitrader: on=false armed=false strategies=0 openPositions=0
+engine aitraderlive: on=false armed=false strategies=0 openPositions=0
+equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+brokers configured: [String("dhan")]
+=== end self-check ===
+--- 2026-12-11 13:42:55 ---
+=== startup self-check ===
+clock: 2026-12-11 13:42:55 (NSE session open = true)
+host TZ env: (unset)
+data dir: /tmp/81_Fixed_NoTrades/crates/server/data
+scrip master: loading (0 contracts, nearest future expiry: none)
+shared margin: paper cap Rs 300000, realtime cap Rs 7
+dhan connected: false
+engine realtime: on=true armed=true strategies=0 openPositions=0
+engine realtime2: on=true armed=true strategies=0 openPositions=0
+engine realtime3: on=true armed=true strategies=0 openPositions=0
+engine paper: on=true armed=true strategies=0 openPositions=0
+engine paper2: on=true armed=true strategies=0 openPositions=0
+engine paper3: on=false armed=false strategies=0 openPositions=0
+engine paper4: on=false armed=false strategies=0 openPositions=0
+engine etf: on=false armed=false strategies=0 openPositions=0
+engine etfpaper: on=false armed=false strategies=0 openPositions=0
+engine autoexp: on=false armed=false strategies=0 openPositions=0
+engine aitrader: on=false armed=false strategies=0 openPositions=0
+engine aitraderlive: on=false armed=false strategies=0 openPositions=0
+equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+brokers configured: [String("dhan")]
+=== end self-check ===
+--- 2026-12-11 14:06:46 ---
+=== startup self-check ===
+clock: 2026-12-11 14:06:46 (NSE session open = true)
+host TZ env: (unset)
+data dir: /tmp/81_Fixed_NoTrades/crates/server/data
+scrip master: loading (0 contracts, nearest future expiry: none)
+shared margin: paper cap Rs 300000, realtime cap Rs 7
+dhan connected: false
+engine realtime: on=true armed=true strategies=0 openPositions=0
+engine realtime2: on=false armed=false strategies=0 openPositions=0
+engine realtime3: on=false armed=false strategies=0 openPositions=0
+engine paper: on=true armed=true strategies=0 openPositions=0
+engine paper2: on=true armed=true strategies=0 openPositions=0
+engine paper3: on=false armed=false strategies=0 openPositions=0
+engine paper4: on=false armed=false strategies=0 openPositions=0
+engine etf: on=false armed=false strategies=0 openPositions=0
+engine etfpaper: on=false armed=false strategies=0 openPositions=0
+engine autoexp: on=false armed=false strategies=0 openPositions=0
+engine aitrader: on=false armed=false strategies=0 openPositions=0
+engine aitraderlive: on=false armed=false strategies=0 openPositions=0
+equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+brokers configured: [String("dhan")]
+=== end self-check ===
+--- 2026-12-11 14:37:06 ---
+=== startup self-check ===
+clock: 2026-12-11 14:37:06 (NSE session open = true)
+host TZ env: (unset)
+data dir: /tmp/81_Fixed_NoTrades/crates/server/data
+scrip master: loading (0 contracts, nearest future expiry: none)
+shared margin: paper cap Rs 300000, realtime cap Rs 7
+dhan connected: false
+engine realtime: on=true armed=true strategies=0 openPositions=0
+engine realtime2: on=false armed=false strategies=0 openPositions=0
+engine realtime3: on=false armed=false strategies=0 openPositions=0
+engine paper: on=true armed=true strategies=0 openPositions=0
+engine paper2: on=true armed=true strategies=0 openPositions=0
+engine paper3: on=false armed=false strategies=0 openPositions=0
+engine paper4: on=false armed=false strategies=0 openPositions=0
+engine etf: on=false armed=false strategies=0 openPositions=0
+engine etfpaper: on=false armed=false strategies=0 openPositions=0
+engine autoexp: on=false armed=false strategies=0 openPositions=0
+engine aitrader: on=false armed=false strategies=0 openPositions=0
+engine aitraderlive: on=false armed=false strategies=0 openPositions=0
+equity paper: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+equity live: enabled=false open=0 pendingPush=0 dailyExit=false@15:20
+brokers configured: [String("dhan")]
+=== end self-check ===
