@@ -512,6 +512,11 @@ pub struct DhanState {
     /// positions API (2s cadence + immediate event kicks), so the three live
     /// engines never issue duplicate portfolio calls.
     positions_cache: Arc<Mutex<Vec<Value>>>,
+    /// Held-position option legs the engines want prioritised in the next feed
+    /// (re)start's initial subscription set. Updated by each engine's
+    /// `manage_positions`; read by `spawn_feed_task` so an open trade's own
+    /// contract is never FIFO-trimmed out of a reconnect replay.
+    held_legs: Arc<Mutex<Vec<(i64, String)>>>,
     /// Wakes the shared positions poller for an immediate refresh after an
     /// entry / exit / fill / rejection event.
     positions_kick: Arc<tokio::sync::Notify>,
@@ -545,6 +550,7 @@ impl DhanState {
             last_user: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(60))),
             rate_hold: Arc::new(Mutex::new(RateHold::default())),
             positions_cache: Arc::new(Mutex::new(Vec::new())),
+            held_legs: Arc::new(Mutex::new(Vec::new())),
             positions_kick: Arc::new(tokio::sync::Notify::new()),
             positions_warn_at: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(60))),
         };
@@ -653,6 +659,28 @@ impl DhanState {
             let drop_n = g.len() - MAX_WATCH;
             g.drain(0..drop_n);
         }
+    }
+
+    /// Record the currently-open position legs. Each engine calls this from
+    /// `manage_positions` so a ride-through feed (re)start always replays the
+    /// open trade's own contract first, regardless of how far back it sits in
+    /// the `extra` ring.
+    pub fn set_held_legs(&self, legs: &[(i64, String)]) {
+        let Ok(mut g) = self.held_legs.lock() else { return };
+        g.clear();
+        for (sid, exch) in legs {
+            if *sid > 0 && !exch.is_empty() {
+                g.push((*sid, exch.to_uppercase()));
+            }
+        }
+    }
+
+    /// Snapshot of the held-position legs recorded by the engines.
+    fn held_legs(&self) -> Vec<(i64, String)> {
+        self.held_legs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Register option strikes with the synthetic ticker / REST watch set and,
@@ -2237,7 +2265,30 @@ impl DhanState {
         const MAX_INITIAL_EXTRA: usize = 120;
         let mut subs = feed_subscriptions();
         let mut extras = self.market.extra_secs();
-        if extras.len() > MAX_INITIAL_EXTRA {
+        // Held-position legs are the highest priority and MUST survive the cap:
+        // an open trade's own contract has to be in the fresh socket's initial
+        // set, or its premium never streams after a reconnect and the
+        // executed-trade PnL freezes. Take every open leg first (guaranteed),
+        // then fill the remaining cap with the most-recent non-held strikes.
+        let held = self.held_legs();
+        if !held.is_empty() {
+            let held_set: std::collections::HashSet<(i64, String)> = held.iter().cloned().collect();
+            let recent: Vec<(i64, String)> = {
+                let mut r: Vec<(i64, String)> = extras
+                    .drain(..)
+                    .filter(|e| !held_set.contains(e))
+                    .collect();
+                // Most recent extras sit at the tail; keep the newest tail.
+                let budget = MAX_INITIAL_EXTRA.saturating_sub(held.len());
+                if r.len() > budget {
+                    r.drain(0..r.len() - budget);
+                }
+                r
+            };
+            let mut merged: Vec<(i64, String)> = held;
+            merged.extend(recent);
+            extras = merged;
+        } else if extras.len() > MAX_INITIAL_EXTRA {
             extras.drain(0..extras.len() - MAX_INITIAL_EXTRA);
         }
         // Option strikes registered by the option-chain tab ride along with the

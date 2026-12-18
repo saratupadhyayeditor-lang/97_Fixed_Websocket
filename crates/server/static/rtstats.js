@@ -747,4 +747,7 @@ export function bootRtStats() {
   setInterval(() => {
     if (active()) { refresh(); renderClosedToday(); }
   }, 3000);
+  window.addEventListener("paneshown", () => {
+    if (active()) { refresh(); renderClosedToday(); }
+  });
 }

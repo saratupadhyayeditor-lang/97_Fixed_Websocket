@@ -434,18 +434,22 @@ pub(crate) fn lot_size_for(name: &str, sid: i64) -> f64 {
     let upper = name.to_uppercase();
     let key = upper.split_whitespace().next().unwrap_or("");
     match key {
-        "NIFTY" if upper.contains("BANK") => 35.0,
-        "NIFTY" => 75.0,
-        "BANKNIFTY" => 35.0,
-        "FINNIFTY" => 65.0,
+        // Current NSE/BSE index contract lots. The old 75/35/65 values were a
+        // stale snapshot (pre-revision) and sized NIFTY/BANKNIFTY/FINNIFTY legs
+        // wrong whenever the scrip master had not warmed yet. Keep these in
+        // sync with the live master: NIFTY 65, BANKNIFTY 30, FINNIFTY 60.
+        "NIFTY" if upper.contains("BANK") => 30.0,
+        "NIFTY" => 65.0,
+        "BANKNIFTY" => 30.0,
+        "FINNIFTY" => 60.0,
         "MIDCPNIFTY" => 120.0,
         "SENSEX" => 20.0,
         "GIFT" => 15.0,
         "INDIA" => 15.0,
         _ => match sid {
-            13 => 75.0,
-            25 => 35.0,
-            27 => 65.0,
+            13 => 65.0,
+            25 => 30.0,
+            27 => 60.0,
             51 => 20.0,
             442 => 120.0,
             5024 => 15.0,

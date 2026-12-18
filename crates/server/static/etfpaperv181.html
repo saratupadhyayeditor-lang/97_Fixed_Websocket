@@ -55,8 +55,20 @@ ETF Paper Trading - Dhan Algo
       if (!fe) return true;
       return !!(fe.offsetParent && fe.clientHeight > 0);
     };
-    const sync = function () { root.classList.toggle("active", visible()); };
-    setInterval(sync, 500);
+    let wasVisible = null;
+    const sync = function () {
+      const nowVisible = visible();
+      root.classList.toggle("active", nowVisible);
+      if (wasVisible === false && nowVisible) {
+        window.dispatchEvent(new Event("paneshown"));
+      }
+      wasVisible = nowVisible;
+    };
+    window.addEventListener("message", function (ev) {
+      if (ev.data && ev.data.type === "panesync") sync();
+    });
+    document.addEventListener("visibilitychange", sync);
+    if (window.ResizeObserver) new ResizeObserver(sync).observe(document.documentElement);
     sync();
   })();
   (function () {
@@ -76,7 +88,7 @@ ETF Paper Trading - Dhan Algo
   })();
 </script>
 <script type="module">
-  import { bootRealtime } from "./rt181.js?v=83";
+  import { bootRealtime } from "./rt181.js?v=92";
   import { bootTextSize } from "./textsize.js?v=3";
   bootRealtime();
   bootTextSize();

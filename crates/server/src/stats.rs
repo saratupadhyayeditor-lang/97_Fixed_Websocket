@@ -9,7 +9,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
 use axum::response::IntoResponse;
@@ -633,11 +633,17 @@ fn scope_filter<'a>(trades: &[&'a Trade], scope: &str, now: i64, last_day: Optio
 // Report
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 pub fn report(closed: &[Value], q: &StatsQuery, engine: &str, armed: bool, charges_on: bool) -> Value {
-    let now = now_ms();
     let mut all: Vec<Trade> = closed.iter().filter_map(|c| norm(c, charges_on)).collect();
     all.sort_by_key(|t| t.at);
+    report_from_trades(&all, q, engine, armed)
+}
 
+/// Build the report from an already-normalised, timestamp-sorted ledger so a
+/// large closed book is never re-cloned and re-normalised on every poll.
+fn report_from_trades(all: &[Trade], q: &StatsQuery, engine: &str, armed: bool) -> Value {
+    let now = now_ms();
     let mode = q.mode.as_str();
     let scoped: Vec<&Trade> = all.iter().filter(|t| mode_ok(t, mode)).collect();
     // "Last trading day": the IST day of the newest (mode-scoped) closed trade.
@@ -952,14 +958,42 @@ pub fn report(closed: &[Value], q: &StatsQuery, engine: &str, armed: bool, charg
 /// poll is answered from the cache. Capped and cleared wholesale when it grows.
 static STATS_CACHE: Mutex<Vec<(u64, Value)>> = Mutex::new(Vec::new());
 
+/// Normalised closed-trade ledger memoised per engine + ledger version, so a
+/// stats poll or a different query never re-clones the raw archive rows and
+/// re-normalises every trade from scratch. Rebuilt once when the ledger
+/// changes (append/replace/clear/import), then borrowed for every report.
+static LEDGER_CACHE: Mutex<Vec<(u64, Arc<Vec<Trade>>)>> = Mutex::new(Vec::new());
+
+fn ledger_trades(rt: &RealtimeState, key: u64, charges_on: bool) -> Arc<Vec<Trade>> {
+    if let Ok(g) = LEDGER_CACHE.lock() {
+        if let Some((_, rows)) = g.iter().find(|(k, _)| *k == key) {
+            return rows.clone();
+        }
+    }
+    let rows = rt.closed_rows_view(|closed| {
+        let mut all: Vec<Trade> = closed.iter().filter_map(|c| norm(c, charges_on)).collect();
+        all.sort_by_key(|t| t.at);
+        all
+    });
+    let rows = Arc::new(rows);
+    if let Ok(mut g) = LEDGER_CACHE.lock() {
+        if g.len() >= 8 {
+            g.clear();
+        }
+        g.push((key, rows.clone()));
+    }
+    rows
+}
+
 pub async fn stats_get(
     State(rt): State<RealtimeState>,
     Query(q): Query<StatsQuery>,
 ) -> impl IntoResponse {
     let engine = if rt.paper { "papertrade" } else { "realtime" };
     let charges_on = rt.charges_on();
-    // Seed the ledger hash with everything except the ledger itself; the engine
-    // adds the ledger + armed flag without cloning it.
+    // Seed the report hash with everything except the ledger itself; the
+    // engine adds its unique tab id, the ledger version and armed flag
+    // without cloning the ledger.
     let mut seed = DefaultHasher::new();
     engine.hash(&mut seed);
     charges_on.hash(&mut seed);
@@ -973,8 +1007,12 @@ pub async fn stats_get(
             return Json(v.clone());
         }
     }
-    let (closed, armed) = rt.stats_input();
-    let value = report(&closed, &q, engine, armed, charges_on);
+    let armed = rt.armed_flag();
+    let mut lseed = DefaultHasher::new();
+    charges_on.hash(&mut lseed);
+    let ledger_key = rt.stats_ledger_signature(lseed.finish());
+    let trades = ledger_trades(&rt, ledger_key, charges_on);
+    let value = report_from_trades(&trades, &q, engine, armed);
     if let Ok(mut g) = STATS_CACHE.lock() {
         if g.len() >= 8 {
             g.clear();
@@ -982,4 +1020,43 @@ pub async fn stats_get(
         g.push((key, value.clone()));
     }
     Json(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn closed_row(i: i64, pnl: f64) -> Value {
+        json!({
+            "id": format!("t{i}"),
+            "closedAt": 1_800_000_000_000i64 + i * 60_000,
+            "tradingSymbol": "NIFTY-TEST",
+            "securityId": 13,
+            "side": "BUY",
+            "qty": 10,
+            "entry": 100.0,
+            "exit": 100.0,
+            "pnl": pnl,
+            "netPnl": pnl - 1.0,
+            "charges": 1.0,
+            "reason": "MANUAL",
+            "strategyName": "S1",
+        })
+    }
+
+    #[test]
+    fn report_from_trades_matches_row_report() {
+        let rows: Vec<Value> = (0..10).map(|i| closed_row(i, 100.0)).collect();
+        let q = StatsQuery { range: "all".into(), ..Default::default() };
+        let from_rows = report(&rows, &q, "realtime", true, true);
+        let mut trades: Vec<Trade> = rows.iter().filter_map(|c| norm(c, true)).collect();
+        trades.sort_by_key(|t| t.at);
+        let from_trades = report_from_trades(&trades, &q, "realtime", true);
+        assert_eq!(from_rows["stats"], from_trades["stats"]);
+        assert_eq!(from_rows["trades"], from_trades["trades"]);
+        assert_eq!(from_rows["tradesTotal"], json!(10));
+        assert_eq!(from_rows["tradesShown"], json!(10));
+        assert_eq!(from_rows["strategy"], from_trades["strategy"]);
+        assert_eq!(from_rows["chips"], from_trades["chips"]);
+    }
 }

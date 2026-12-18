@@ -1199,6 +1199,7 @@ function shell() {
         <label class="rtom-f" style="color:#ffb74d"><input type="checkbox" id="rtEngTrailSl"> Trail SL <input type="number" id="rtEngTrailSlPct" step="0.5" min="0" style="width:56px" placeholder="%"> %</label>
         <label class="rtom-f" style="color:#66ccff" title="Net Take-Profit: charges aur slippage ke baad ka NET profit track hota hai. Jab net profit is minimum rupee amount ko cross karega tab feature arm hoga; uske baad peak net se 'Giveback %' (default 25%) neeche aate hi exit. Paper aur real dono engines par kaam karta hai."><input type="checkbox" id="rtEngNetTp"> Net TP <input type="number" id="rtEngNetTpMin" step="50" min="0" style="width:72px" placeholder="min ₹"> ₹</label>
         <label class="rtom-f" style="color:#66ccff" title="Peak net profit ka kitna % giveback hone par exit karna hai. Blank ya 0 = auto 25%. Example: peak ₹4000, giveback 25% -> exit ₹3000.">Giveback <input type="number" id="rtEngNetTpGiveback" step="1" min="0" max="99" style="width:56px" placeholder="25 auto"> %</label>
+        <label class="rtom-f" style="color:#66ccff" title="Charge-based Net TP: ON hone par har executed trade ka Net TP target khud = (multiplier) x us trade ke total round-trip charges (entry+exit) par set ho jayega - per tab, per symbol, per lot. Arm hone ke baad Giveback % waisa hi lagega. Blank/0 multiplier = default 5x. OFF = normal Net TP jaisa."><input type="checkbox" id="rtEngNetTpCharges"> Net TP = Charges × <input type="number" id="rtEngNetTpChargesMult" step="1" min="0" style="width:48px" placeholder="5 auto"> x</label>
         <label class="rtom-f" title="Lot size (per-lot qty). Khaali chhodne par engine har contract ka actual lot size Dhan scrip-master se auto fetch karta hai.">Lot size <input type="number" id="rtEngLot" step="1" min="0" style="width:64px" placeholder="auto"></label>
         <label class="rtom-f">Lots <input type="number" id="rtEngLots" step="1" min="1" style="width:56px"></label>
         <label class="rtom-f" style="color:#ffd700"><input type="checkbox" id="rtEngAutoLots"> Auto-Lot qty (OI + volume + margin)</label>
@@ -1919,6 +1920,8 @@ function syncEngineRisk() {
   setNum("rtEngTrailSlPct", u.manualTrailSlPct);
   setCb("rtEngNetTp", u.netTpOn);
   setNum("rtEngNetTpMin", u.netTpMin);
+  setCb("rtEngNetTpCharges", u.netTpChargesOn);
+  setNum("rtEngNetTpChargesMult", u.netTpChargesMult);
   setNum("rtEngNetTpGiveback", u.netTpGivebackPct);
   setCb("rtEngPointTrailSl", u.manualPointTrailSl);
   setNum("rtEngPointTrailSlPts", u.manualPointTrailSlPoints);
@@ -2450,6 +2453,10 @@ function wire() {
   }
   if (netTpMin) netTpMin.oninput = () => pushSetting({ netTpOn: true, netTpMin: num(netTpMin.value) });
   if (netTpGb) netTpGb.oninput = () => pushSetting({ netTpGivebackPct: num(netTpGb.value) });
+  const netTpChCb = $("rtEngNetTpCharges");
+  const netTpChMult = $("rtEngNetTpChargesMult");
+  if (netTpChCb) netTpChCb.onchange = () => pushSetting({ netTpChargesOn: netTpChCb.checked });
+  if (netTpChMult) netTpChMult.oninput = () => pushSetting({ netTpChargesMult: num(netTpChMult.value) || 0 });
   const ptrCb = $("rtEngPointTrailSl");
   if (ptrCb) {
     ptrCb.onchange = () => {
@@ -6914,6 +6921,12 @@ export function bootRealtime() {
   }, 1000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && active()) refresh();
+  });
+  window.addEventListener("paneshown", () => {
+    if (active()) {
+      refresh();
+      refreshNiftyBbPctPane();
+    }
   });
   document.addEventListener("click", (e) => {
     const t = e.target;

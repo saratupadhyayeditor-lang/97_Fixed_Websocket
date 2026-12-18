@@ -70,6 +70,15 @@ pub struct Settings {
     /// Percent of the net-profit peak to give back before booking. `0` (or a
     /// blank field) means the automatic 25% default.
     pub net_tp_giveback_pct: f64,
+    /// Charge-based Net-TP (per trade). When ON, every executed trade's Net-TP
+    /// activation floor is set to `net_tp_charges_mult` x that trade's OWN
+    /// round-trip delivery charges (computed at entry for its qty), instead of
+    /// the global `net_tp_min`. The rest of Net TP is unchanged and judged on
+    /// the LIVE running net profit. OFF keeps the normal Net TP exactly as-is.
+    pub net_tp_charges_on: bool,
+    /// Multiplier for `net_tp_charges_on`. `0` (or blank) means the automatic 5x
+    /// default. Target = multiplier x round-trip charges (charges NOT added again).
+    pub net_tp_charges_mult: f64,
     /// Daily square-off: exit EVERY open position at a fixed IST time each day
     /// so the freed margin is redeployed into the freshest, highest-probability
     /// names the same cycle. `daily_exit_time` is IST `HH:MM` (blank = 15:20).
@@ -147,6 +156,8 @@ impl Default for Settings {
             net_tp_on: false,
             net_tp_min: 0.0,
             net_tp_giveback_pct: 25.0,
+            net_tp_charges_on: false,
+            net_tp_charges_mult: 0.0,
             daily_exit_on: false,
             daily_exit_time: "15:20".to_string(),
             daily_exit_day: 0,
@@ -190,6 +201,12 @@ pub struct Trade {
     /// delivery charges), shown in the UI so the operator can see the number
     /// Net TP is watching.
     pub net_now: f64,
+    /// Charge-based Net-TP per-trade target (multiplier x this trade's own
+    /// round-trip charges), frozen at entry. `0` = feature off / not stamped,
+    /// so the global `net_tp_min` Net TP applies exactly as before.
+    pub net_tp_target: f64,
+    /// The round-trip charge total the target was derived from (UI display).
+    pub net_tp_charges: f64,
     pub opened_at: i64,
     pub opened_date: String,
     pub order_id: String,
@@ -544,7 +561,12 @@ fn equity_net_tp_giveback_hit(
     } else {
         25.0
     };
-    net_now <= net_peak * (1.0 - pct / 100.0)
+    // Give-back line floored at the activation floor: once armed the exit never
+    // realises below the operator's minimum. A peak barely above the floor exits
+    // AT the floor, not 25% under it; only a peak well above the floor trails at
+    // peak*(1-pct).
+    let give = net_peak * (1.0 - pct / 100.0);
+    net_now <= give.max(floor)
 }
 
 /// Round-trip delivery charges for a long equity trade. Reuses the realtime
@@ -831,6 +853,8 @@ pub struct SettingsReq {
     pub net_tp_on: Option<bool>,
     pub net_tp_min: Option<f64>,
     pub net_tp_giveback_pct: Option<f64>,
+    pub net_tp_charges_on: Option<bool>,
+    pub net_tp_charges_mult: Option<f64>,
     pub daily_exit_on: Option<bool>,
     pub daily_exit_time: Option<String>,
     /// `true` empties the auto-push pending list (UI "Clear" button).
@@ -908,6 +932,12 @@ pub async fn settings(Json(req): Json<SettingsReq>) -> Json<Value> {
     }
     if let Some(v) = req.net_tp_giveback_pct {
         s.settings.net_tp_giveback_pct = v.clamp(0.0, 99.0);
+    }
+    if let Some(v) = req.net_tp_charges_on {
+        s.settings.net_tp_charges_on = v;
+    }
+    if let Some(v) = req.net_tp_charges_mult {
+        s.settings.net_tp_charges_mult = v.clamp(0.0, 1000.0);
     }
     if let Some(v) = req.daily_exit_on {
         s.settings.daily_exit_on = v;
@@ -1441,7 +1471,7 @@ async fn enter_one(
     }
     let target = if target > fill { target } else { round2(fill * 1.18) };
     let stop = if stop > 0.0 && stop < fill { stop } else { round2(fill * 0.93) };
-    let trade = Trade {
+    let mut trade = Trade {
         id: format!("eq{}-{}-{}", mode, now_secs(), symbol),
         mode: mode.to_string(),
         symbol: symbol.clone(),
@@ -1491,6 +1521,21 @@ async fn enter_one(
         trade.target,
         trade.stop
     );
+    // Charge-based Net TP: freeze THIS trade's target (multiplier x its own
+    // round-trip delivery charges) at entry so it stays fixed for the life of
+    // the trade. Until stamped it is 0 and the normal Net TP applies.
+    if s.settings.net_tp_charges_on {
+        let mult = if s.settings.net_tp_charges_mult > 0.0 {
+            s.settings.net_tp_charges_mult
+        } else {
+            5.0
+        };
+        let charges = equity_charges(trade.entry_price, trade.entry_price, trade.qty);
+        if charges > 0.0 {
+            trade.net_tp_target = round2((mult * charges).max(0.0));
+            trade.net_tp_charges = round2(charges);
+        }
+    }
     s.trades.push(trade);
     log(&mut s, msg.clone());
     save(mode, &s);
@@ -1625,7 +1670,9 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
                     (px - t.entry_price) * t.qty as f64 - equity_charges(t.entry_price, px, t.qty),
                 );
                 t.net_now = net;
-                if (settings.net_tp_on || settings.trail_sl_on) && net > t.net_peak {
+                if (settings.net_tp_on || settings.net_tp_charges_on || settings.trail_sl_on)
+                    && net > t.net_peak
+                {
                     t.net_peak = net;
                 }
             }
@@ -1677,11 +1724,21 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
         let net_now = round2(
             (px - t.entry_price) * t.qty as f64 - equity_charges(t.entry_price, px, t.qty),
         );
-        let hit_net_tp = settings.net_tp_on
+        // Charge-based Net TP: a trade stamped at entry with its own charges x
+        // multiplier target uses that per-trade floor and is armed even when the
+        // global Net TP switch is off. Otherwise the normal global Net TP applies
+        // exactly as before (judged on the live running net profit).
+        let (net_tp_armed, net_tp_floor) = crate::realtime::resolve_net_tp_floor(
+            settings.net_tp_charges_on && t.net_tp_target > 0.0,
+            t.net_tp_target,
+            settings.net_tp_on,
+            settings.net_tp_min,
+        );
+        let hit_net_tp = net_tp_armed
             && equity_net_tp_giveback_hit(
                 net_now,
                 t.net_peak,
-                settings.net_tp_min,
+                net_tp_floor,
                 settings.net_tp_giveback_pct,
             );
         let hit_trail = settings.trail_sl_on
@@ -2260,20 +2317,27 @@ mod tests {
     fn net_tp_arms_at_floor_then_exits_on_giveback() {
         // Below the floor the exit never arms.
         assert!(!equity_net_tp_giveback_hit(0.0, 400.0, 500.0, 20.0));
-        // Peak crossed 500; a dip to 500 is still inside the 20% band.
-        assert!(!equity_net_tp_giveback_hit(500.0, 600.0, 500.0, 20.0));
-        // 20% off peak 600 = 480 -> exit at or under 480.
+        // Peak crossed 500. Give-back line (600 - 20% = 480) is floored at the
+        // activation floor, so the exit never realises below ₹500: a dip to 500
+        // already triggers (it does not ride down to 480).
+        assert!(equity_net_tp_giveback_hit(500.0, 600.0, 500.0, 20.0));
         assert!(equity_net_tp_giveback_hit(480.0, 600.0, 500.0, 20.0));
         assert!(equity_net_tp_giveback_hit(400.0, 600.0, 500.0, 20.0));
+        // Floor far below -> pure 20% give-back trails above it: line 480 honoured.
+        assert!(!equity_net_tp_giveback_hit(500.0, 600.0, 100.0, 20.0));
+        assert!(equity_net_tp_giveback_hit(480.0, 600.0, 100.0, 20.0));
         // Floor 0 disables the exit entirely.
         assert!(!equity_net_tp_giveback_hit(0.0, 600.0, 0.0, 20.0));
     }
 
     #[test]
     fn net_tp_giveback_zero_means_auto_25() {
-        // 600 - 25% = 450.
-        assert!(!equity_net_tp_giveback_hit(460.0, 600.0, 500.0, 0.0));
+        // Floor far below the band so 0 -> auto-25% shows through (600-25%=450).
+        assert!(!equity_net_tp_giveback_hit(460.0, 600.0, 100.0, 0.0));
+        assert!(equity_net_tp_giveback_hit(450.0, 600.0, 100.0, 0.0));
+        // Floor above the 25% line (500 > 450) floors the exit at 500, never 450.
         assert!(equity_net_tp_giveback_hit(450.0, 600.0, 500.0, 0.0));
+        assert!(!equity_net_tp_giveback_hit(520.0, 600.0, 500.0, 0.0));
     }
 
     #[test]

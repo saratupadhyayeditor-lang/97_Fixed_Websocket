@@ -73,6 +73,7 @@ export function bootEqEngine() {
   $("sDist").addEventListener("change", applyDistributeState);
   $("sTrailOn").addEventListener("change", applyTrailState);
   $("sNetTpOn").addEventListener("change", applyTrailState);
+  if ($("sNetTpChOn")) $("sNetTpChOn").addEventListener("change", applyTrailState);
   $("sDailyExitOn").addEventListener("change", applyDailyExitState);
   $("eqOpen").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-exit]");
@@ -230,6 +231,12 @@ function applyTrailState() {
     el.disabled = !tpOn;
     el.title = tpOn ? "" : "Net Take-Profit OFF";
   }
+  const chOn = $("sNetTpChOn") && $("sNetTpChOn").checked;
+  const chMult = $("sNetTpChMult");
+  if (chMult) {
+    chMult.disabled = !chOn;
+    chMult.title = chOn ? "" : "Charge-based Net TP OFF";
+  }
 }
 
 function render(v) {
@@ -292,6 +299,8 @@ function render(v) {
   setChk("sNetTpOn", !!s.netTpOn);
   setVal("sNetTpMin", s.netTpMin ?? 0);
   setVal("sNetTpGb", s.netTpGivebackPct ?? 25);
+  setChk("sNetTpChOn", !!s.netTpChargesOn);
+  setVal("sNetTpChMult", s.netTpChargesMult ?? 0);
   setChk("sDailyExitOn", !!s.dailyExitOn);
   setVal("sDailyExitTime", s.dailyExitTime || "15:20");
   applyDailyExitState();
@@ -576,6 +585,8 @@ const SETTING_FIELDS = {
   sNetTpOn: () => ({ netTpOn: $("sNetTpOn").checked }),
   sNetTpMin: () => ({ netTpMin: Number($("sNetTpMin").value) || 0 }),
   sNetTpGb: () => ({ netTpGivebackPct: Number($("sNetTpGb").value) || 0 }),
+  sNetTpChOn: () => ({ netTpChargesOn: $("sNetTpChOn").checked }),
+  sNetTpChMult: () => ({ netTpChargesMult: Number($("sNetTpChMult").value) || 0 }),
   sDailyExitOn: () => ({ dailyExitOn: $("sDailyExitOn").checked }),
   sDailyExitTime: () => ({ dailyExitTime: String($("sDailyExitTime").value || "15:20") }),
   sWatch: () => ({

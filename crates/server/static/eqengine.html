@@ -68,6 +68,11 @@
       <input type="number" id="sNetTpGb" min="0" max="99" step="1" placeholder="25">
     </div>
     <label class="eq-check" title="Net profit (delivery charges ke baad) set target ko touch karte hi position book ho jayegi - target se upar ride karke give-back nahi hota."><input type="checkbox" id="sNetTpOn"> Net Take-Profit (hard target)</label>
+    <label class="eq-check" title="Charge-based Net TP: ON hone par har executed trade ka Net TP target khud = (multiplier) x us trade ke total round-trip delivery charges par set ho jayega, trade execution ke waqt freeze (per trade, per symbol, per qty). Blank/0 multiplier = default 5x. OFF = upar wala normal Net TP jaisa."><input type="checkbox" id="sNetTpChOn"> Net TP = Charges ×</label>
+    <div class="eq-field" title="Charge-based Net TP multiplier: target = multiplier x us trade ke round-trip delivery charges. Default 5x. Sirf tab lagega jab 'Net TP = Charges' ON ho.">
+      <label>Charges TP multiplier (x)</label>
+      <input type="number" id="sNetTpChMult" min="0" step="1" placeholder="5">
+    </div>
     <label class="eq-check" title="ON hone par har din diye gaye time par SAARE open positions square off ho jaayenge (jo us din khareede gaye hain wo chhod kar - CNC delivery same day sellable nahi hoti). Exit hote hi margin free hoga aur engine usi cycle me sabse zyada expected-return wale stocks kharid lega. Purane stocks dobara buy ho sakte hain."><input type="checkbox" id="sDailyExitOn"> Daily square-off all positions</label>
     <div class="eq-field" title="IST time (HH:MM). Is time ke baad pehle hi cycle me square-off chalega - din me sirf ek baar. NSE session 09:15-15:30 ke andar rakhein.">
       <label>Daily exit time (IST)</label>
@@ -112,7 +117,7 @@
   <div class="eq-log" id="eqLog"><div class="dim">Waiting for the engine...</div></div>
 </div>
 <script type="module">
-  import { bootEqEngine } from "./eqengine.js?v=21";
+  import { bootEqEngine } from "./eqengine.js?v=22";
   bootEqEngine();
 </script>
 </body>

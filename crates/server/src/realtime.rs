@@ -22,7 +22,7 @@
 //!     own fixed points jump (both mechanisms run together).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -359,6 +359,38 @@ pub struct Settings {
     pub tf_1min: bool,
     pub tf_5min: bool,
     pub mtf: bool,
+    /// STRICT multi-timeframe TREND check for the trend-following engines
+    /// (NIFTY / Indices / Commodities / Stock). When ON, every trend read is
+    /// taken on BOTH the 1 min and 5 min charts with the SAME configured
+    /// confirmation indicators, and the two reads must agree before a side is
+    /// committed - independent of the engine timeframe checkboxes. When OFF the
+    /// engines read the single set timeframe exactly as before. A first-class
+    /// persisted switch: no strip helper clears it and no timeframe checkbox can
+    /// override it.
+    pub trend_mtf_check: bool,
+    /// STRICT forming-candle trend switch for BOTH trend-following engines
+    /// (NIFTY and per-stock / index / commodity).
+    ///
+    /// * `false` (default): every trend read is taken on the last CLOSED candle
+    ///   (`offset = 1`) - the once-per-candle, never-repaint behaviour.
+    /// * `true`: every trend read (readout AND the pre-order gate AND the MTF
+    ///   `both` combine) is taken strictly on the live FORMING candle
+    ///   (`offset = 0`), so the trend follows the bar as it builds. One toggle
+    ///   drives both engines, and no timeframe/strip helper clears it.
+    pub trend_forming_candle: bool,
+    /// STRICT "one-time flip confirm" latch for BOTH trend-following engines
+    /// (NIFTY and per-stock / index / commodity).
+    ///
+    /// * `false` (default): unchanged - each entry runs the full live trend
+    ///   re-read immediately before execution.
+    /// * `true`: a leg is confirmed ONCE, the moment the continuously-monitored
+    ///   trend flips into its favour; after that, condition-met entries execute on
+    ///   that latched side WITHOUT re-reading candles every time. The moment the
+    ///   trend flips to neutral / the opposite side, every new entry on the old
+    ///   side is blocked immediately. Running trades are never touched - this only
+    ///   guards NEW entries. The latch reads whatever forming/closed mode the
+    ///   "Trend check on forming candle" switch selects.
+    pub trend_flip_latch: bool,
     pub use_own_settings: bool,
     /// Chart type the engine evaluates on when `filter_on_display_chart` is ON:
     /// `candles` | `line` | `heikin_ashi` | `renko`. With the switch OFF this is
@@ -413,6 +445,26 @@ pub struct Settings {
     /// Percent of the net-profit peak to give back before booking. `0` (or a
     /// blank field) means the automatic 25% default.
     pub net_tp_giveback_pct: f64,
+    /// Charge-based Net-TP (per trade). When ON, every executed trade gets its
+    /// own Net-TP activation floor = `net_tp_charges_mult` x that trade's OWN
+    /// round-trip charges (entry + exit, computed at entry for its qty). It does
+    /// NOT override an enabled global `net_tp_min`: whichever enabled floor is
+    /// lower arms the trade first. The rest of Net TP (arm at the floor, then
+    /// give back `net_tp_giveback_pct` of the peak, on LIVE net profit) is
+    /// unchanged. OFF keeps the normal Net TP exactly as it is today.
+    pub net_tp_charges_on: bool,
+    /// Multiplier used by `net_tp_charges_on`. `0` (or a blank field) means the
+    /// automatic 5x default. Target = multiplier x the trade's round-trip
+    /// charges; the charges are NOT added again on top.
+    pub net_tp_charges_mult: f64,
+    /// "Net TP from SL": when ON, every executed trade's Net-TP activation floor
+    /// is auto-set from its OWN stop distance x Target RR (rupees), so the net
+    /// target scales with the risk of that trade. When an RR target is not
+    /// available it falls back to the stop distance itself (1:1). It arms this
+    /// per-trade target on its own, independent of `net_tp_on`, but it never
+    /// overrides an enabled global `net_tp_min`: whichever enabled floor is
+    /// lower arms first. OFF leaves the normal Net TP exactly as it is today.
+    pub net_tp_from_sl: bool,
     /// Target Lab auto-exit: when ON, a new entry attaches the cached research
     /// target for its underlying (index / commodity) and the position is cut as
     /// soon as that UNDERLYING reaches the target. Requires the cached plan to
@@ -771,6 +823,43 @@ pub struct Settings {
     /// entry is allowed - a short cooldown that ignores immediate small
     /// reversals right after a flip. Clamped to 0..=50. Default 2.
     pub anti_fake_cooldown_bars: usize,
+    /// Premium-chase guard (STRICT, OFF by default). When ON, a NEW entry on a
+    /// contract that this engine already traded is refused if its fill premium
+    /// is HIGHER than the last entry premium on that SAME contract within
+    /// `premium_chase_window_mins` minutes - i.e. the move ran away and the
+    /// entry would buy the extended top (the "green-chase" loss). When OFF the
+    /// guard is completely inert (legacy behaviour, no tracking, no blocking).
+    pub premium_chase_guard_on: bool,
+    /// Premium-chase look-back window in MINUTES (see `premium_chase_guard_on`).
+    /// 0 = no time limit (compare against the most recent entry on the contract
+    /// regardless of age). Clamped to 0..=1440. Default 30.
+    pub premium_chase_window_mins: i64,
+    /// Anti-chase guard (STRICT, OFF by default). This is the FIRST-ENTRY
+    /// sibling of `premium_chase_guard_on`: instead of comparing against a
+    /// previous entry on the same contract, it refuses a NEW entry when the
+    /// RESOLVED OPTION leg is ALREADY extended on the day - its live day-change
+    /// % (premium) exceeds `anti_chase_max_pct`. Option premiums are 10-20x
+    /// leveraged, so an underlying that sits inside the EMA9 band can still
+    /// have a CE/PE premium already +40..100%; buying that is chasing the
+    /// extended top (the "green-chase" loss) because the EMA9 guard only reads
+    /// the UNDERLYING and never sees the premium move. When OFF the guard is
+    /// completely inert (legacy behaviour). Per-tab, driven by its checkbox.
+    pub anti_chase_on: bool,
+    /// Max option-PREMIUM day-change % allowed for an anti-chase entry (see
+    /// `anti_chase_on`). The resolved option contract's live day change above
+    /// this % blocks the entry. 0 disables the numeric cap (guard never blocks
+    /// even when ON). Clamped to 0..=500. Default 25.
+    pub anti_chase_max_pct: f64,
+    /// Real-market STRICT execution mode (OFF by default; per-tab checkbox, so
+    /// each tab carries its own). When ON, PAPER behaves like a real broker:
+    /// entries and exits FILL against the live book - BUY takes the best ASK,
+    /// SELL hits the best BID (+ adverse slippage, tick-snapped) - and every
+    /// position MARKS at LTP exactly like a broker terminal, so a fresh buy
+    /// reads the small spread-sized grey loss a real P&L shows. When OFF, the
+    /// legacy model is completely untouched (cross half the configured spread at
+    /// the signal LTP, mark at the bid/ask mid). Neither path touches LIVE fills,
+    /// which stay the broker's actual fills.
+    pub strict_real_on: bool,
     /// Per-filter settings for the "BB%b Straight Line" NIFTY confirmation
     /// indicator. The engine computes `bbpctsl` with these values (instead of the
     /// chart indicator defaults) when it is one of the assigned confirm
@@ -1273,6 +1362,9 @@ impl Default for Settings {
             tf_1min: true,
             tf_5min: false,
             mtf: false,
+            trend_mtf_check: false,
+            trend_forming_candle: false,
+            trend_flip_latch: false,
             use_own_settings: false,
             chart_kind: "candles".into(),
             filter_on_display_chart: false,
@@ -1295,6 +1387,9 @@ impl Default for Settings {
             net_tp_on: false,
             net_tp_min: 0.0,
             net_tp_giveback_pct: 0.0,
+            net_tp_charges_on: false,
+            net_tp_charges_mult: 0.0,
+            net_tp_from_sl: false,
             target_auto_on: false,
             target_min_confidence: 60.0,
             target_confirm_on: false,
@@ -1388,6 +1483,11 @@ impl Default for Settings {
             strict_trend_lock: false,
             trend_min_gap_pct: 0.03,
             entry_max_ext_pct: 1.5,
+            premium_chase_guard_on: false,
+            premium_chase_window_mins: 30,
+            anti_chase_on: false,
+            anti_chase_max_pct: 25.0,
+            strict_real_on: false,
             anti_fake_on: false,
             anti_fake_bars: 2,
             anti_fake_atr_mult: 0.25,
@@ -1666,6 +1766,197 @@ const LEG_BOOK_TTL_MS: i64 = 15 * 60 * 1000;
 // Persisted document
 // ---------------------------------------------------------------------------
 
+/// Per-IST-day closed-trade totals, so settlement/margin queries never rescan
+/// the archived ledger.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClosedDayAgg {
+    pub gross_sum: f64,
+    pub net_sum: f64,
+    pub gross_pos: f64,
+    pub net_pos: f64,
+    pub gross_neg: f64,
+    pub net_neg: f64,
+}
+
+/// Per-strategy closed-trade aggregate for the Strategy Container / Final list /
+/// AI picks, maintained incrementally on every close so a snapshot never scans
+/// the whole ledger.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClosedStrategyAgg {
+    pub name: String,
+    pub trades: usize,
+    pub gross_wins: usize,
+    pub net_wins: usize,
+    pub gross_losses: usize,
+    pub net_losses: usize,
+    pub gross_total: f64,
+    pub net_total: f64,
+    pub gross_gw: f64,
+    pub gross_gl: f64,
+    pub net_gw: f64,
+    pub net_gl: f64,
+    pub charges: f64,
+    pub days: BTreeSet<i64>,
+    pub last_day: i64,
+    pub last_day_gross_pnl: f64,
+    pub last_day_net_pnl: f64,
+}
+
+/// Running totals over the FULL closed ledger, persisted with `RtDoc` but
+/// always recomputed from the archive on load. Only this small aggregate and a
+/// bounded recent slice of closed rows live in the state document; the ledger
+/// itself is append-only in the per-engine archive file.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClosedAgg {
+    pub count: usize,
+    pub gross_realized: f64,
+    pub net_realized: f64,
+    pub gross_wins: usize,
+    pub net_wins: usize,
+    pub gross_losses: usize,
+    pub net_losses: usize,
+    pub charges_total: f64,
+    pub days: BTreeMap<i64, ClosedDayAgg>,
+    pub strategies: BTreeMap<String, ClosedStrategyAgg>,
+}
+
+/// Durable recent closed-row cap kept inside `RtDoc` for backward-compatible
+/// readers/tests; the full ledger lives in the append-only archive.
+const CLOSED_RECENT_CAP: usize = 40;
+
+fn closed_net_pnl(c: &Value) -> f64 {
+    if c.get("netPnl").is_some() {
+        jf(c, "netPnl")
+    } else {
+        jf(c, "pnl")
+    }
+}
+
+fn ist_day_start_for_ms(at: i64) -> i64 {
+    let days = (at / 1000 + 19_800).div_euclid(86_400);
+    (days * 86_400 - 19_800) * 1000
+}
+
+impl ClosedAgg {
+    pub fn from_rows(rows: &[Value]) -> Self {
+        let mut a = Self::default();
+        for c in rows {
+            a.record(c);
+        }
+        a
+    }
+
+    pub fn record(&mut self, c: &Value) {
+        let gross = jf(c, "pnl");
+        let net = closed_net_pnl(c);
+        let charges = jf(c, "charges");
+        self.count += 1;
+        self.gross_realized += gross;
+        self.net_realized += net;
+        if gross > 0.0 {
+            self.gross_wins += 1;
+        } else if gross < 0.0 {
+            self.gross_losses += 1;
+        }
+        if net > 0.0 {
+            self.net_wins += 1;
+        } else if net < 0.0 {
+            self.net_losses += 1;
+        }
+        self.charges_total += charges;
+
+        let at = ji(c, "closedAt");
+        let ist_day = ist_day_start_for_ms(at);
+        let d = self.days.entry(ist_day).or_default();
+        d.gross_sum += gross;
+        d.net_sum += net;
+        if gross > 0.0 {
+            d.gross_pos += gross;
+        } else if gross < 0.0 {
+            d.gross_neg += gross;
+        }
+        if net > 0.0 {
+            d.net_pos += net;
+        } else if net < 0.0 {
+            d.net_neg += net;
+        }
+
+        let sid = js(c, "strategyId");
+        let day = at / 86_400_000;
+        let agg = self.strategies.entry(sid).or_insert_with(|| ClosedStrategyAgg {
+            name: js(c, "strategyName"),
+            ..Default::default()
+        });
+        agg.trades += 1;
+        agg.gross_total += gross;
+        agg.net_total += net;
+        agg.charges += charges;
+        if gross > 0.0 {
+            agg.gross_wins += 1;
+            agg.gross_gw += gross;
+        } else if gross < 0.0 {
+            agg.gross_losses += 1;
+            agg.gross_gl += gross;
+        }
+        if net > 0.0 {
+            agg.net_wins += 1;
+            agg.net_gw += net;
+        } else if net < 0.0 {
+            agg.net_losses += 1;
+            agg.net_gl += net;
+        }
+        agg.days.insert(day);
+        if day > agg.last_day {
+            agg.last_day = day;
+            agg.last_day_gross_pnl = gross;
+            agg.last_day_net_pnl = net;
+        }
+    }
+
+    pub fn realized(&self, charges_on: bool) -> f64 {
+        if charges_on { self.net_realized } else { self.gross_realized }
+    }
+
+    pub fn wins(&self, charges_on: bool) -> usize {
+        if charges_on { self.net_wins } else { self.gross_wins }
+    }
+
+    pub fn losses(&self, charges_on: bool) -> usize {
+        if charges_on { self.net_losses } else { self.gross_losses }
+    }
+}
+
+/// Margin-settlement P&L over the closed book from the running aggregate:
+/// losses bite immediately; profits from earlier IST days are credited while
+/// today's profit waits for T+1.
+fn paper_pool_pnl_from_agg(agg: &ClosedAgg, charges_on: bool, day_start: i64) -> f64 {
+    let mut out = 0.0;
+    for (day, d) in &agg.days {
+        if charges_on {
+            out += d.net_neg;
+            if *day < day_start {
+                out += d.net_pos;
+            }
+        } else {
+            out += d.gross_neg;
+            if *day < day_start {
+                out += d.gross_pos;
+            }
+        }
+    }
+    out
+}
+
+fn realized_net_since_day(agg: &ClosedAgg, charges_on: bool, day_start: i64) -> f64 {
+    agg.days
+        .range(day_start..)
+        .map(|(_, d)| if charges_on { d.net_sum } else { d.gross_sum })
+        .sum()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RtDoc {
@@ -1680,6 +1971,7 @@ pub struct RtDoc {
     pub strategies: Vec<Strategy>,
     pub positions: Vec<Value>,
     pub closed: Vec<Value>,
+    pub closed_agg: ClosedAgg,
     pub armed: bool,
     pub engine_on: bool,
     pub auto_lots: bool,
@@ -1719,6 +2011,7 @@ impl Default for RtDoc {
             strategies: Vec::new(),
             positions: Vec::new(),
             closed: Vec::new(),
+            closed_agg: ClosedAgg::default(),
             armed: false,
             engine_on: false,
             auto_lots: false,
@@ -1966,6 +2259,63 @@ fn compute_charges_for_trade(
     })
 }
 
+/// Charge-based Net-TP target for a freshly executed trade: `mult` times the
+/// trade's OWN round-trip charges (entry+exit, estimated at `entry` for `qty`).
+/// Returns `(target, charges, mult)` when the feature is ON and the charges
+/// resolve, or `None` (feature off / no charges) so the caller leaves the trade
+/// on the normal Net TP. `mult <= 0` means the automatic 5x default. The
+/// charges are NOT added on top of the target - target IS mult x charges. The
+/// floor only sets the rupee arm level; the exit is still judged on the LIVE
+/// running net profit exactly like the normal Net TP.
+fn net_tp_charges_target(
+    settings: &Settings,
+    entry: f64,
+    qty: f64,
+    side: &str,
+    instrument: &str,
+    symbol: &str,
+) -> Option<(f64, f64, f64)> {
+    if !settings.net_tp_charges_on {
+        return None;
+    }
+    let mult = if settings.net_tp_charges_mult > 0.0 {
+        settings.net_tp_charges_mult
+    } else {
+        5.0
+    };
+    let total = round_trip_charges(entry, entry, qty, side, instrument, symbol, 0.0)?;
+    if total <= 0.0 {
+        return None;
+    }
+    Some((round2(mult * total), round2(total), mult))
+}
+
+/// Effective Net-TP arm/floor. Each ENABLED floor is an independent arming
+/// candidate: the earliest (lowest) one arms the trade and sets its guaranteed
+/// minimum exit floor. A per-trade target (Charge-based / From-SL) must not
+/// swallow the operator's global Net TP floor (`net_tp_min`), and the global
+/// switch being off must not disable a per-trade target. Returns
+/// `(armed, floor)`; `(false, 0.0)` means Net TP is off.
+pub(crate) fn resolve_net_tp_floor(
+    per_trade_on: bool,
+    per_trade_target: f64,
+    global_on: bool,
+    global_min: f64,
+) -> (bool, f64) {
+    let mut floor = f64::INFINITY;
+    if per_trade_on && per_trade_target > 0.0 {
+        floor = floor.min(per_trade_target);
+    }
+    if global_on && global_min > 0.0 {
+        floor = floor.min(global_min);
+    }
+    if floor.is_finite() {
+        (true, floor)
+    } else {
+        (false, 0.0)
+    }
+}
+
 /// Net Take-Profit give-back exit. The trade arms once its NET-profit peak has
 /// reached `floor` rupees, then books the moment the live net profit gives back
 /// `giveback_pct` percent of that peak (e.g. floor 500, peak 600, 20% -> exit at
@@ -1979,7 +2329,38 @@ fn net_tp_giveback_hit(net_now: f64, net_peak: f64, floor: f64, giveback_pct: f6
     } else {
         25.0
     };
-    net_now <= net_peak * (1.0 - pct / 100.0)
+    // The give-back level is a trailing line BELOW the peak, but it must never
+    // fall under the operator's activation floor: once the net peak reached the
+    // rupee floor the trade is "armed", and from then on Net TP locks AT LEAST
+    // that floor. Floored this way a peak barely above the floor exits at the
+    // floor (not 25% below it), which is the whole point of the minimum. Only a
+    // peak well above the floor trails at peak*(1-pct). Without this a min of
+    // ₹70 armed at ₹70 then booked ~₹48 on the 25% give-back - the "Net TP fired
+    // below my target" bug.
+    let give = net_peak * (1.0 - pct / 100.0);
+    let target = give.max(floor);
+    net_now <= target
+}
+
+/// True when an exit reason is an ENGINE-TRIGGERED level that already carries
+/// the exact price the engine decided to book on (stop / trail / target / net-
+/// TP give-back). Those exits must book AT that level: the strict-real paper
+/// re-pricing (`paper_fill_real` bid/ask+slippage) would otherwise overwrite a
+/// trigger price with the current book touch and realise a different (often
+/// worse) P&L than the rule that fired. Manual square-offs / recoveries keep
+/// the realistic book fill.
+fn exit_price_is_trigger_level(reason: &str) -> bool {
+    matches!(
+        reason,
+        "STOP_LOSS"
+            | "TRAIL_SL"
+            | "TRAIL_SL_PCT"
+            | "TRAIL_SL_PTS"
+            | "TRAIL_SL_BOTH"
+            | "NET_TP"
+            | "TREND_TARGET"
+            | "TARGET"
+    )
 }
 
 /// Price at which the net P&L equals `target_net`, solved by bisection on the
@@ -2152,21 +2533,21 @@ fn realized_pnl(closed: &[Value], charges_on: bool) -> f64 {
     closed.iter().map(|c| closed_pnl(c, charges_on)).sum()
 }
 
-/// Smart P&L summary strip (old app `renderSummary`): "Smart Live P&L (gross)" is
-/// `realized + unrealized`, "Smart Realized P&L" is the closed book's net,
-/// "Smart Win Rate" and "Smart Trades (W/L)" come from the same closed trades
-/// (L = total - wins, exactly like the old app) and "Smart Charges" sums every
-/// banked charge. Computed from the FULL closed ledger, not the snapshot page,
-/// so the strip never shrinks as trades age out.
-fn smart_stats(closed: &[Value], positions: &[Value], charges_on: bool) -> Value {
-    let realized = realized_pnl(closed, charges_on);
+/// Build the Smart P&L summary strip from pre-aggregated closed-book totals so a
+/// snapshot never rescans the whole ledger.
+fn smart_stats_values(
+    realized: f64,
+    wins: usize,
+    losses: usize,
+    total: usize,
+    charges_total: f64,
+    positions: &[Value],
+    charges_on: bool,
+) -> Value {
     // Live P&L is gross: running trades never deduct broker charges, which are
     // applied once at close and surface in the realized total.
     let unrealized: f64 = positions.iter().map(|p| jf(p, "pnl")).sum();
-    let wins = closed.iter().filter(|c| closed_pnl(c, charges_on) > 0.0).count();
-    let losses = closed.iter().filter(|c| closed_pnl(c, charges_on) < 0.0).count();
-    let charges_total: f64 = closed.iter().map(|c| jf(c, "charges")).sum();
-    let win_rate = if closed.is_empty() { 0.0 } else { wins as f64 / closed.len() as f64 * 100.0 };
+    let win_rate = if total == 0 { 0.0 } else { wins as f64 / total as f64 * 100.0 };
     // Normalize negative zero so an empty book serializes as `0`, not `-0`.
     let z = |x: f64| if x == 0.0 { 0.0 } else { round2(x) };
     json!({
@@ -2175,12 +2556,26 @@ fn smart_stats(closed: &[Value], positions: &[Value], charges_on: bool) -> Value
         "net": z(realized + unrealized),
         "wins": wins,
         "losses": losses,
-        "total": closed.len(),
+        "total": total,
         "running": positions.len(),
         "charges": z(charges_total),
         "chargesOn": charges_on,
         "winRate": z(win_rate),
     })
+}
+
+/// Smart P&L summary strip (old app `renderSummary`): "Smart Live P&L (gross)" is
+/// `realized + unrealized`, "Smart Realized P&L" is the closed book's net,
+/// "Smart Win Rate" and "Smart Trades (W/L)" come from the same closed trades
+/// (L = total - wins, exactly like the old app) and "Smart Charges" sums every
+/// banked charge. Computed from the FULL closed ledger, not the snapshot page,
+/// so the strip never shrinks as trades age out.
+fn smart_stats(closed: &[Value], positions: &[Value], charges_on: bool) -> Value {
+    let realized = realized_pnl(closed, charges_on);
+    let wins = closed.iter().filter(|c| closed_pnl(c, charges_on) > 0.0).count();
+    let losses = closed.iter().filter(|c| closed_pnl(c, charges_on) < 0.0).count();
+    let charges_total: f64 = closed.iter().map(|c| jf(c, "charges")).sum();
+    smart_stats_values(realized, wins, losses, closed.len(), charges_total, positions, charges_on)
 }
 
 /// Cost locked by open positions (qty x entry, falling back to fill/ltp), plus
@@ -2235,8 +2630,12 @@ fn margin_block_reason(required: f64, budget: f64, locked: f64, running: i64) ->
 /// starting capital + realized P&L. The margin budget is sized against this so
 /// the locked margin of open positions is subtracted exactly once (by the entry
 /// gate / margin bar) instead of twice.
+fn paper_wallet_from_realized(cap: f64, realized: f64) -> f64 {
+    (cap.max(0.0) + realized).max(0.0)
+}
+
 fn paper_wallet_of(cap: f64, closed: &[Value], charges_on: bool) -> f64 {
-    (cap.max(0.0) + realized_pnl(closed, charges_on)).max(0.0)
+    paper_wallet_from_realized(cap, realized_pnl(closed, charges_on))
 }
 
 /// Paper wallet base balance (before realized P&L). The shared-margin
@@ -2254,6 +2653,34 @@ fn paper_base_of(engine_id: &str) -> f64 {
 fn paper_available_of(cap: f64, closed: &[Value], positions: &[Value], charges_on: bool) -> f64 {
     let (locked, _) = locked_margin_of(positions);
     (paper_wallet_of(cap, closed, charges_on) - locked).max(0.0)
+}
+
+/// Paper margin effect of the CLOSED book, settled the way a real broker does:
+/// a realized LOSS reduces the available margin IMMEDIATELY, while positive P&L
+/// made on an EARLIER IST day (profit credited "next day") grows it. Profit made
+/// on the CURRENT day is NOT yet credited - it lands the next day, exactly like a
+/// real broker settling T+1. This is the P&L that the paper margin gate, the
+/// margin bar and the auto-lot sizing read; it is deliberately DIFFERENT from
+/// [`paper_wallet_of`] (which keeps showing realized P&L immediately so the P&L
+/// ledger / stats are unaffected).
+fn paper_pool_pnl(closed: &[Value], charges_on: bool) -> f64 {
+    let day_start = ist_day_start_ms();
+    closed
+        .iter()
+        .map(|c| {
+            let p = closed_pnl(c, charges_on);
+            if p < 0.0 {
+                // A closed loss is felt at once.
+                p
+            } else if ji(c, "closedAt") < day_start {
+                // Yesterday's (or older) profit is credited today.
+                p
+            } else {
+                // Today's profit is credited only next day.
+                0.0
+            }
+        })
+        .sum()
 }
 
 /// Durable state file names, one per independent engine. The real engine's
@@ -2352,6 +2779,13 @@ fn state_path(name: &str) -> PathBuf {
     dir.join(name)
 }
 
+fn closed_archive_name(state_file: &str) -> String {
+    format!(
+        "{}.closed.ndjson",
+        state_file.trim_end_matches(".json")
+    )
+}
+
 /// Atomic JSON write: serialize to a sibling temp file then rename over the
 /// target, so a crash mid-write cannot leave a truncated state file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -2364,6 +2798,455 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(e)
         }
     }
+}
+
+fn closed_row_key(v: &Value) -> String {
+    let id = js(v, "id");
+    if !id.is_empty() {
+        return id;
+    }
+    format!(
+        "{}:{}:{}",
+        js(v, "positionId"),
+        ji(v, "closedAt"),
+        js(v, "reason")
+    )
+}
+
+fn closed_archive_line(v: &Value) -> Option<String> {
+    serde_json::to_string(v).ok()
+}
+
+fn write_closed_archive(path: &Path, rows: &[Value]) -> std::io::Result<()> {
+    let mut out = String::new();
+    for r in rows {
+        if let Some(line) = closed_archive_line(r) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    write_atomic(path, out.as_bytes())
+}
+
+fn append_closed_archive(path: &Path, row: &Value) {
+    let Some(line) = closed_archive_line(row) else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.write_all(b"\n");
+    }
+}
+
+#[derive(Default)]
+struct ClosedStoreInner {
+    rows: Vec<Value>,
+    index: HashMap<String, usize>,
+    agg: ClosedAgg,
+    session_day: i64,
+    session_rows: Vec<Value>,
+    pending_exit_keys: Vec<String>,
+    version: u64,
+}
+
+#[derive(Clone)]
+struct ClosedStore {
+    path: PathBuf,
+    inner: Arc<Mutex<ClosedStoreInner>>,
+}
+
+impl ClosedStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ClosedStoreInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ensure_session(g: &mut ClosedStoreInner, start: i64) {
+        if g.session_day != start {
+            g.session_day = start;
+            g.session_rows = g
+                .rows
+                .iter()
+                .filter(|c| closed_in_session(c, start))
+                .cloned()
+                .collect();
+        }
+    }
+
+    fn rebuild_derived(g: &mut ClosedStoreInner) {
+        g.agg = ClosedAgg::from_rows(&g.rows);
+        let start = ist_day_start_ms();
+        g.session_day = start;
+        g.session_rows = g
+            .rows
+            .iter()
+            .filter(|c| closed_in_session(c, start))
+            .cloned()
+            .collect();
+        g.pending_exit_keys = g
+            .rows
+            .iter()
+            .filter(|c| jb(c, "exitPending"))
+            .map(closed_row_key)
+            .collect();
+    }
+
+    fn open(path: PathBuf) -> Self {
+        let mut rows: Vec<Value> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        if let Ok(s) = std::fs::read_to_string(&path) {
+            for line in s.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let key = closed_row_key(&v);
+                if let Some(&i) = index.get(&key) {
+                    rows[i] = v;
+                } else {
+                    index.insert(key, rows.len());
+                    rows.push(v);
+                }
+            }
+        }
+        let start = ist_day_start_ms();
+        let agg = ClosedAgg::from_rows(&rows);
+        let session_rows = rows
+            .iter()
+            .filter(|c| closed_in_session(c, start))
+            .cloned()
+            .collect();
+        let pending_exit_keys = rows
+            .iter()
+            .filter(|c| jb(c, "exitPending"))
+            .map(closed_row_key)
+            .collect();
+        let inner = ClosedStoreInner {
+            rows,
+            index,
+            agg,
+            session_day: start,
+            session_rows,
+            pending_exit_keys,
+            version: 0,
+        };
+        Self {
+            path,
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    /// Merge legacy rows from the state doc into the archive, trim the doc to
+    /// the recent slice and refresh its cached aggregate. Returns true when the
+    /// doc should be persisted again so the old full ledger is compacted out.
+    fn absorb_doc(&self, doc: &mut RtDoc) -> bool {
+        let incoming = std::mem::take(&mut doc.closed);
+        let before = incoming.len();
+        let mut added = false;
+        let (agg, recent) = {
+            let mut g = self.lock();
+            for row in incoming {
+                let key = closed_row_key(&row);
+                if g.index.contains_key(&key) {
+                    continue;
+                }
+                let idx = g.rows.len();
+                g.index.insert(key, idx);
+                g.rows.push(row);
+                added = true;
+            }
+            if added {
+                Self::rebuild_derived(&mut g);
+                g.version = g.version.wrapping_add(1);
+            }
+            let recent: Vec<Value> = g
+                .rows
+                .iter()
+                .rev()
+                .take(CLOSED_RECENT_CAP)
+                .rev()
+                .cloned()
+                .collect();
+            (g.agg.clone(), recent)
+        };
+        if added {
+            let rows = self.rows();
+            let _ = write_closed_archive(&self.path, &rows);
+        }
+        let changed = added || before != recent.len() || doc.closed_agg != agg;
+        doc.closed = recent;
+        doc.closed_agg = agg;
+        changed
+    }
+
+    fn append(&self, row: &Value) {
+        let key = closed_row_key(row);
+        let start = ist_day_start_ms();
+        let mut g = self.lock();
+        let mut replaced = false;
+        if let Some(&i) = g.index.get(&key) {
+            g.rows[i] = row.clone();
+            replaced = true;
+            g.agg = ClosedAgg::from_rows(&g.rows);
+        } else {
+            let idx = g.rows.len();
+            g.index.insert(key.clone(), idx);
+            g.rows.push(row.clone());
+            g.agg.record(row);
+        }
+        if g.session_day != start {
+            g.session_day = start;
+            g.session_rows = g
+                .rows
+                .iter()
+                .filter(|c| closed_in_session(c, start))
+                .cloned()
+                .collect();
+        } else if replaced {
+            g.session_rows = g
+                .rows
+                .iter()
+                .filter(|c| closed_in_session(c, start))
+                .cloned()
+                .collect();
+        } else if closed_in_session(row, start) {
+            g.session_rows.push(row.clone());
+        }
+        if jb(row, "exitPending") {
+            if !g.pending_exit_keys.iter().any(|k| k == &key) {
+                g.pending_exit_keys.push(key);
+            }
+        } else {
+            g.pending_exit_keys.retain(|k| k != &key);
+        }
+        g.version = g.version.wrapping_add(1);
+        drop(g);
+        append_closed_archive(&self.path, row);
+    }
+
+    fn clear(&self) {
+        {
+            let mut g = self.lock();
+            g.rows.clear();
+            g.index.clear();
+            g.agg = ClosedAgg::default();
+            g.session_day = ist_day_start_ms();
+            g.session_rows.clear();
+            g.pending_exit_keys.clear();
+            g.version = g.version.wrapping_add(1);
+        }
+        let _ = write_closed_archive(&self.path, &[]);
+    }
+
+    fn replace_all(&self, rows: Vec<Value>) {
+        let mut out: Vec<Value> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for row in rows {
+            let key = closed_row_key(&row);
+            if let Some(&i) = index.get(&key) {
+                out[i] = row;
+            } else {
+                index.insert(key, out.len());
+                out.push(row);
+            }
+        }
+        {
+            let mut g = self.lock();
+            g.rows = out.clone();
+            g.index = index;
+            Self::rebuild_derived(&mut g);
+            g.version = g.version.wrapping_add(1);
+        }
+        let _ = write_closed_archive(&self.path, &out);
+    }
+
+    fn rows(&self) -> Vec<Value> {
+        self.lock().rows.clone()
+    }
+
+    /// Borrow the full archived ledger under the store lock without cloning the
+    /// rows, so a cache rebuild can normalise them in place.
+    fn with_rows<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
+        let g = self.lock();
+        f(&g.rows)
+    }
+
+    fn agg(&self) -> ClosedAgg {
+        self.lock().agg.clone()
+    }
+
+    fn count(&self) -> usize {
+        self.lock().agg.count
+    }
+
+    fn version(&self) -> u64 {
+        self.lock().version
+    }
+
+    fn recent_rows(&self, cap: usize) -> Vec<Value> {
+        let g = self.lock();
+        g.rows
+            .iter()
+            .rev()
+            .take(cap)
+            .rev()
+            .cloned()
+            .collect()
+    }
+
+    fn session_count_and_newest(&self, session_start: i64, cap: usize) -> (usize, Vec<Value>) {
+        let mut g = self.lock();
+        Self::ensure_session(&mut g, session_start);
+        let count = g.session_rows.len();
+        let rows = g
+            .session_rows
+            .iter()
+            .rev()
+            .take(cap)
+            .cloned()
+            .collect();
+        (count, rows)
+    }
+
+    fn session_rows_newest_first(&self, session_start: i64) -> Vec<Value> {
+        let mut g = self.lock();
+        Self::ensure_session(&mut g, session_start);
+        g.session_rows.iter().rev().cloned().collect()
+    }
+
+    fn pending_exit_order_ids(&self) -> Vec<String> {
+        let g = self.lock();
+        let mut out = Vec::new();
+        for key in &g.pending_exit_keys {
+            if let Some(&i) = g.index.get(key) {
+                if let Some(c) = g.rows.get(i) {
+                    if jb(c, "exitPending") {
+                        out.extend(
+                            jarr(c, "exitOrderIds")
+                                .into_iter()
+                                .filter_map(|v| v.as_str().map(String::from)),
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn reconcile_pending_exits(
+        &self,
+        map: &HashMap<String, (f64, i64, String)>,
+    ) -> (bool, bool) {
+        let mut g = self.lock();
+        if g.pending_exit_keys.is_empty() {
+            return (false, false);
+        }
+        let keys = g.pending_exit_keys.clone();
+        let mut changed = false;
+        let mut refresh_positions = false;
+        let mut updates: Vec<Value> = Vec::new();
+        for key in keys {
+            let Some(&idx) = g.index.get(&key) else {
+                continue;
+            };
+            let Some(mut c) = g.rows.get(idx).cloned() else {
+                continue;
+            };
+            if !jb(&c, "exitPending") {
+                continue;
+            }
+            let ids = jarr(&c, "exitOrderIds");
+            let mut notional = 0f64;
+            let mut filled = 0i64;
+            let mut terminal = true;
+            for id in &ids {
+                let Some(oid) = id.as_str() else { continue };
+                match map.get(oid) {
+                    Some((avg, f, status)) if *f > 0 => {
+                        notional += avg * (*f as f64);
+                        filled += *f;
+                        if status == "PENDING"
+                            || status == "OPEN"
+                            || status == "TRANSIT"
+                            || status == "PART_TRADED"
+                        {
+                            terminal = false;
+                        }
+                    }
+                    Some((_, _, status))
+                        if !(status == "REJECTED"
+                            || status == "CANCELLED"
+                            || status == "EXPIRED") =>
+                    {
+                        terminal = false;
+                    }
+                    _ => {}
+                }
+            }
+            let mut row_changed = false;
+            if filled > 0 {
+                let exit = round2(notional / filled as f64);
+                let qty = ji(&c, "qty");
+                let entry = jf(&c, "entry");
+                let pnl = if js(&c, "side") == "BUY" {
+                    (exit - entry) * qty as f64
+                } else {
+                    (entry - exit) * qty as f64
+                };
+                c["exit"] = json!(exit);
+                c["pnl"] = json!(round2(pnl));
+                c["exitPending"] = json!(false);
+                row_changed = true;
+            }
+            if terminal {
+                refresh_positions = true;
+            }
+            if terminal && filled <= 0 {
+                c["exitPending"] = json!(false);
+                row_changed = true;
+            }
+            if row_changed {
+                g.rows[idx] = c.clone();
+                updates.push(c);
+                changed = true;
+            }
+        }
+        if changed {
+            Self::rebuild_derived(&mut g);
+            g.version = g.version.wrapping_add(1);
+        }
+        drop(g);
+        for row in updates {
+            append_closed_archive(&self.path, &row);
+        }
+        (changed, refresh_positions)
+    }
+
+    fn last_exit_for_position(&self, id: &str) -> Option<f64> {
+        let g = self.lock();
+        g.rows
+            .iter()
+            .rev()
+            .find(|c| js(c, "positionId") == id)
+            .map(|c| jf(c, "exit"))
+            .filter(|v| *v > 0.0)
+    }
+}
+
+fn sync_closed_doc(d: &mut RtDoc, store: &ClosedStore) {
+    d.closed = store.recent_rows(CLOSED_RECENT_CAP);
+    d.closed_agg = store.agg();
 }
 
 /// Parse a universal template pool file. Accepts both `{ "templates": {...} }`
@@ -2686,6 +3569,8 @@ pub struct RealtimeState {
     /// Stored so `save()` persists each independent engine to its own file.
     state_file: &'static str,
     doc: Arc<Mutex<RtDoc>>,
+    /// Append-only full closed-trade ledger + cached running aggregates.
+    closed_store: ClosedStore,
     /// Fully-rendered snapshot JSON plus the instant it was built, so the 1s UI
     /// poll and every extra tab share ONE build instead of each blocking a tokio
     /// worker for seconds (which starved the feed task and froze every tab).
@@ -2705,6 +3590,19 @@ pub struct RealtimeState {
     /// Last broker fill-reconciliation poll (ms), so the order book is not
     /// fetched every 100ms loop tick.
     last_fills: Arc<AtomicI64>,
+    /// Last stale-feed exit probe (ms). When a position's own quote is frozen
+    /// the exit manager pulls ONE fresh REST LTP at most this often, so a
+    /// stale tick can never book an SL/TP and the frozen leg cannot hammer the
+    /// REST feed every loop pass.
+    last_stale_probe: Arc<AtomicI64>,
+    /// Last held-position REST mark refresh (ms). Dhan's websocket does not
+    /// reliably deliver dynamically-subscribed option legs, so an open
+    /// position's premium can freeze on the WS cache while REST still quotes
+    /// it. Every pass throttles to this interval and batch-pulls a fresh mark
+    /// for every open leg into the quote cache, so the executed-trade LTP /
+    /// PnL (and the SL/TP it is evaluated against) always advances even when
+    /// the WS tick for that leg never lands.
+    last_held_refresh: Arc<AtomicI64>,
     /// Last broker Super-Order poll (ms), kept at 1s like the order book.
     last_super: Arc<AtomicI64>,
     /// Last post-reconnect broker resync (ms), so a websocket that flaps does
@@ -2903,6 +3801,12 @@ pub struct RealtimeState {
     /// or a 2.5s refresh can never change the committed side mid-candle.
     index_trend_candle: Arc<Mutex<HashMap<i64, i64>>>,
     comm_trend_candle: Arc<Mutex<HashMap<i64, i64>>>,
+    /// Premium-chase guard ledger: per option contract `securityId`, the most
+    /// recent entry premium `(entry_at_ms, entry_price)`. Written on every
+    /// successful entry; read by the entry gate only while the operator's
+    /// `premium_chase_guard_on` switch is ON so a re-entry at a worse (higher)
+    /// premium within the window is refused.
+    chase_entry_ref: Arc<Mutex<HashMap<i64, (i64, f64)>>>,
     /// Throttle (ms clock) for the per-instrument trend refresh.
     last_inst_trend: Arc<AtomicI64>,
     /// Per-stock trend following (Paper Trade 1 / Realtime 1): cached
@@ -3865,6 +4769,42 @@ fn heavy_gate() -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
+/// Number of snapshot rebuilds currently queued for (or building on) the heavy
+/// gate. Scan/brain passes yield while this is non-zero so a fair-queued
+/// snapshot rebuild gets the next free permit immediately instead of losing to
+/// continuous scans - the starvation that left paper2's open-position PnL and
+/// marks frozen for 15+ minutes while the engine and feed were healthy.
+static SNAPSHOT_PENDING: AtomicI64 = AtomicI64::new(0);
+
+/// RAII guard for `SNAPSHOT_PENDING`: decrements on normal drop, panic and task
+/// cancellation, so a cancelled snapshot task can never wedge scans paused.
+struct SnapshotPendingGuard;
+impl SnapshotPendingGuard {
+    fn acquire() -> Self {
+        SNAPSHOT_PENDING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for SnapshotPendingGuard {
+    fn drop(&mut self) {
+        SNAPSHOT_PENDING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn snapshot_pending() -> bool {
+    SNAPSHOT_PENDING.load(Ordering::Acquire) > 0
+}
+
+/// Take the shared heavy gate for a scan/brain pass. Returns `None` (skip this
+/// pass, retry next tick) while a snapshot rebuild is waiting, so the snapshot
+/// never starves behind continuous scans on a 2-core box.
+fn try_heavy_gate_for_scan() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if snapshot_pending() {
+        return None;
+    }
+    heavy_gate().try_acquire_owned().ok()
+}
+
 fn engine_registry() -> &'static Mutex<HashMap<&'static str, RealtimeState>> {
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -4298,11 +5238,18 @@ impl RealtimeState {
                 p["pointTrailBrokerOnly"] = json!(false);
             }
         }
+        let closed_store = ClosedStore::open(state_path(&closed_archive_name(state_file)));
+        if closed_store.absorb_doc(&mut doc) {
+            if let Ok(bytes) = serde_json::to_vec(&doc) {
+                let _ = write_atomic(&path, &bytes);
+            }
+        }
         let st = Self {
             dhan,
             paper,
             state_file,
             doc: Arc::new(Mutex::new(doc)),
+            closed_store,
             snap_cache: Arc::new(Mutex::new(None)),
             snap_building: Arc::new(AtomicBool::new(false)),
             template_pool: Arc::new(Mutex::new(BTreeMap::new())),
@@ -4312,6 +5259,8 @@ impl RealtimeState {
             funds: Arc::new(Mutex::new(json!({}))),
             last_funds: Arc::new(AtomicI64::new(0)),
             last_fills: Arc::new(AtomicI64::new(0)),
+            last_stale_probe: Arc::new(AtomicI64::new(0)),
+            last_held_refresh: Arc::new(AtomicI64::new(0)),
             last_super: Arc::new(AtomicI64::new(0)),
             last_reconnect: Arc::new(AtomicI64::new(0)),
             was_conn: Arc::new(AtomicBool::new(false)),
@@ -4370,6 +5319,7 @@ impl RealtimeState {
             comm_trend_last: Arc::new(Mutex::new(HashMap::new())),
             index_trend_candle: Arc::new(Mutex::new(HashMap::new())),
             comm_trend_candle: Arc::new(Mutex::new(HashMap::new())),
+            chase_entry_ref: Arc::new(Mutex::new(HashMap::new())),
             last_inst_trend: Arc::new(AtomicI64::new(0)),
             stock_trend_picks: Arc::new(Mutex::new((0, Value::Null))),
             stock_trend_status: Arc::new(Mutex::new(Value::Null)),
@@ -4596,9 +5546,12 @@ impl RealtimeState {
     /// templates, staging/final lists, open positions and the whole closed
     /// ledger (trade statistics) - not just the derived UI snapshot.
     pub fn export_state(&self) -> Value {
-        self.doc()
-            .and_then(|d| serde_json::to_value(&*d).ok())
-            .unwrap_or(Value::Null)
+        let Some(d) = self.doc() else { return Value::Null };
+        let mut doc = d.clone();
+        drop(d);
+        doc.closed = self.closed_store.rows();
+        doc.closed_agg = ClosedAgg::from_rows(&doc.closed);
+        serde_json::to_value(&doc).unwrap_or(Value::Null)
     }
 
     /// Replace the whole durable engine state from a backup, then persist it to
@@ -4624,7 +5577,10 @@ impl RealtimeState {
         // Paper Trade 2 refuses the stock / NIFTY-trend / BB%b features, even
         // when a backup tries to restore them.
         self.enforce_constraints(&mut parsed.settings);
-        let count = parsed.strategies.len() + parsed.positions.len() + parsed.closed.len();
+        let all_closed = std::mem::take(&mut parsed.closed);
+        let count = parsed.strategies.len() + parsed.positions.len() + all_closed.len();
+        self.closed_store.replace_all(all_closed);
+        sync_closed_doc(&mut parsed, &self.closed_store);
         {
             let mut d = self.doc.lock().map_err(|_| "state lock poisoned".to_string())?;
             *d = parsed;
@@ -4645,10 +5601,13 @@ impl RealtimeState {
     /// full ledger (not the snapshot's 500-row cap) so period windows and the
     /// time-of-day analysis see the entire executed history.
     pub fn stats_input(&self) -> (Vec<Value>, bool) {
-        match self.doc() {
-            Some(d) => (d.closed.clone(), d.armed),
-            None => (Vec::new(), false),
-        }
+        let armed = self.doc().map(|d| d.armed).unwrap_or(false);
+        (self.closed_store.rows(), armed)
+    }
+
+    /// Armed flag for reports.
+    pub fn armed_flag(&self) -> bool {
+        self.doc().map(|d| d.armed).unwrap_or(false)
     }
 
     /// Cheap stable hash of the closed ledger + armed flag, seeded by `seed`, so
@@ -4659,14 +5618,30 @@ impl RealtimeState {
         use std::hash::{Hash, Hasher};
         let mut h = DefaultHasher::new();
         seed.hash(&mut h);
-        if let Some(d) = self.doc() {
-            d.armed.hash(&mut h);
-            d.closed.len().hash(&mut h);
-            for c in &d.closed {
-                c.hash(&mut h);
-            }
-        }
+        self.state_file.hash(&mut h);
+        let armed = self.doc().map(|d| d.armed);
+        armed.hash(&mut h);
+        self.closed_store.version().hash(&mut h);
+        self.closed_store.lock().agg.count.hash(&mut h);
         h.finish()
+    }
+
+    /// Cheap stable key for the normalised stats-ledger memo: unique per tab +
+    /// ledger version, never cloning the archive.
+    pub fn stats_ledger_signature(&self, seed: u64) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        seed.hash(&mut h);
+        self.state_file.hash(&mut h);
+        self.closed_store.version().hash(&mut h);
+        self.closed_store.lock().agg.count.hash(&mut h);
+        h.finish()
+    }
+
+    /// Borrow the archived closed ledger rows under the store lock.
+    pub fn closed_rows_view<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
+        self.closed_store.with_rows(f)
     }
 
     fn ltp_of(&self, sec_id: i64, exch: &str) -> f64 {
@@ -5041,9 +6016,8 @@ impl RealtimeState {
 
     /// Realized paper P&L (sum of every closed paper trade).
     fn paper_realized(&self) -> f64 {
-        self.doc()
-            .map(|d| realized_pnl(&d.closed, d.settings.broker_charges))
-            .unwrap_or(0.0)
+        let charges_on = self.doc().map(|d| d.settings.broker_charges).unwrap_or(true);
+        self.closed_store.agg().realized(charges_on)
     }
 
     /// Paper wallet: base balance + realized P&L - margin locked by the open
@@ -5051,16 +6025,10 @@ impl RealtimeState {
     /// only capital source; no separate "Capital Rs" setting). Derived (never
     /// stored) so it can never drift.
     fn paper_available(&self) -> f64 {
-        self.doc()
-            .map(|d| {
-                paper_available_of(
-                    paper_base_of(self.engine_id()),
-                    &d.closed,
-                    &d.positions,
-                    d.settings.broker_charges,
-                )
-            })
-            .unwrap_or(0.0)
+        let Some(d) = self.doc() else { return 0.0 };
+        let realized = self.closed_store.agg().realized(d.settings.broker_charges);
+        let (locked, _) = locked_margin_of(&d.positions);
+        (paper_wallet_from_realized(paper_base_of(self.engine_id()), realized) - locked).max(0.0)
     }
 
     /// Real Dhan funds available (falls back to None when unknown/zero).
@@ -5075,13 +6043,24 @@ impl RealtimeState {
             .filter(|v| *v > 0.0)
     }
 
-    /// AI Smart margin budget for THIS tab = its shared-margin allotment (see
-    /// [`crate::shared_margin`]). The shared allotment is the ONLY margin source
-    /// now: the old per-tab "Margin Rs / Margin to use % / Dynamic margin"
-    /// settings are gone. Checkbox OFF (or an empty family pool, e.g. an empty
-    /// real Dhan account) resolves to Rs 0, so the tab cannot enter a trade.
-    fn margin_budget(&self) -> f64 {
-        crate::shared_margin::cap_for(self.engine_id()).unwrap_or(0.0)
+    /// Settlement-aware margin budget for the margin gate / bar / auto-lot sizing.
+    /// The shared allotment (see [`crate::shared_margin`]) is the ONLY margin
+    /// source. PAPER: allotment plus the broker-style settlement effect of the
+    /// closed book (a loss burns the budget immediately, an earlier-day profit is
+    /// credited, today's profit waits for T+1 - see [`paper_pool_pnl`]). LIVE: the
+    /// broker already settles funds, so the allotment is the whole budget.
+    fn margin_budget_settled(&self) -> f64 {
+        let cap = crate::shared_margin::cap_for(self.engine_id()).unwrap_or(0.0);
+        if !self.paper {
+            return cap;
+        }
+        match self.doc() {
+            Some(d) => {
+                let agg = self.closed_store.agg();
+                (cap + paper_pool_pnl_from_agg(&agg, d.settings.broker_charges, ist_day_start_ms())).max(0.0)
+            }
+            None => cap,
+        }
     }
 
     /// Total cost locked by open engine positions (qty x entry), plus the count.
@@ -5095,7 +6074,7 @@ impl RealtimeState {
     /// trades. Used by the "skip when margin unavailable" guard and by the live
     /// entry gate, so both make the identical, deterministic decision.
     fn margin_block_for_qty(&self, qty: i64, ltp: f64) -> Option<String> {
-        let budget = self.margin_budget();
+        let budget = self.margin_budget_settled();
         // The shared allotment is the only margin source, so a Rs 0 budget means
         // "this tab is not allotted any margin" (checkbox OFF, or the family
         // pool is empty). Every entry is blocked - never silently allowed the
@@ -5157,11 +6136,8 @@ impl RealtimeState {
         let Some(d) = self.doc() else { return 0.0 };
         let charges_on = !self.paper || d.settings.broker_charges;
         let start = ist_day_start_ms();
-        d.closed
-            .iter()
-            .filter(|c| ji(c, "closedAt") >= start)
-            .map(|c| closed_pnl(c, charges_on))
-            .sum()
+        let agg = self.closed_store.agg();
+        realized_net_since_day(&agg, charges_on, start)
     }
 
     /// Total rupees currently at risk across open positions: the distance from
@@ -5177,7 +6153,7 @@ impl RealtimeState {
                 continue;
             }
             let entry = jf(p, "fillPrice").max(jf(p, "entry"));
-            let ltp = self.mark_price(ji(p, "securityId"), &js(p, "exchangeSegment"));
+            let ltp = self.mark_price_mode(ji(p, "securityId"), &js(p, "exchangeSegment"), d.settings.strict_real_on);
             let mark = if ltp > 0.0 { ltp } else { entry };
             let sl = {
                 let overall = jf(p, "overallSl");
@@ -5257,7 +6233,7 @@ impl RealtimeState {
         }
         // Margin still caps the size: cash can never be exceeded just because the
         // risk budget would allow more contracts.
-        let budget = self.margin_budget();
+        let budget = self.margin_budget_settled();
         let margin_cap_qty = if ltp > 0.0 && budget > 0.0 {
             (budget / ltp).floor() as i64
         } else {
@@ -5512,7 +6488,7 @@ impl RealtimeState {
             "enabledStrategies": strategies,
             "selected": d.selected.values().filter(|v| **v).count(),
             "openPositions": d.positions.len(),
-            "closedTrades": d.closed.len(),
+            "closedTrades": self.closed_store.count(),
             "lastSquareOffDay": d.last_square_off_day,
         });
         Some((d.engine_on, d.armed, doc))
@@ -5769,12 +6745,18 @@ impl RealtimeState {
     /// Trades already taken for a strategy: open positions plus closed trades.
     /// The "Trades per strategy / Max trades" cap is counted against this.
     fn trades_done(&self, strategy_id: &str) -> i64 {
-        self.doc()
-            .map(|d| {
-                d.positions.iter().filter(|p| js(p, "strategyId") == strategy_id).count()
-                    + d.closed.iter().filter(|c| js(c, "strategyId") == strategy_id).count()
-            })
-            .unwrap_or(0) as i64
+        let open = self
+            .doc()
+            .map(|d| d.positions.iter().filter(|p| js(p, "strategyId") == strategy_id).count())
+            .unwrap_or(0);
+        let closed = self
+            .closed_store
+            .agg()
+            .strategies
+            .get(strategy_id)
+            .map(|s| s.trades)
+            .unwrap_or(0);
+        (open + closed) as i64
     }
 
     /// True when a running position already holds this exact option contract
@@ -6053,7 +7035,7 @@ impl RealtimeState {
             && !strat.movers_leg
             && !strat.liquid_leg
         {
-            self.refresh_nifty_sideways(s, &nifty_timeframe(s));
+            self.refresh_nifty_sideways(s, &trend_timeframe(s));
             if self.nifty_sideways.load(Ordering::Relaxed) {
                 return Some("reversal detector: NIFTY market is range-bound".into());
             }
@@ -6143,10 +7125,8 @@ impl RealtimeState {
     /// cloned settings/positions plus the caller-resolved available funds so a
     /// caller holding the doc lock never re-locks it (the paper wallet is derived
     /// from the very same doc snapshot).
-    fn margin_info_from(&self, positions: &[Value], available: f64) -> Value {
+    fn margin_info_from(&self, positions: &[Value], available: f64, budget: f64) -> Value {
         let balance = available.max(0.0);
-        // Budget = this tab's shared allotment (the only margin source).
-        let budget = self.margin_budget();
         let cap = crate::shared_margin::cap_for(self.engine_id());
         let (locked, count) = locked_margin_of(positions);
         json!({
@@ -6497,7 +7477,7 @@ impl RealtimeState {
                         // entry scan reads those settings. Shares the heavy gate so
                         // it can never compute at the same time as a scan/rebuild on
                         // this 2-core box; skipped passes simply retry next tick.
-                        if let Ok(_brain_permit) = heavy_gate().try_acquire_owned() {
+                        if let Some(_brain_permit) = try_heavy_gate_for_scan() {
                             self.brain_tick().await;
                         }
                         // "Engine Scan" throttle. Three cases:
@@ -6520,7 +7500,7 @@ impl RealtimeState {
                             // worker at once (which starves the feed reader and
                             // HTTP, freezing the tabs). No permit => skip this
                             // pass and retry on the next tick; nothing queues.
-                            if let Ok(_scan_permit) = heavy_gate().try_acquire_owned() {
+                            if let Some(_scan_permit) = try_heavy_gate_for_scan() {
                                 self.scan_signals().await;
                                 last_scan = now_ms();
                                 if scan_bc {
@@ -6594,14 +7574,18 @@ impl RealtimeState {
                     // added scheduler churn that delayed the shared scan/HTTP.
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-                // Exits (SL / TP / trail) are managed only while the live feed is
-                // streaming, so a stale mark can never book a fake fill. They stay
-                // active even when the master switch is OFF as long as a position
-                // is open: OFF stops NEW entries, never the protection of an
-                // already-running trade.
-                if self.dhan.feed_live()
-                    && (engine_on
-                        || self.doc().map(|d| !d.positions.is_empty()).unwrap_or(false))
+                // Exits (SL / TP / trail) are managed while the engine is armed OR
+                // a position is open. It must NOT gate purely on `feed_live()`: if
+                // the websocket stalls or a leg's own tick never lands, gating the
+                // whole exit manager on a live WS socket would freeze every open
+                // trade's mark/PnL AND its protection. `manage_positions` refreshes
+                // each open leg's mark from REST (throttled) and its own stale-feed
+                // guard skips any tick it cannot confirm on a fresh price, so the
+                // exit manager is always safe to run while the broker REST session
+                // is connected - even when the WS feed itself is down.
+                let has_open = self.doc().map(|d| !d.positions.is_empty()).unwrap_or(false);
+                if (self.dhan.feed_live() || self.dhan.is_connected().await)
+                    && (engine_on || has_open)
                 {
                     self.manage_positions().await;
                 }
@@ -8206,7 +9190,7 @@ impl RealtimeState {
                 // use their own per-instrument trend instead.
                 let nifty_on = nifty_dir_feature_on(&s)
                     || (s.strict_trend_lock && !self.indices_commodities_only());
-                (nifty_on, nifty_timeframe(&s), s.nifty_trend_conf_inds.clone(), s.nifty_trend_slope_len, s.nifty_trend_color, s)
+                (nifty_on, trend_timeframe(&s), s.nifty_trend_conf_inds.clone(), s.nifty_trend_slope_len, s.nifty_trend_color, s)
             })
             .unwrap_or((false, "5min".into(), Vec::new(), 5, false, Settings::default()));
         self.last_trend.store(now, Ordering::Relaxed);
@@ -8285,7 +9269,7 @@ impl RealtimeState {
                 // use their own per-instrument trend instead.
                 let nifty_on = nifty_dir_feature_on(&s)
                     || (s.strict_trend_lock && !self.indices_commodities_only());
-                (nifty_on, nifty_timeframe(&s), s.nifty_trend_conf_inds.clone(), s.nifty_trend_slope_len, s.nifty_trend_color, s)
+                (nifty_on, trend_timeframe(&s), s.nifty_trend_conf_inds.clone(), s.nifty_trend_slope_len, s.nifty_trend_color, s)
             })
             .unwrap_or((false, "5min".into(), Vec::new(), 5, false, Settings::default()));
         if !enabled {
@@ -8320,8 +9304,11 @@ impl RealtimeState {
             return (0, Vec::new(), false, 0);
         }
         // Candle-close read: judge the last CLOSED bar (offset 1), never the
-        // forming bar, so the trend only changes once per closed candle.
-        let closed_time = c[c.len() - 2].time;
+        // forming bar, so the trend only changes once per closed candle. When the
+        // strict forming-candle switch is ON the offset flips to 0 and the read
+        // follows the live forming bar instead.
+        let offset = trend_bar_offset(s);
+        let closed_time = c[c.len() - 1 - offset].time;
         // Strict sideways detector (the "No trade on sideways trend" switch).
         // When the switch is ON, a range-bound instrument reports SIDEWAYS and
         // direction 0 so it is never armed on any trend side - this is the
@@ -8333,12 +9320,12 @@ impl RealtimeState {
                 }
             }
         }
-        let (_, _, net, votes) = nifty_indicator_read(&c, conf, 5, false, 1, s);
+        let (_, _, net, votes) = nifty_indicator_read(&c, conf, 5, false, offset, s);
         // Knife-edge guard: a razor-thin EMA9/EMA21 read (below TREND_MIN_GAP_PCT)
         // is reported neutral, so the candle-latched trend keeps its prior side
         // instead of flip-flopping on tick noise. Fresh reads then stay NEUTRAL
         // (blocked by the strict lock) until the trend separation is real.
-        let net = trend_knife_edge(net, &c, 1, s);
+        let net = trend_knife_edge(net, &c, offset, s);
         (net.signum(), votes, false, closed_time)
     }
 
@@ -8398,10 +9385,10 @@ impl RealtimeState {
         if c.len() < 35 {
             return Err(format!("only {} {tf} candles - not enough to confirm trend", c.len()));
         }
-        let (_, _, net, _) = nifty_indicator_read(&c, conf, 5, false, 1, s);
+        let (_, _, net, _) = nifty_indicator_read(&c, conf, 5, false, trend_bar_offset(s), s);
         // Knife-edge guard on the entry-gate read: a razor-thin EMA9/EMA21 gap is
         // neutral, so strict_trend_side_ok blocks the churny knife-edge entry.
-        let net = trend_knife_edge(net, &c, 1, s);
+        let net = trend_knife_edge(net, &c, trend_bar_offset(s), s);
         Ok(net.signum())
     }
 
@@ -8499,6 +9486,90 @@ impl RealtimeState {
         Ok(())
     }
 
+    /// Premium-chase entry guard (STRICT, inert unless `premium_chase_guard_on`).
+    /// Compares the entry fill premium against the LAST entry premium this engine
+    /// booked on the SAME option contract. When the new premium is HIGHER (the
+    /// move ran away - buying the extended top) and the previous entry is inside
+    /// the `premium_chase_window_mins` window, the entry is refused so a repeat
+    /// is never chased at a worse price. When the switch is OFF this is a no-op
+    /// (the ledger is simply not consulted). A first entry on the contract, an
+    /// equal/cheaper premium, or an expired window all pass.
+    fn premium_chase_block(&self, sec_id: i64, entry_px: f64, s: &Settings) -> Result<(), String> {
+        if !s.premium_chase_guard_on || entry_px <= 0.0 {
+            return Ok(());
+        }
+        let prev = self
+            .chase_entry_ref
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&sec_id).copied());
+        let Some((prev_at, prev_px)) = prev else {
+            return Ok(());
+        };
+        if prev_px <= 0.0 {
+            return Ok(());
+        }
+        if s.premium_chase_window_mins > 0 {
+            let age_ms = now_ms() - prev_at;
+            let window_ms = s.premium_chase_window_mins.saturating_mul(60_000);
+            if age_ms > window_ms {
+                return Ok(());
+            }
+        }
+        let tick = crate::scrip::tick_size_for(sec_id);
+        if entry_px > prev_px + tick * 0.5 {
+            return Err(format!(
+                "premium-chase guard: entry {entry_px:.2} > last entry {prev_px:.2} on this contract within {}min - not chasing",
+                s.premium_chase_window_mins
+            ));
+        }
+        Ok(())
+    }
+
+    /// Remember the premium just booked on an option contract so the premium-
+    /// chase guard can compare a later re-entry against it. Always recorded on a
+    /// successful entry (cheap, no-op cost) so switching the guard ON later has
+    /// an accurate reference; the gate only READS it while the switch is ON.
+    fn record_chase_entry(&self, sec_id: i64, entry_px: f64) {
+        if entry_px <= 0.0 {
+            return;
+        }
+        if let Ok(mut g) = self.chase_entry_ref.lock() {
+            g.insert(sec_id, (now_ms(), entry_px));
+        }
+    }
+
+    /// Anti-chase FIRST-entry guard (STRICT, inert unless `anti_chase_on`).
+    /// Unlike `premium_chase_block` (which compares against a PREVIOUS entry on
+    /// the same contract), this reads the RESOLVED OPTION leg's own live day
+    /// change % and refuses a NEW entry when the premium is ALREADY extended
+    /// past `anti_chase_max_pct`. The EMA9 extension guard only reads the
+    /// UNDERLYING, so an underlying sitting inside its band can still ship a
+    /// CE/PE premium already +40..100% - buying that chases the extended top.
+    /// When the switch is OFF or the cap is 0 this is a no-op (legacy
+    /// behaviour). A non-BUY leg is exempt (the engine buys options).
+    fn anti_chase_block(
+        &self,
+        sec_id: i64,
+        exch: &str,
+        is_buy: bool,
+        s: &Settings,
+    ) -> Result<(), String> {
+        if !s.anti_chase_on || s.anti_chase_max_pct <= 0.0 {
+            return Ok(());
+        }
+        let (_, pct) = self.quote_change(sec_id, exch);
+        // "Extended" = the leg already ran in the entry's favour today.
+        let extended = if is_buy { pct } else { -pct };
+        if extended > s.anti_chase_max_pct {
+            return Err(format!(
+                "anti-chase guard: option premium already {:+.1}% today (cap {:.1}%) - not chasing the extended top",
+                pct, s.anti_chase_max_pct
+            ));
+        }
+        Ok(())
+    }
+
     /// The side the candle-latched trend scan currently holds for `sid`, read
     /// from the same picks payload the scanner armed from (`+1` CE / `-1` PE /
     /// `0` not held). The pre-order gate uses this to tell a genuine opposite
@@ -8526,6 +9597,67 @@ impl RealtimeState {
                 }
             })
             .unwrap_or(0)
+    }
+
+    /// Strict "one-time flip confirm" latch decision (see [`FlipLatch`]).
+    ///
+    /// It reads ONLY the continuously maintained direction - the NIFTY tick side
+    /// and the per-stock / index / commodity committed pick that the refresh
+    /// loops keep up to date (honouring the forming/closed switch). It never
+    /// re-reads candles, so a leg is confirmed once when the trend flips into its
+    /// favour and then executes on condition without a fresh confirmation. A flip
+    /// to neutral / the opposite side drops the pick, so [`FlipLatch::Block`]
+    /// stops every new old-side entry immediately. Running trades are untouched.
+    fn flip_latch_decision(&self, strat: &Strategy, s: &Settings, want: i64) -> FlipLatch {
+        if want == 0 {
+            return FlipLatch::Inert;
+        }
+        if self.indices_commodities_only() {
+            let Some(u) = underlying_strategy(strat) else {
+                let armed = (self.allows_indices() && s.index_trend_on)
+                    || (self.allows_commodities() && s.comm_trend_on);
+                return if armed {
+                    FlipLatch::Block("underlying not resolved - flip-latch cannot confirm".into())
+                } else {
+                    FlipLatch::Inert
+                };
+            };
+            let sid = u.security_id;
+            if self.nifty_index_owned(s) && s.movers_indices.contains(&sid) {
+                return match self.nifty_index_side(s) {
+                    Some(bull) if (if bull { 1 } else { -1 }) == want.signum() => FlipLatch::Ok,
+                    _ => FlipLatch::Block("NIFTY flip-latch side no longer in favour".into()),
+                };
+            }
+            if self.allows_indices() && s.index_trend_on && s.movers_indices.contains(&sid) {
+                let d = self.committed_pick_dir(&self.index_trend_picks, sid);
+                return if d == want {
+                    FlipLatch::Ok
+                } else {
+                    FlipLatch::Block("index flip-latch trend not in favour".into())
+                };
+            }
+            if self.allows_commodities() && s.comm_trend_on && s.commodity_list.contains(&sid) {
+                let d = self.committed_pick_dir(&self.comm_trend_picks, sid);
+                return if d == want {
+                    FlipLatch::Ok
+                } else {
+                    FlipLatch::Block("commodity flip-latch trend not in favour".into())
+                };
+            }
+            return FlipLatch::Inert;
+        }
+        if (nifty_dir_feature_on(s) || s.stock_trend_on) && strat_category(strat) == StratCat::Fno {
+            let sid = underlying_strategy(strat)
+                .map(|u| u.security_id)
+                .unwrap_or(strat.security_id);
+            return if self.stock_leg_trend_ok(s, sid, want > 0) {
+                FlipLatch::Ok
+            } else {
+                FlipLatch::Block("stock flip-latch trend not in favour for this leg".into())
+            };
+        }
+        FlipLatch::Inert
     }
 
     /// Final pre-order trend confirmation. The scan arms a side from a cached
@@ -8614,8 +9746,26 @@ impl RealtimeState {
         if !self.dhan.feed_live() {
             return Err("live feed not streaming - trend cannot be confirmed".into());
         }
-        let tf = nifty_timeframe(s);
+        let tf = trend_timeframe(s);
         let checked_at = now_ms();
+        // Strict "one-time flip confirm" latch: trust the continuously maintained
+        // side and skip the per-entry live re-read. When no trend owns this leg the
+        // latch is inert and the normal confirmation below still runs.
+        if s.trend_flip_latch {
+            match self.flip_latch_decision(strat, s, want) {
+                FlipLatch::Ok => {
+                    return Ok(Some(json!({
+                        "source": "flip-latch",
+                        "side": want,
+                        "checkedAt": checked_at,
+                    })));
+                }
+                FlipLatch::Block(reason) => {
+                    return Err(format!("trend not in favour (flip-latch) - {reason}"));
+                }
+                FlipLatch::Inert => {}
+            }
+        }
         if self.indices_commodities_only() {
             // The scan hands `open_entry` the RESOLVED option contract, so the
             // trend must be read on its UNDERLYING (index / near-month future),
@@ -9041,7 +10191,7 @@ impl RealtimeState {
         if let Ok(mut g) = self.stock_trend_candle.lock() {
             g.retain(|id, _| ids.contains(id));
         }
-        let tf = nifty_timeframe(&s);
+        let tf = trend_timeframe(&s);
         let conf = stock_trend_conf_inds(&s);
         let mut rows: Vec<Value> = Vec::new();
         let mut status: Vec<Value> = Vec::new();
@@ -9105,7 +10255,7 @@ impl RealtimeState {
         if !s.index_trend_on && !s.comm_trend_on {
             return;
         }
-        let tf = nifty_timeframe(&s);
+        let tf = trend_timeframe(&s);
         let mut index_rows: Vec<Value> = Vec::new();
         let mut index_status: Vec<Value> = Vec::new();
         // Opt-in exit-on-trend-flip: (underlying name, COMMITTED side) collected
@@ -9527,9 +10677,11 @@ impl RealtimeState {
             return None;
         }
         // Last CLOSED candle: the forming bar is the last element, so offset 1 is
-        // the bar whose close the trend is allowed to act on.
-        let closed_time = c[c.len() - 2].time;
-        let (bull, bear, net, votes) = nifty_indicator_read(&c, conf, slope_len, color, 1, s);
+        // the bar whose close the trend is allowed to act on. The strict
+        // forming-candle switch flips this to offset 0 (live forming bar).
+        let offset = trend_bar_offset(s);
+        let closed_time = c[c.len() - 1 - offset].time;
+        let (bull, bear, net, votes) = nifty_indicator_read(&c, conf, slope_len, color, offset, s);
         Some((bull, bear, net, votes, closed_time))
     }
 
@@ -10866,7 +12018,7 @@ impl RealtimeState {
         // 5 min are checked and EITHER one sideways blocks (matching
         // `instrument_trend`). Reading a different tf here would let a 5 min range
         // show SIDEWAYS yet still trade off a trending 1 min.
-        let engine_tf_s = nifty_timeframe(s);
+        let engine_tf_s = trend_timeframe(s);
         let tfs: Vec<&str> = if engine_tf_s.eq_ignore_ascii_case("both") {
             vec!["1min", "5min"]
         } else {
@@ -11383,15 +12535,10 @@ impl RealtimeState {
                 d.strategy_time_ok(),
             )
         };
-        let now_secs = crate::market::now_secs();
-        // Hard market-closed gate: outside the NSE cash/F&O session only the MCX
-        // commodity session (till 23:00) is live. If both are shut there is
-        // nothing to trade at all, so skip the whole pass.
-        if !nse_session_open(now_secs) && !mcx_session_open(now_secs) {
-            self.note_blocker("warn", "market-closed", "", "market closed (NSE 09:15-15:30, MCX till 23:00) - no entries this pass");
-            self.log_throttled("session-closed", 60_000, "info", "market closed (NSE 09:15-15:30, MCX till 23:00) - no entries this pass");
-            return;
-        }
+        // No hard market-closed pass gate: entry timing is governed only by
+        // the operator's Trade-times settings (per-instrument below), so
+        // commodities (and any other tab) can trade whenever the operator
+        // allows it, even after the 23:00 MCX session close.
         self.clear_blocker_codes(&["market-closed"]);
         // F&O-stock expiry-day guard: on a stock expiry day, block new
         // F&O-stock entries either for the WHOLE day ("No trade on expiry day")
@@ -11427,7 +12574,12 @@ impl RealtimeState {
         // is on (old AST `activeStrategies()` parity - AI picks keep updating
         // every scan instead of only at Fetch time).
         let ai_picks: std::collections::BTreeSet<String> =
-            if settings0.ai_pick { self.doc().map(|d| ai_pick_ids(&d).into_iter().collect()).unwrap_or_default() } else { Default::default() };
+            if settings0.ai_pick {
+                let agg = self.closed_store.agg();
+                self.doc().map(|d| ai_pick_ids(&d, &agg).into_iter().collect()).unwrap_or_default()
+            } else {
+                Default::default()
+            };
         let call_manual = settings0.call_manual;
         // Run mode (old AST run-mode section): Indicator-filters mode runs
         // ONLY the scanner-universe synthetic strategies - their entry rule is
@@ -11535,15 +12687,16 @@ impl RealtimeState {
             if !in_run(&strat) || strat.security_id <= 0 || (strat.conditions.is_empty() && !strat.synthetic) {
                 continue;
             }
-            // Hard market-closed gate per instrument: NSE cash/F&O only in
-            // 09:15-15:30, MCX commodities till 23:00. A closed market never
-            // places a trade, even if an outer pass slipped through.
-            if !strat_session_open(strat_category(&strat), operator_time_ok, now_secs) {
+            // Operator Trade-times window: commodities bypass it (they used
+            // to follow the MCX 09:00-23:00 session only); everything else is
+            // allowed solely inside the operator's own start/no-trade/sessions
+            // window. No exchange clock gate is applied any more.
+            if !strat_entry_allowed(strat_category(&strat), operator_time_ok) {
                 self.note_blocker(
                     "info",
                     "session",
                     &strat.name,
-                    &format!("{} - outside its trade window (session / start-after / no-trade-after)", strat.name),
+                    &format!("{} - outside its trade window (start-after / no-trade-after / sessions)", strat.name),
                 );
                 continue;
             }
@@ -11835,7 +12988,14 @@ impl RealtimeState {
                             &format!("gate:{}", strat.id),
                             60_000,
                             "info",
-                            &format!("scan gate fail {}: cond={cond_ok} filter={fg} overallDir={} arrow=[{arrow_on}/{arrow_pass}] gate=[{gate_expl}] keys={keys:?} failed={failed:?}", strat.name, settings.overall_dir),
+                            &format!(
+                                "scan gate fail {}: cond={cond_ok} filter={fg} overallDir={} arrow=[{arrow_on}/{arrow_pass}] gate=[{gate_expl}] keys={} failed={} ({})",
+                                strat.name,
+                                settings.overall_dir,
+                                keys.len(),
+                                failed.len(),
+                                failed.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                            ),
                         );
                     } else {
                         self.note_blocker(
@@ -12778,6 +13938,113 @@ impl RealtimeState {
     /// illiquid commodity/option strike's normal no-trade gap does not flap.
     const EXIT_FEED_STALE_MS: i64 = 15_000;
 
+    /// Batch-refresh the mark for every open position leg from REST, throttled
+    /// and coalesced. The websocket is primary, but Dhan does not reliably
+    /// deliver a dynamically-subscribed option leg (a mid-session option sub
+    /// can land silently and the leg's premium then never ticks). When that
+    /// happens the position's LTP/PnL freezes on the WS cache while REST still
+    /// quotes it live, so the displayed PnL stalls and the SL/TP is evaluated
+    /// against a stale price. This pulls one fresh LTP per open leg (batched per
+    /// segment, throttled to once per second) and writes it into the same cache
+    /// `ltp_of` / `mark_price_mode` read - so executed-trade LTP, PnL and every
+    /// exit trigger advance together even if the WS tick for that leg never
+    /// lands. It also re-registers each open contract in the live subscription
+    /// set, so a leg whose WS sub does work keeps updating tick-native between
+    /// these refreshes.
+    async fn refresh_open_leg_marks(&self) {
+        if !self.dhan.is_connected().await {
+            return;
+        }
+        let now = now_ms();
+        // A second's throttle keeps a large book from hammering the shared Dhan
+        // data budget (the same gate the scanner, entry and chart share).
+        if now.saturating_sub(self.last_held_refresh.load(Ordering::Relaxed)) < 1_000 {
+            return;
+        }
+        let legs: Vec<(i64, String)> = {
+            let Some(d) = self.doc() else { return };
+            d.positions
+                .iter()
+                .filter(|p| !js(p, "status").eq_ignore_ascii_case("closing"))
+                .filter_map(|p| {
+                    let sid = ji(p, "securityId");
+                    let exch = js(p, "exchangeSegment");
+                    if sid > 0 && !exch.is_empty() {
+                        Some((sid, exch))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if legs.is_empty() {
+            return;
+        }
+        // Make sure each held contract is actually subscribed to the live feed
+        // (deduped; free once it is), so a leg whose WS sub does land keeps
+        // ticking between REST refreshes.
+        self.dhan.watch_options_now(&legs);
+        // Record these as the highest-priority replay set so a ride-through feed
+        // reconnect always re-subscribes the open trade's own contract instead
+        // of FIFO-dropping it out of the bounded initial set.
+        self.dhan.set_held_legs(&legs);
+        // Respect the shared data gate: if Dhan is rate-limited/holding, skip
+        // the REST pull entirely (the WS cache is then used as-is) instead of
+        // re-arming the penalty.
+        if self.dhan.rate_limited() {
+            return;
+        }
+        // Never await the REST pull inline on the guardian path: the guardian
+        // evaluates SL/TP for every open position right after this call, so a
+        // slow quote answer (bounded await up to 2.5s) delayed every stop check
+        // and the trade could gap well past its stop before the exit ran. The
+        // fetch now runs OFF the guardian in its own task and only warms the
+        // quote cache; the next guardian pass reads the fresher mark. The 1s
+        // throttle + shared `try_rest` slot keep it at most one pull in flight.
+        if !self.dhan.market.try_rest(Duration::from_millis(400)) {
+            return;
+        }
+        self.last_held_refresh.store(now, Ordering::Relaxed);
+        let dhan = self.dhan.clone();
+        tokio::spawn(async move {
+            let fetched = tokio::time::timeout(
+                Duration::from_millis(2_500),
+                dhan.fetch_rest_quotes(&legs),
+            )
+            .await;
+            let Some(real) = fetched.ok().flatten() else {
+                dhan.market.rest_finished();
+                return;
+            };
+            for (key, v) in real {
+                let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                if ltp <= 0.0 {
+                    continue;
+                }
+                // Preserve the previously-known close/change if REST dropped
+                // them, so a mark refresh never blanks the premium change sign.
+                let mut v = v;
+                if v.get("close").and_then(|c| c.as_f64()).unwrap_or(0.0) <= 0.0 {
+                    let existing_close = dhan
+                        .market
+                        .quotes
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(&key).and_then(|e| e.get("close")).and_then(|c| c.as_f64()))
+                        .unwrap_or(0.0);
+                    if existing_close > 0.0 {
+                        let change = ltp - existing_close;
+                        v["close"] = json!((existing_close * 100.0).round() / 100.0);
+                        v["change"] = json!((change * 100.0).round() / 100.0);
+                        v["change_pct"] = json!((change / existing_close * 10000.0).round() / 100.0);
+                    }
+                }
+                dhan.market.set_quote(key, v);
+            }
+            dhan.market.rest_finished();
+        });
+    }
+
     async fn manage_positions(&self) {
         let ids: Vec<String> = {
             let Some(d) = self.doc() else { return };
@@ -12787,11 +14054,19 @@ impl RealtimeState {
                 .map(|p| js(p, "id"))
                 .collect()
         };
+        // Refresh the mark for every open leg from REST, throttled. Dhan's
+        // websocket does not reliably stream a dynamically-subscribed option
+        // leg, so an open position's premium can freeze on the WS cache while
+        // REST keeps quoting it live. Without this, the executed-trade LTP/PnL
+        // stalls and the SL/TP is evaluated against a stale price. We also keep
+        // each open contract in the live subscription set so a leg whose WS sub
+        // did land keeps updating tick-native between REST refreshes.
+        self.refresh_open_leg_marks().await;
         for id in ids {
             let (
                 side,
                 entry,
-                ltp,
+                mut ltp,
                 pos_sl,
                 overall_sl,
                 tp,
@@ -12803,6 +14078,7 @@ impl RealtimeState {
                 ai_trail_on,
                 point_trail_on,
                 mut net_peak,
+                net_tp_target,
                 qty,
                 instrument,
                 trading_symbol,
@@ -12814,10 +14090,13 @@ impl RealtimeState {
                 net_tp_on,
                 net_tp_min,
                 net_tp_giveback_pct,
+                net_tp_charges_on,
+                net_tp_from_sl,
                 slip_bps,
                 spread,
                 net_deduct_charges,
                 breakeven_done,
+                breakeven_sl_live,
                 partial_done,
                 opened_at,
                 pos_sl_raw,
@@ -12847,7 +14126,7 @@ impl RealtimeState {
                 (
                     js(p, "side"),
                     jf(p, "fillPrice").max(jf(p, "entry")),
-                    self.mark_price(ji(p, "securityId"), &js(p, "exchangeSegment")),
+                    self.mark_price_mode(ji(p, "securityId"), &js(p, "exchangeSegment"), d.settings.strict_real_on),
                     jf(p, "sl"),
                     jf(p, "overallSl"),
                     jf(p, "tp"),
@@ -12859,6 +14138,7 @@ impl RealtimeState {
                     d.settings.ai_trail_tp,
                     d.settings.manual_point_trail_sl,
                     jf(p, "netPeak"),
+                    jf(p, "netTpTarget"),
                     jf(p, "filledQty").max(jf(p, "qty")),
                     js(p, "instrument"),
                     js(p, "tradingSymbol"),
@@ -12870,6 +14150,8 @@ impl RealtimeState {
                     d.settings.net_tp_on,
                     d.settings.net_tp_min,
                     d.settings.net_tp_giveback_pct,
+                    d.settings.net_tp_charges_on,
+                    d.settings.net_tp_from_sl,
                     d.settings.paper_slippage_bps,
                     PaperSpread::from(&d.settings),
                     // Broker-charges toggle is authoritative on every engine,
@@ -12877,6 +14159,7 @@ impl RealtimeState {
                     // no hidden deduction, ON deducts the round-trip charges.
                     d.settings.broker_charges,
                     jb(p, "breakevenDone"),
+                    jf(p, "breakevenSl"),
                     jb(p, "partialDone"),
                     ji(p, "openedAt"),
                     jf(p, "overallSl").max(jf(p, "sl")),
@@ -12979,6 +14262,32 @@ impl RealtimeState {
             if ltp <= 0.0 {
                 continue;
             }
+            // --- Stale-feed exit guard -----------------------------------
+            // A position's own quote can freeze (a liquid leg mid-gap, or an
+            // illiquid leg with no fresh trade) even while the global feed is
+            // "live". Evaluating SL/TP against that frozen price is exactly how
+            // a stale/spike tick books a real loss at a price the broker has
+            // already moved away from. When stale, pull ONE fresh REST LTP
+            // (throttled to at most once a second) and evaluate the exit on
+            // THAT confirmed price; if no fresh price can be confirmed, skip
+            // this tick rather than cut on the stale one. A genuinely quiet
+            // (illiquid) leg still returns its last traded price over REST, so
+            // its exit keeps working - only a dead/absent feed is skipped.
+            if feed_stale {
+                let now_p = now_ms();
+                let last_p = self.last_stale_probe.load(Ordering::Relaxed);
+                if now_p.saturating_sub(last_p) < 1_000 || self.dhan.rate_limited() {
+                    // Recent probe or feed rate-limited: never act on stale.
+                    continue;
+                }
+                self.last_stale_probe.store(now_p, Ordering::Relaxed);
+                let fresh = self.fetch_ltp(security_id, &security_exch).await;
+                if fresh > 0.0 {
+                    ltp = fresh;
+                } else {
+                    continue;
+                }
+            }
             // Reflect the fresh LTP on the ledger.
             if let Some(mut d) = self.doc() {
                 if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
@@ -13030,6 +14339,12 @@ impl RealtimeState {
             }
             let is_buy = side == "BUY";
             // The overall SL captured at entry is the immutable hard floor.
+            // The breakeven ratchets (brain MoveStop / Net TP) must NEVER
+            // overwrite `overallSl` on the ledger: they move only the EFFECTIVE
+            // stop (`sl` + `breakevenSl`) so the original entry-time floor stays
+            // auditable and the ratchet logic can never re-arm off its own
+            // write (previously the ratchet overwrote `overallSl` with entry,
+            // which made the "immutable floor" equal to entry forever).
             let mut overall_sl = if overall_sl > 0.0 { overall_sl } else { pos_sl };
             // Live SL switches are authoritative: when every SL switch is OFF the
             // stop is strictly disabled on running trades too, so an entry-time
@@ -13037,6 +14352,27 @@ impl RealtimeState {
             if !(manual_sl_live || ai_sl_live || sl_auto_live) {
                 overall_sl = 0.0;
             }
+            // Effective stop floor: the immutable overall SL ratcheted up to the
+            // breakeven level when one has been locked. Stored separately from
+            // `overallSl` so the original floor is never lost.
+            let mut breakeven_sl = breakeven_sl_live;
+            if !(manual_sl_live || ai_sl_live || sl_auto_live) {
+                breakeven_sl = 0.0;
+            }
+            // The stop the exit checks actually enforce: the tighter of the
+            // immutable overall SL and any locked breakeven level. Never widens
+            // the original floor.
+            let mut effective_floor = if breakeven_sl > 0.0 {
+                if overall_sl <= 0.0 {
+                    breakeven_sl
+                } else if is_buy {
+                    overall_sl.max(breakeven_sl)
+                } else {
+                    overall_sl.min(breakeven_sl)
+                }
+            } else {
+                overall_sl
+            };
 
             // --- Brain exit suite (Auto Trading only) ------------------------
             // Runs before the ordinary SL / trail / target checks so a hard exit
@@ -13111,16 +14447,18 @@ impl RealtimeState {
                         continue;
                     }
                     crate::brain::ExitAction::MoveStop => {
-                        // Ratchet the hard floor to entry: never widen it, only
-                        // move it in the profitable direction.
-                        let better = if is_buy { entry > overall_sl } else { overall_sl <= 0.0 || entry < overall_sl };
+                        // Ratchet the EFFECTIVE floor to entry: never widen the
+                        // immutable `overallSl`, only move the locked breakeven
+                        // stop in the profitable direction.
+                        let better = if is_buy { entry > effective_floor } else { effective_floor <= 0.0 || entry < effective_floor };
                         if better {
-                            overall_sl = entry;
+                            breakeven_sl = entry;
+                            effective_floor = entry;
                         }
                         if let Some(mut d) = self.doc() {
                             if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
                                 if better {
-                                    p["overallSl"] = json!(round2(entry));
+                                    p["breakevenSl"] = json!(round2(entry));
                                     p["sl"] = json!(round2(entry));
                                 }
                                 p["breakevenDone"] = json!(true);
@@ -13250,19 +14588,33 @@ impl RealtimeState {
             // book's -10% SL vs a small net-TP win is what inverted its risk:
             // reward). It never widens the stop and only fires after real profit,
             // so it cannot turn a winner into a loser.
-            if net_tp_on && !breakeven_done && net_tp_min > 0.0 && net_peak >= net_tp_min {
+            // Built-in per-trade floors (Charge-based / From-SL) arm even when
+            // the global switch is off, BUT they never swallow an enabled global
+            // Net TP floor: whichever enabled floor is lower arms first.
+            let (net_tp_armed, net_tp_floor) = resolve_net_tp_floor(
+                (net_tp_charges_on || net_tp_from_sl) && net_tp_target > 0.0,
+                net_tp_target,
+                net_tp_on,
+                net_tp_min,
+            );
+            if net_tp_armed && !breakeven_done && net_tp_floor > 0.0 && net_peak >= net_tp_floor {
                 let better = if is_buy {
-                    entry > overall_sl
+                    entry > effective_floor
                 } else {
-                    overall_sl <= 0.0 || entry < overall_sl
+                    effective_floor <= 0.0 || entry < effective_floor
                 };
                 if better {
-                    overall_sl = entry;
+                    breakeven_sl = entry;
+                    effective_floor = entry;
                 }
                 if let Some(mut d) = self.doc() {
                     if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
                         if better {
-                            p["overallSl"] = json!(round2(entry));
+                            // Ratchet the EFFECTIVE stop only. The immutable
+                            // entry-time `overallSl` MUST survive intact so the
+                            // original risk and the ledger's stop audit stay
+                            // truthful.
+                            p["breakevenSl"] = json!(round2(entry));
                             p["sl"] = json!(round2(entry));
                         }
                         p["breakevenDone"] = json!(true);
@@ -13272,8 +14624,8 @@ impl RealtimeState {
             // Net Take-Profit give-back: armed once the net peak has crossed the
             // rupee floor, exits when the live net gives back the set percentage
             // of that peak (floor 500, peak 600, 20% -> exit at 480).
-            let hit_net_tp = net_tp_on
-                && net_tp_giveback_hit(net_now, net_peak, net_tp_min, net_tp_giveback_pct);
+            let hit_net_tp = net_tp_armed
+                && net_tp_giveback_hit(net_now, net_peak, net_tp_floor, net_tp_giveback_pct);
             // Percentage Trail SL give-back (net-profit based, like Net TP but
             // with no rupee floor): arms once the trade is in net profit, then
             // books when the net gives back the stored % of its peak.
@@ -13309,9 +14661,9 @@ impl RealtimeState {
             // entry from the routed brokers + method, so a later settings edit
             // cannot start a competing engine trail on a running trade.
             let (sl, trail_source) = if broker_trail_owned {
-                (overall_sl, "")
+                (effective_floor, "")
             } else {
-                active_trail_stop(is_buy, entry, peak_profit, trail_pct_live, points_live, overall_sl)
+                active_trail_stop(is_buy, entry, peak_profit, trail_pct_live, points_live, effective_floor)
             };
             let sl_trailed = !trail_source.is_empty();
             if let Some(mut d) = self.doc() {
@@ -13337,8 +14689,8 @@ impl RealtimeState {
             //   * overall SL  -> immutable floor captured at entry
             //   * trail SL    -> percent of the running live profit
             //   * take profit -> fixed target
-            let hit_overall = overall_sl > 0.0
-                && ((is_buy && ltp <= overall_sl) || (!is_buy && ltp >= overall_sl));
+            let hit_overall = effective_floor > 0.0
+                && ((is_buy && ltp <= effective_floor) || (!is_buy && ltp >= effective_floor));
             let hit_trail = sl_trailed
                 && ((is_buy && ltp <= sl) || (!is_buy && ltp >= sl));
             let hit_tp = (rr_on_live || ai_tp_on_live || ai_trail_on)
@@ -13401,7 +14753,7 @@ impl RealtimeState {
                 // live mark; the broker's actual fill is reconciled separately.
                 let exit_px = if self.paper {
                     match reason {
-                        "STOP_LOSS" => overall_sl,
+                        "STOP_LOSS" => effective_floor,
                         // Give-back exits (Net TP, net Trail SL) are trailing
                         // stops: fill at their TRIGGER level, never the live
                         // mark. Booking the gapped mark on a fast reversal
@@ -13414,9 +14766,14 @@ impl RealtimeState {
                             } else {
                                 25.0
                             };
+                            // Book at the give-back line but never below the
+                            // activation floor, matching net_tp_giveback_hit:
+                            // once armed the exit realises AT LEAST `net_tp_floor`.
+                            let target_net =
+                                (net_peak * (1.0 - pct / 100.0)).max(net_tp_floor);
                             giveback_exit_level(
                                 &net_at,
-                                net_peak * (1.0 - pct / 100.0),
+                                target_net,
                                 best,
                                 entry,
                                 is_buy,
@@ -13579,24 +14936,17 @@ impl RealtimeState {
             return;
         }
         // Only bother when something is still an estimate.
-        let (open_ids, exits): (Vec<String>, Vec<String>) = self
+        let open_ids: Vec<String> = self
             .doc()
             .map(|d| {
-                let open = d
-                    .positions
+                d.positions
                     .iter()
                     .filter(|p| !jb(p, "reconciled"))
                     .flat_map(|p| jarr(p, "orderIds").into_iter().filter_map(|v| v.as_str().map(String::from)))
-                    .collect();
-                let exits = d
-                    .closed
-                    .iter()
-                    .filter(|c| jb(c, "exitPending"))
-                    .flat_map(|c| jarr(c, "exitOrderIds").into_iter().filter_map(|v| v.as_str().map(String::from)))
-                    .collect();
-                (open, exits)
+                    .collect()
             })
             .unwrap_or_default();
+        let exits = self.closed_store.pending_exit_order_ids();
         if open_ids.is_empty() && exits.is_empty() {
             return;
         }
@@ -13668,54 +15018,16 @@ impl RealtimeState {
                     changed = true;
                 }
             }
-            for c in d.closed.iter_mut() {
-                if !jb(c, "exitPending") {
-                    continue;
-                }
-                let ids = jarr(c, "exitOrderIds");
-                let mut notional = 0f64;
-                let mut filled = 0i64;
-                let mut terminal = true;
-                for id in &ids {
-                    let Some(oid) = id.as_str() else { continue };
-                    match map.get(oid) {
-                        Some((avg, f, status)) if *f > 0 => {
-                            notional += avg * (*f as f64);
-                            filled += *f;
-                            if status == "PENDING" || status == "OPEN" || status == "TRANSIT" || status == "PART_TRADED" {
-                                terminal = false;
-                            }
-                        }
-                        Some((_, _, status))
-                            if !(status == "REJECTED" || status == "CANCELLED" || status == "EXPIRED") =>
-                        {
-                            terminal = false;
-                        }
-                        _ => {}
-                    }
-                }
-                if filled > 0 {
-                    let exit = round2(notional / filled as f64);
-                    let qty = ji(c, "qty");
-                    let entry = jf(c, "entry");
-                    let pnl = if js(c, "side") == "BUY" {
-                        (exit - entry) * qty as f64
-                    } else {
-                        (entry - exit) * qty as f64
-                    };
-                    c["exit"] = json!(exit);
-                    c["pnl"] = json!(round2(pnl));
-                    c["exitPending"] = json!(false);
-                    changed = true;
-                }
-                if terminal {
-                    refresh_positions = true;
-                }
-                if terminal && filled <= 0 {
-                    c["exitPending"] = json!(false);
-                    changed = true;
-                }
+        }
+        let (closed_changed, closed_refresh) = self.closed_store.reconcile_pending_exits(&map);
+        if closed_changed {
+            changed = true;
+            if let Some(mut d) = self.doc() {
+                sync_closed_doc(&mut d, &self.closed_store);
             }
+        }
+        if closed_refresh {
+            refresh_positions = true;
         }
         if changed {
             self.save();
@@ -14107,19 +15419,93 @@ impl RealtimeState {
     /// the broker can actually fill, never a synthetic mid the order book may
     /// not honour. (The entry fill itself is booked at LTP on both paths - see
     /// `paper_entry_fill` - so this only moves the *mark*, not the fill.)
+    /// Live best bid/ask from the segment-keyed quote cache, when both sides are
+    /// present and sane (ask >= bid). `None` on a cold/unsubscribed leg.
+    fn best_bid_ask(&self, sec_id: i64, exch: &str) -> Option<(f64, f64)> {
+        let q = self.dhan.market.quotes.lock().ok()?;
+        let v = q.get(&crate::market::quote_key(sec_id, exch))?;
+        let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if bid > 0.0 && ask > 0.0 && ask >= bid {
+            Some((bid, ask))
+        } else {
+            None
+        }
+    }
+
     fn mark_price(&self, sec_id: i64, exch: &str) -> f64 {
-        if self.paper {
-            if let Ok(q) = self.dhan.market.quotes.lock() {
-                if let Some(v) = q.get(&crate::market::quote_key(sec_id, exch)) {
-                    let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                    let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                    if bid > 0.0 && ask > 0.0 && ask >= bid {
-                        return (bid + ask) / 2.0;
-                    }
-                }
+        self.mark_price_mode(sec_id, exch, false)
+    }
+
+    /// Price a position is MARKED at for display and exit triggers.
+    /// Legacy (strict OFF): paper uses the bid/ask MID so PnL sits on the fair
+    /// mid; live uses LTP. Strict "real market" mode (`strict_real_on`, passed
+    /// as `strict_real`): BOTH paper and live mark at LTP, exactly like a real
+    /// broker terminal - so a fresh buy (filled at the ask) reads a small
+    /// spread-sized grey loss against the LTP mark, the same thing a real P&L
+    /// shows. OFF leaves the legacy marking completely unchanged.
+    fn mark_price_mode(&self, sec_id: i64, exch: &str, strict_real: bool) -> f64 {
+        if self.paper && !strict_real {
+            if let Some((bid, ask)) = self.best_bid_ask(sec_id, exch) {
+                return (bid + ask) / 2.0;
             }
         }
         self.ltp_of(sec_id, exch)
+    }
+
+    /// Effective PAPER execution price for one leg.
+    /// Strict real-market mode (`strict_real_on`): fill against the live book -
+    /// BUY takes the best ASK, SELL hits the best BID - plus adverse slippage,
+    /// tick-snapped. That is exactly how a market order fills at a real broker
+    /// (never at the mid). If depth is missing it falls back to `ref_px` (the
+    /// signal LTP) + slippage. When strict is OFF this is the legacy model: cross
+    /// half the configured spread at `ref_px` + slippage (behaviour unchanged).
+    fn paper_fill_real(
+        &self,
+        sec_id: i64,
+        exch: &str,
+        ref_px: f64,
+        is_buy: bool,
+        s: &Settings,
+        tick: f64,
+        limit_px: f64,
+    ) -> f64 {
+        if self.paper && s.strict_real_on {
+            let touch = match self.best_bid_ask(sec_id, exch) {
+                Some((bid, ask)) => {
+                    if is_buy {
+                        ask
+                    } else {
+                        bid
+                    }
+                }
+                None => ref_px,
+            };
+            if touch > 0.0 {
+                if limit_px > 0.0 {
+                    // Marketable LIMIT order: fills at the touch (price
+                    // improvement over the protective limit) but NEVER worse
+                    // than the limit, and with NO extra slippage - a real limit
+                    // order is price-protected and barely slips. This mirrors the
+                    // F&O limit that is sent above the market so it always fills.
+                    let px = if is_buy {
+                        touch.min(limit_px)
+                    } else {
+                        touch.max(limit_px)
+                    };
+                    return round_to_tick_size(px, tick);
+                }
+                // MARKET order: eat the touch plus adverse slippage.
+                return round_to_tick_size(
+                    paper_fill_price(touch, is_buy, s.paper_slippage_bps),
+                    tick,
+                );
+            }
+        }
+        round_to_tick_size(
+            PaperSpread::from(s).fill(ref_px, is_buy, s.paper_slippage_bps),
+            tick,
+        )
     }
 
     fn position_ltp(&self, id: &str) -> f64 {
@@ -15959,15 +17345,8 @@ impl RealtimeState {
                         // applied at fill time). Falls back to the trigger only
                         // if the row cannot be found.
                         let booked = me
-                            .doc()
-                            .and_then(|d| {
-                                d.closed
-                                    .iter()
-                                    .rev()
-                                    .find(|c| js(c, "positionId") == id)
-                                    .map(|c| jf(c, "exit"))
-                            })
-                            .filter(|v| *v > 0.0)
+                            .closed_store
+                            .last_exit_for_position(&id)
                             .unwrap_or(exit_px);
                         me.log_throttled(
                             &format!("delay-exit:{id}"),
@@ -16127,6 +17506,19 @@ impl RealtimeState {
         };
         let tf = engine_tf(s, strat);
         let want = if strategy_is_bull(strat) { 1i64 } else { -1i64 };
+        // Strict "one-time flip confirm" latch: when a trend engine owns this leg
+        // trust its continuously maintained side (no per-entry candle re-read) and
+        // block immediately once the trend is no longer in favour. Inert when no
+        // trend engine is active, so the existing guards below still run.
+        if s.trend_flip_latch {
+            match self.flip_latch_decision(strat, s, want) {
+                FlipLatch::Ok => return Ok(()),
+                FlipLatch::Block(reason) => {
+                    return Err(format!("trend not in favour (flip-latch) - {reason}"));
+                }
+                FlipLatch::Inert => {}
+            }
+        }
         // Live price already crossed back through the trend bar the side was
         // read on: the latch is stale, drop the entry and let the next scan arm.
         if let Some(reason) =
@@ -16644,6 +18036,44 @@ impl RealtimeState {
                 }
             }
         }
+        // Premium-chase guard (STRICT, inert unless switched ON): refuse a re-entry
+        // on the SAME contract at a HIGHER premium than this engine last booked
+        // within the window - buying the extended top is exactly the "green-chase"
+        // loss. Manual orders are exempt (the operator explicitly chose the strike).
+        if !strat.manual {
+            if let Err(reason) =
+                self.premium_chase_block(strat.security_id, ltp, &settings)
+            {
+                self.log(
+                    "warn",
+                    &format!(
+                        "skip entry {} -> {}: {}",
+                        strat.name, strat.trading_symbol, reason
+                    ),
+                );
+                return Err(reason);
+            }
+            // Anti-chase FIRST-entry guard (STRICT, inert unless the per-tab
+            // checkbox `anti_chase_on` is ON). Blocks buying an option leg
+            // whose OWN premium is already extended past `anti_chase_max_pct`
+            // today - the underlying EMA9 guard never sees this premium move.
+            let is_buy = !strat.side.eq_ignore_ascii_case("SELL");
+            if let Err(reason) = self.anti_chase_block(
+                strat.security_id,
+                &strat.exchange_segment,
+                is_buy,
+                &settings,
+            ) {
+                self.log(
+                    "warn",
+                    &format!(
+                        "skip entry {} -> {}: {}",
+                        strat.name, strat.trading_symbol, reason
+                    ),
+                );
+                return Err(reason);
+            }
+        }
         // Execution-instant candle re-check: the candle can flip between the scan
         // and the fill (especially for the 200ms delayed paper entry), so the same
         // spot-candle rule is enforced here too - Top Gainer needs a green forming
@@ -16765,7 +18195,7 @@ impl RealtimeState {
                 (settings.auto_lot_oi_pct, settings.auto_lot_volume_pct)
             };
             let (_, oi, volume) = self.quote_fields(strat.security_id, &exch);
-            let avail = self.margin_budget();
+            let avail = self.margin_budget_settled();
             if let Some(n) = calc_auto_lots(lot, ltp, oi, volume, avail, oi_pct, volume_pct) {
                 qty = (n * lot).round() as i64;
             }
@@ -16929,12 +18359,30 @@ impl RealtimeState {
         // TP, Trail) is measured from this ACTUAL executed price - not the raw
         // signal LTP - so the % stop/target sit exactly where the trade filled,
         // the way a real broker anchors SL/TP to the fill. Live keeps its fill.
+        // Protective F&O limit price for this entry (above the market so it is
+        // always marketable). Computed here so the executed fill can be capped at
+        // it: a LIMIT order is price-protected and gets no extra slippage, while a
+        // MARKET order (0.0) eats the touch + slippage.
+        let fno_limit_pre = if self.paper && settings.fno_limit_order && is_buy_entry {
+            fno_limit_buy_price(ltp)
+        } else {
+            0.0
+        };
         let level_ref = if self.paper {
-            // Cross half the configured bid/ask spread (only when the bid/ask
-            // option is enabled) plus adverse slippage, tick-snapped. Every level
-            // (Overall SL, TP, Trail) is measured from this executed price.
-            let spread = PaperSpread::from(&settings);
-            round_to_tick_size(spread.fill(exec_ref, is_buy_entry, settings.paper_slippage_bps), tick)
+            // Fill against the live book in strict real-market mode (buy ask /
+            // sell bid, capped at the limit / + slippage for a market order) or
+            // cross half the configured spread in the legacy model; both
+            // tick-snapped. Every level (Overall SL, TP, Trail) is measured from
+            // this ACTUAL executed price.
+            self.paper_fill_real(
+                strat.security_id,
+                &strat.exchange_segment,
+                exec_ref,
+                is_buy_entry,
+                &settings,
+                tick,
+                fno_limit_pre,
+            )
         } else {
             exec_ref
         };
@@ -16983,8 +18431,10 @@ impl RealtimeState {
         // how Dhan sends an order - above the market so the order is always
         // marketable and fills immediately, exactly like a market order.
         // `fno_limit_px` is 0 when the toggle is off or the side is a sell, and
-        // it is never set below the entry.
-        let mut fno_limit_px = 0.0;
+        // it is never set below the entry. Reuse the value computed for the
+        // fill above so the recorded limit always matches the one we executed
+        // against.
+        let mut fno_limit_px = fno_limit_pre;
         if self.paper && settings.fno_limit_order && is_buy_entry {
             fno_limit_px = fno_limit_buy_price(ltp);
         }
@@ -17264,6 +18714,42 @@ impl RealtimeState {
         position["entryRegime"] = json!(settings.brain_regime.clone());
         position["breakevenDone"] = json!(false);
         position["partialDone"] = json!(false);
+        // Charge-based Net TP: freeze THIS trade's target (multiplier x its own
+        // round-trip charges) on the position at entry, so it stays fixed for the
+        // life of the trade and different lot sizes / instruments get their own
+        // target. Until it is stamped it shows as 0 and the normal Net TP applies.
+        if let Some((target, charges, mult)) = net_tp_charges_target(
+            &settings,
+            exec_price,
+            qty as f64,
+            &side,
+            &strat.instrument,
+            &strat.trading_symbol,
+        ) {
+            position["netTpTarget"] = json!(target);
+            position["netTpCharges"] = json!(charges);
+            position["netTpMult"] = json!(mult);
+        }
+        // "Net TP from SL": stamp THIS trade's net-TP floor from its OWN stop
+        // distance x Target RR (rupees), so the net target tracks the risk of
+        // the trade rather than a single global floor. When RR is not available
+        // it falls back to the stop distance itself (1:1 reward). It arms even
+        // when the global Net TP switch is off - this per-trade target drives it.
+        if settings.net_tp_from_sl {
+            let sl_dist = (exec_price - sl).abs();
+            if sl_dist > 0.0 && exec_price > 0.0 && qty > 0 {
+                // Use the Target RR multiple directly (independent of the
+                // "Set TP by RR" switch, which only sets a fixed TP price). So
+                // "Net TP from SL" can run on its own at SL x RR with the fixed
+                // TP left OFF. Blank/0 RR falls back to 1:1 (reward = risk).
+                let rr = if settings.rr_value > 0.0 { settings.rr_value } else { 1.0 };
+                let target = round2(sl_dist * rr * qty as f64);
+                if target > 0.0 {
+                    position["netTpTarget"] = json!(target);
+                    position["netTpFromSl"] = json!(true);
+                }
+            }
+        }
         // Freeze the SAME-SIDE indicator filters that armed this entry, so the
         // optional "exit on filter flip" rule re-evaluates exactly the rules that
         // justified the trade - not whatever the operator ticks later.
@@ -17367,6 +18853,9 @@ impl RealtimeState {
             }
         }
         self.save();
+        // Ledger the just-booked premium for the (STRICT, opt-in) premium-chase
+        // guard so a later re-entry on the same contract can be compared.
+        self.record_chase_entry(strat.security_id, exec_price);
         self.log("info", &format!("opened {} {} {} @ {:.2}", strat.name, side, qty, ltp));
         Ok(())
     }
@@ -17735,10 +19224,19 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
         // is the single exit booking point, so a manual square-off and an
         // engine stop both carry the same realistic fill. Live books the
         // broker's actual fill for both legs, so it is left untouched.
-        let exit_price = if self.paper {
-            round_to_tick_size(
-                paper_exec_fill(exit_price, !is_buy, &settings),
+        let exit_price = if self.paper && !exit_price_is_trigger_level(reason) {
+            // Manual square-offs, recoveries and non-level exits still fill
+            // against the live book (half spread + slippage). Engine-triggered
+            // exits (stop / trail / target / net-TP give-back) already pass the
+            // exact trigger price and must book AT it.
+            self.paper_fill_real(
+                sec_id,
+                &exch,
+                exit_price,
+                !is_buy,
+                &settings,
                 crate::scrip::tick_size_for(sec_id),
+                0.0,
             )
         } else {
             exit_price
@@ -18048,7 +19546,8 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
             } else {
                 d.positions.retain(|p| js(p, "id") != id);
             }
-            d.closed.push(closed);
+            self.closed_store.append(&closed);
+            sync_closed_doc(&mut d, &self.closed_store);
             // Entry-timing episode boundary: once the LAST position of a
             // strategy closes, drop its "condition met" stamp so the next
             // re-entry re-stamps its own fresh `metAt`. Without this the stamp
@@ -18307,37 +19806,16 @@ fn time_gate_ok(start_enabled: bool, start: &str, no_trade_enabled: bool, no_tra
     true
 }
 
-/// IST minute-of-day, or `None` on a weekend. Mon-Fri only; the day is derived
-/// from the epoch (1970-01-01 was a Thursday) so no calendar crate is needed.
-fn ist_weekday_minutes(now_secs: i64) -> Option<i64> {
-    let ist = now_secs + 19_800; // UTC -> IST
-    let weekday = (ist.div_euclid(86_400) + 4).rem_euclid(7);
-    if weekday == 0 || weekday == 6 {
-        return None;
-    }
-    Some(ist.rem_euclid(86_400) / 60)
-}
-
-/// NSE cash / F&O regular session open: Mon-Fri, IST 09:15-15:30.
-fn nse_session_open(now_secs: i64) -> bool {
-    matches!(ist_weekday_minutes(now_secs), Some(m) if (9 * 60 + 15..=15 * 60 + 30).contains(&m))
-}
-
-/// MCX commodity session open: Mon-Fri, IST 09:00-23:00 (evening session runs
-/// past the cash close, which is why commodities trade long after NSE shuts).
-fn mcx_session_open(now_secs: i64) -> bool {
-    matches!(ist_weekday_minutes(now_secs), Some(m) if (9 * 60..=23 * 60).contains(&m))
-}
-
 /// Whether entries are allowed right now for an instrument of `cat`, given the
-/// operator's own Trade-times window. Commodities follow the MCX session only
-/// (they must keep trading till 23:00); everything else follows the NSE session
-/// and is additionally narrowed by the operator window. This is the hard
-/// market-closed gate so a closed cash/F&O market can never place trades.
-fn strat_session_open(cat: StratCat, operator_time_ok: bool, now_secs: i64) -> bool {
+/// operator's own Trade-times window. Commodities ignore that window (kept
+/// from the old MCX-session behaviour); everything else is narrowed by it.
+/// Exchange session hours are NOT enforced here: the operator's settings are
+/// the single timing authority, so entries can fire after 23:00 / on weekends
+/// when start-after / no-trade / sessions are unset.
+fn strat_entry_allowed(cat: StratCat, operator_time_ok: bool) -> bool {
     match cat {
-        StratCat::Comm => mcx_session_open(now_secs),
-        _ => nse_session_open(now_secs) && operator_time_ok,
+        StratCat::Comm => true,
+        _ => operator_time_ok,
     }
 }
 
@@ -19042,6 +20520,40 @@ fn nifty_timeframe(settings: &Settings) -> String {
         "both".to_string()
     } else {
         tfs[0].to_string()
+    }
+}
+
+/// Timeframe the trend-following engines read the TREND on.
+///
+/// The dedicated strict "Multi-timeframe trend check" switch, when ON, forces a
+/// `both` read (1 min AND 5 min, same confirmation indicators, must agree)
+/// regardless of the engine timeframe checkboxes. When OFF it is exactly the
+/// engine timeframe list, i.e. the previous single/multi behaviour is unchanged.
+/// Only the TREND read goes through here - the entry timing still uses the
+/// engine timeframe, so turning the switch ON never changes when entries fire
+/// beyond the stricter trend gate it adds.
+fn trend_timeframe(settings: &Settings) -> String {
+    if settings.trend_mtf_check {
+        "both".to_string()
+    } else {
+        nifty_timeframe(settings)
+    }
+}
+
+/// Bar offset every trend read uses, driven by the single strict
+/// "trend check on forming candle" switch:
+///
+/// * OFF (default) -> `1`, the last CLOSED candle (once-per-candle, no repaint).
+/// * ON -> `0`, the live FORMING candle (the trend follows the bar as it builds).
+///
+/// Both the NIFTY engine and the per-stock / index / commodity engines read this
+/// helper, so one toggle moves them together and the readout and the pre-order
+/// gate can never disagree about which bar they judged.
+fn trend_bar_offset(settings: &Settings) -> usize {
+    if settings.trend_forming_candle {
+        0
+    } else {
+        1
     }
 }
 
@@ -22060,6 +23572,62 @@ fn filter_is_bear(k: &str) -> bool {
     k.to_uppercase().contains("DOWN")
 }
 
+/// Group one indicator-filter key into its FAMILY so the confluence score counts
+/// correlated variants (EMA 5/9/21/…, BB, RSI, …) ONCE instead of once per
+/// parameter. This is what keeps a "select all" catalog (200+ ticked rows) from
+/// diluting the AI-Brain / majority score into a range no real market reaches:
+/// the family collapses to a single vote. Derivation: strip the side prefix,
+/// strip the relationship prefixes (Meet / ClosedAbove / ClosedBelow / Obr / Sl
+/// / Vsl / Pane / Pbg / Pbr / Straight / Cross …), then keep the leading
+/// alphabetic indicator token. Two keys share a family exactly when they test
+/// the same underlying indicator.
+fn filter_family_key(k: &str) -> String {
+    let mut b = k;
+    if let Some(x) = b.strip_prefix("Bull") {
+        b = x;
+    } else if let Some(x) = b.strip_prefix("Bear") {
+        b = x;
+    }
+    // Order matters: longer / more specific relationship prefixes must be tried
+    // before their shorter substrings (e.g. SlColor before Sl, ClosedBelow
+    // before nothing). The loop strips repeatedly so stacked prefixes
+    // ("SlColorMeetEma…") fully collapse.
+    const ACTIONS: &[&str] = &[
+        "SlColor",
+        "VslColor",
+        "Vsl",
+        "Sl",
+        "Meet",
+        "ClosedAbove",
+        "ClosedBelow",
+        "Obr",
+        "Arrow",
+        "Color",
+        "Pane",
+        "Pbg",
+        "Pbr",
+        "Straight",
+        "Cross",
+    ];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for a in ACTIONS {
+            if b.len() > a.len() && b.starts_with(a) {
+                b = &b[a.len()..];
+                changed = true;
+                break;
+            }
+        }
+    }
+    let fam: String = b.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    if fam.is_empty() {
+        b.to_ascii_lowercase()
+    } else {
+        fam.to_ascii_lowercase()
+    }
+}
+
 /// "Arrow Detection" toggle (`BullArrow*` / `BearArrow*`). These are collapsed
 /// into one OR-ed trigger per side inside the gate, so a single fresh arrow can
 /// combine with the ordinary filters instead of every arrow needing to align.
@@ -22096,6 +23664,13 @@ fn is_stream_flag(k: &str) -> bool {
 struct GateFacts {
     pass: usize,
     total: usize,
+    /// FAMILY-consensus confluence: one vote per indicator family (the majority
+    /// of a family's ticked members decides that family's vote). This is the
+    /// score the AI-Brain / majority modes compare against the threshold, so a
+    /// large "select all" catalog of correlated indicator variants cannot make
+    /// the confluence unreachable.
+    fam_pass: usize,
+    fam_total: usize,
     strict: bool,
     brain: bool,
     /// PRIMARY ("Entry indicator filter") conditions evaluated in this pass.
@@ -22238,29 +23813,49 @@ fn filter_gate_facts(settings: &Settings, strat: &Strategy, candles: &[Candle], 
     if primary_blocked {
         return (false, f);
     }
+    // Per-filter pass count (raw) plus a FAMILY-consensus tally. The raw count
+    // still drives "All together (strict AND)"; the family consensus drives the
+    // AI-Brain / majority confluence. Each indicator family casts ONE vote (the
+    // majority of its ticked members), so ticking the whole 200+ catalog of
+    // correlated variants (EMA 5/9/21/…, BB, RSI …) can no longer dilute the
+    // score into an unreachable range. With a small, diverse filter set every
+    // family holds a single member, so this is identical to the old per-filter
+    // vote and no existing tuned engine changes behaviour.
+    let mut fam: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::with_capacity(norm_keys.len());
     for k in &norm_keys {
         let mut ok = gate_filter_eval(k, candles, offset, cons, sup, res).unwrap_or(false);
         if !ok && cross_fill_grace() && is_cross_filter_key(k) {
             ok = gate_filter_eval(k, candles, offset + 1, cons, sup, res).unwrap_or(false);
         }
+        let e = fam.entry(filter_family_key(k)).or_insert((0, 0));
+        e.1 += 1;
         if ok {
+            e.0 += 1;
             f.pass += 1;
         }
     }
     if arrow_pass == Some(true) {
         f.pass += 1;
     }
+    // Family consensus: a family's vote passes when the majority of its members
+    // pass; the Arrow trigger group is its own single vote.
+    f.fam_pass = fam.values().filter(|(p, t)| *t > 0 && *p * 2 >= *t).count()
+        + usize::from(arrow_pass == Some(true));
+    f.fam_total = fam.len() + usize::from(arrow_pass.is_some());
     // "All together (strict AND)" requires every enabled filter on the
-    // strategy's side to pass.
+    // strategy's side to pass (raw per-filter, unchanged).
     f.strict = settings.all_in_one;
     if f.strict && f.pass != f.total {
         return (false, f);
     }
     // AI Brain AUTO layers on top of (never instead of) the strict/majority
-    // result: the weighted confluence must clear the threshold.
+    // result: the weighted FAMILY confluence must clear the threshold.
     f.brain = settings.brain_mode.eq_ignore_ascii_case("auto");
     if f.brain {
-        if f.total > 0 && (f.pass as f64 / f.total as f64 * 100.0) < settings.brain_threshold as f64 {
+        if f.fam_total > 0
+            && (f.fam_pass as f64 / f.fam_total as f64 * 100.0) < settings.brain_threshold as f64
+        {
             return (false, f);
         }
         return (true, f);
@@ -22295,8 +23890,8 @@ fn filter_gate_facts(settings: &Settings, strat: &Strategy, candles: &[Candle], 
         });
         return (!any_opposite, f);
     }
-    // Not strict AND: a majority of the enabled filters must still agree.
-    (f.pass * 2 > f.total, f)
+    // Not strict AND: a majority of the enabled FAMILIES must still agree.
+    (f.fam_pass * 2 > f.fam_total, f)
 }
 
 /// One-line breakdown of a `filter_gate` decision for the gate-fail log, so the
@@ -22305,14 +23900,18 @@ fn filter_gate_facts(settings: &Settings, strat: &Strategy, candles: &[Candle], 
 fn filter_gate_explain(settings: &Settings, strat: &Strategy, candles: &[Candle], offset: usize) -> String {
     let (ok, f) = filter_gate_facts(settings, strat, candles, offset);
     let score = if f.total > 0 { f.pass as f64 / f.total as f64 * 100.0 } else { 100.0 };
+    let famscore = if f.fam_total > 0 { f.fam_pass as f64 / f.fam_total as f64 * 100.0 } else { 100.0 };
     format!(
-        "ok={ok} primary={}/{}{} pass={}/{} score={:.0}% strict={} brain={} thr={}",
+        "ok={ok} primary={}/{}{} pass={}/{} score={:.0}% fam={}/{} famscore={:.0}% strict={} brain={} thr={}",
         f.primary_pass,
         f.primary_total,
         if f.primary_blocked { " (BLOCKED by primary)" } else { "" },
         f.pass,
         f.total,
         score,
+        f.fam_pass,
+        f.fam_total,
+        famscore,
         f.strict,
         f.brain,
         settings.brain_threshold
@@ -22322,6 +23921,21 @@ fn filter_gate_explain(settings: &Settings, strat: &Strategy, candles: &[Candle]
 // ---------------------------------------------------------------------------
 // "Strategy should be run in" / "Trade should be executed in" routing
 // ---------------------------------------------------------------------------
+
+/// Decision returned by [`RealtimeState::flip_latch_decision`]. It reads ONLY
+/// the continuously maintained direction, never a fresh candle re-read.
+#[derive(Debug)]
+enum FlipLatch {
+    /// A trend engine owns this leg and the maintained side is favourable: allow
+    /// the entry without any further trend re-read.
+    Ok,
+    /// A trend engine owns this leg and the maintained side is neutral / opposite
+    /// (the trend flipped away from this side): block the new entry immediately.
+    Block(String),
+    /// No trend engine owns this leg, so the latch is inert - fall through to the
+    /// normal entry guards unchanged.
+    Inert,
+}
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum StratCat {
@@ -23553,71 +25167,51 @@ fn validity_from<S: AsRef<str>>(s: S) -> Validity {
 // ---------------------------------------------------------------------------
 
 /// Aggregate closed trades per strategy (Strategy Container stats).
-fn container_stats(closed: &[Value], strategies: &[Strategy], charges_on: bool) -> Vec<Value> {
+fn container_stats_from_agg(
+    agg: &ClosedAgg,
+    strategies: &[Strategy],
+    charges_on: bool,
+) -> Vec<Value> {
     let cat_of: HashMap<String, (String, String)> = strategies
         .iter()
         .map(|s| (s.id.clone(), (s.category.clone(), s.side.clone())))
         .collect();
-    struct Agg {
-        name: String,
-        trades: i64,
-        wins: i64,
-        losses: i64,
-        total: f64,
-        gw: f64,
-        gl: f64,
-        last_day: i64,
-        last_day_pnl: f64,
-        days: std::collections::BTreeSet<i64>,
-    }
-    let mut m: BTreeMap<String, Agg> = BTreeMap::new();
-    for c in closed {
-        let id = js(c, "strategyId");
-        if id.is_empty() {
-            continue;
-        }
-        let pnl = closed_pnl(c, charges_on);
-        let day = ji(c, "closedAt") / 86_400_000;
-        let a = m.entry(id).or_insert_with(|| Agg {
-            name: js(c, "strategyName"),
-            trades: 0,
-            wins: 0,
-            losses: 0,
-            total: 0.0,
-            gw: 0.0,
-            gl: 0.0,
-            last_day: 0,
-            last_day_pnl: 0.0,
-            days: std::collections::BTreeSet::new(),
-        });
-        a.trades += 1;
-        a.total += pnl;
-        if pnl > 0.0 {
-            a.wins += 1;
-            a.gw += pnl;
-        } else if pnl < 0.0 {
-            a.losses += 1;
-            a.gl += pnl;
-        }
-        a.days.insert(day);
-        if day > a.last_day {
-            a.last_day = day;
-            a.last_day_pnl = pnl;
-        }
-    }
     let mut out: Vec<Value> = Vec::new();
-    for (id, a) in m {
-        let win_rate = if a.trades > 0 { a.wins as f64 / a.trades as f64 * 100.0 } else { 0.0 };
-        let avg = if a.trades > 0 { a.total / a.trades as f64 } else { 0.0 };
-        let pf = if a.gl.abs() > 0.0 {
-            a.gw / a.gl.abs()
-        } else if a.gw > 0.0 {
+    for (id, a) in &agg.strategies {
+        let (trades, wins, losses, total, gw, gl, last_day, last_day_pnl) = if charges_on {
+            (
+                a.trades,
+                a.net_wins,
+                a.net_losses,
+                a.net_total,
+                a.net_gw,
+                a.net_gl,
+                a.last_day,
+                a.last_day_net_pnl,
+            )
+        } else {
+            (
+                a.trades,
+                a.gross_wins,
+                a.gross_losses,
+                a.gross_total,
+                a.gross_gw,
+                a.gross_gl,
+                a.last_day,
+                a.last_day_gross_pnl,
+            )
+        };
+        let win_rate = if trades > 0 { wins as f64 / trades as f64 * 100.0 } else { 0.0 };
+        let avg = if trades > 0 { total / trades as f64 } else { 0.0 };
+        let pf = if gl.abs() > 0.0 {
+            gw / gl.abs()
+        } else if gw > 0.0 {
             999.0
         } else {
             0.0
         };
         let (category, side) = cat_of
-            .get(&id)
+            .get(id)
             .map(|(c, s)| (c.clone(), s.clone()))
             .unwrap_or_default();
         out.push(json!({
@@ -23625,25 +25219,32 @@ fn container_stats(closed: &[Value], strategies: &[Strategy], charges_on: bool) 
             "strategyName": a.name,
             "category": category,
             "side": side,
-            "trades": a.trades,
-            "wins": a.wins,
-            "losses": a.losses,
+            "trades": trades,
+            "wins": wins,
+            "losses": losses,
             "winRate": round2(win_rate),
-            "totalNet": round2(a.total),
+            "totalNet": round2(total),
             "avgPerTrade": round2(avg),
             "profitFactor": round2(pf),
             "daysTraded": a.days.len(),
-            "lastDay": a.last_day.to_string(),
-            "lastDayPnl": round2(a.last_day_pnl),
+            "lastDay": last_day.to_string(),
+            "lastDayPnl": round2(last_day_pnl),
         }));
     }
     out
 }
 
+/// Aggregate closed trades per strategy (Strategy Container stats).
+#[allow(dead_code)]
+fn container_stats(closed: &[Value], strategies: &[Strategy], charges_on: bool) -> Vec<Value> {
+    let agg = ClosedAgg::from_rows(closed);
+    container_stats_from_agg(&agg, strategies, charges_on)
+}
+
 /// Pick the best-performing strategies (and keep operator-saved rows) for
 /// the Final Strategy list. Honors the operator's removed/excluded keys.
-fn final_scan(d: &RtDoc, closed: &[Value], charges_on: bool) -> Vec<Value> {
-    let mut stats = container_stats(closed, &d.strategies, charges_on);
+fn final_scan_from_agg(d: &RtDoc, agg: &ClosedAgg, charges_on: bool) -> Vec<Value> {
+    let mut stats = container_stats_from_agg(agg, &d.strategies, charges_on);
     let max_avg = stats.iter().map(|s| jf(s, "avgPerTrade").abs()).fold(0.0_f64, f64::max);
     let max_net = stats.iter().map(|s| jf(s, "totalNet").abs()).fold(0.0_f64, f64::max);
     for s in stats.iter_mut() {
@@ -23684,6 +25285,12 @@ fn final_scan(d: &RtDoc, closed: &[Value], charges_on: bool) -> Vec<Value> {
         }
     }
     out
+}
+
+#[allow(dead_code)]
+fn final_scan(d: &RtDoc, closed: &[Value], charges_on: bool) -> Vec<Value> {
+    let agg = ClosedAgg::from_rows(closed);
+    final_scan_from_agg(d, &agg, charges_on)
 }
 
 /// Enrich raw Dhan positions with LTP and P&L (old `/api/account` parity) so the
@@ -23992,10 +25599,11 @@ pub async fn pnl_match_get(State(rt): State<RealtimeState>) -> impl IntoResponse
     let broker = rt.dhan.positions_snapshot();
     let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
     let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
+    let session_closed = rt.closed_store.session_rows_newest_first(ist_day_start_ms());
     Json(pnl_match_value(
         rt.paper,
         &d.positions,
-        &d.closed,
+        &session_closed,
         &broker,
         connected,
         &ltp_map,
@@ -24349,6 +25957,29 @@ fn target_lab_view(p: &Value, settings: &Settings, ltp_map: &HashMap<i64, f64>, 
     })
 }
 
+/// Closed-row Target Lab view. A closed row carries the plan frozen on the
+/// position at entry; the executed-trade list must show that plan (or nothing)
+/// - never borrow today's CURRENT live plan for a trade that ran without one.
+/// Status is pinned to `planStatus` (the raw EXPIRED/ACTIVE state computed
+/// against the frozen plan) while the row renders `CLOSED` plus, when the exit
+/// was the Target Lab auto-cut, `driven: "TREND_TARGET"`.
+fn closed_target_lab_view(c: &Value, settings: &Settings) -> Value {
+    let attached = c.get("targetPlan").filter(|v| v.is_object());
+    if attached.is_none() {
+        return Value::Null;
+    }
+    let mut v = target_lab_view(c, settings, &HashMap::new(), false);
+    if let Some(o) = v.as_object_mut() {
+        let raw_status = o.get("status").cloned().unwrap_or(json!("CLOSED"));
+        o.insert("planStatus".into(), raw_status);
+        o.insert("status".into(), json!("CLOSED"));
+        if js(c, "reason") == "TREND_TARGET" {
+            o.insert("driven".into(), json!("TREND_TARGET"));
+        }
+    }
+    v
+}
+
 /// Upper bound for either side of the scan/idle cycle (24h).
 pub const SCAN_CYCLE_MAX_SECS: f64 = 86_400.0;
 
@@ -24513,7 +26144,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
             // `ltp_of` gives SL/TP/trailing and the same price the paper fill
             // books at), so a row's shown PnL never disagrees with the exit.
             let ltp = {
-                let m = rt.mark_price(sid, &js(p, "exchangeSegment"));
+                let m = rt.mark_price_mode(sid, &js(p, "exchangeSegment"), d.settings.strict_real_on);
                 if m > 0.0 { m } else { last }
             };
             // The close books at this same LTP, so the running PnL does not jump
@@ -24532,26 +26163,41 @@ fn snap_of(rt: &RealtimeState) -> Value {
             v["ltpChange"] = json!(chg);
             v["ltpChangePct"] = json!(chg_pct);
             v["targetLab"] = target_lab_view(p, &d.settings, &ltp_map, rt.paper);
+            // The per-position `entryFilters` list (hundreds of filter keys) is
+            // never rendered by the UI; it only inflated every 1s snapshot by
+            // several KB per open trade. Drop it from the wire payload (the
+            // saved state keeps it for the exit engine).
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("entryFilters");
+            }
             v
         })
         .collect();
     // Trading tabs show only the CURRENT IST session's closed trades; the full
-    // ledger stays untouched for the Trade Stats tabs and the paper wallet.
+    // ledger stays in the append-only archive for the Trade Stats tabs and the
+    // paper wallet, so the 1s snapshot never clones or rescans it.
     let session_start = ist_day_start_ms();
-    let session_closed: Vec<&Value> = d
-        .closed
+    let (closed_total, closed_rows) =
+        rt.closed_store.session_count_and_newest(session_start, CLOSED_SNAPSHOT_SLICE);
+    let closed: Vec<Value> = closed_rows
         .iter()
-        .filter(|c| closed_in_session(c, session_start))
-        .collect();
-    let closed_total = session_closed.len();
-    let closed: Vec<Value> = session_closed
-        .iter()
-        .rev()
-        .take(CLOSED_SNAPSHOT_SLICE)
-        .map(|c| (*c).clone())
+        .map(|c| {
+            let mut v = c.clone();
+            v["targetLab"] = closed_target_lab_view(c, &d.settings);
+            v
+        })
         .collect();
     let charges_on = rt.paper && d.settings.broker_charges;
-    let smart = smart_stats(&d.closed, &positions, charges_on);
+    let closed_agg = rt.closed_store.agg();
+    let smart = smart_stats_values(
+        closed_agg.realized(charges_on),
+        closed_agg.wins(charges_on),
+        closed_agg.losses(charges_on),
+        closed_agg.count,
+        closed_agg.charges_total,
+        &positions,
+        charges_on,
+    );
     let funds = rt.funds.lock().map(|f| f.clone()).unwrap_or(json!({}));
     let broker_positions_raw = rt.broker_positions.lock().map(|p| p.clone()).unwrap_or_default();
     let broker_positions = enrich_broker_positions(&broker_positions_raw, &ltp_map);
@@ -24594,7 +26240,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
             .filter(|r| seen_picks.insert(ji(r, "securityId")))
             .collect()
     };
-    let final_list = final_scan(&d, &d.closed, charges_on);
+    let final_list = final_scan_from_agg(&d, &closed_agg, charges_on);
     // NIFTY trend readout for the engine header: the direction the assigned
     // straight-line indicators produced and the bullish/bearish filter split,
     // plus a per-leg active flag so the "Run Strategy In" status can show both
@@ -24608,7 +26254,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
     let nifty_sideways_read = rt.nifty_sideways_read.lock().map(|g| g.clone()).unwrap_or(Value::Null);
     let nifty_trend = json!({
         "on": d.settings.nifty_trend_on,
-        "tf": nifty_timeframe(&d.settings),
+        "tf": trend_timeframe(&d.settings),
         "dir": rt.nifty_dir.load(Ordering::Relaxed),
         "sideways": nifty_sideways,
         "sidewaysRead": nifty_sideways_read,
@@ -24824,7 +26470,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
         .collect();
     // Live AI-trader picks (old AST activeStrategies) so the Running view can
     // mirror the engine's exact run set.
-    let ai_picks: Vec<String> = if d.settings.ai_pick { ai_pick_ids(&d) } else { Vec::new() };
+    let ai_picks: Vec<String> = if d.settings.ai_pick { ai_pick_ids(&d, &closed_agg) } else { Vec::new() };
     // Per-engine broker routing readout for the Order Placement Method block:
     // the saved ticks, plus which brokers are deliverable right now (ON + fully
     // configured in Broker Settings) so the UI can grey out the rest.
@@ -24851,9 +26497,22 @@ fn snap_of(rt: &RealtimeState) -> Value {
         // Budget basis = wallet BEFORE locked margin; `margin_info_from` then
         // subtracts the running trades' locked margin exactly once to show the
         // remaining available amount.
-        paper_wallet_of(paper_base_of(rt.engine_id()), &d.closed, d.settings.broker_charges)
+        paper_wallet_from_realized(
+            paper_base_of(rt.engine_id()),
+            closed_agg.realized(d.settings.broker_charges),
+        )
     } else {
         real_available
+    };
+    // Settlement-aware budget (loss immediate, profit credited next day) for the
+    // margin bar. Computed from the held snapshot; never re-lock the doc here.
+    let margin_budget = {
+        let cap = crate::shared_margin::cap_for(rt.engine_id()).unwrap_or(0.0);
+        if rt.paper {
+            (cap + paper_pool_pnl_from_agg(&closed_agg, d.settings.broker_charges, session_start)).max(0.0)
+        } else {
+            cap
+        }
     };
     json!({
         "ok": true,
@@ -24865,11 +26524,30 @@ fn snap_of(rt: &RealtimeState) -> Value {
         "positions": positions,
         "closed": closed,
         "closedCount": closed_total,
-        "margin": rt.margin_info_from(&d.positions, margin_available),
+        "margin": rt.margin_info_from(&d.positions, margin_available, margin_budget),
         "armed": d.armed,
         "engineOn": d.engine_on,
         "autoLots": d.auto_lots,
-        "logs": d.logs.iter().rev().take(200).cloned().collect::<Vec<Value>>(),
+        // The Condition Log only renders these lines; a single historical
+        // message can carry a multi-KB indicator dump. Clamp each line's text
+        // on the wire (the saved state keeps the full line) so the 1s poll stays
+        // small even when old verbose rows are still in the ring.
+        "logs": d
+            .logs
+            .iter()
+            .rev()
+            .take(200)
+            .map(|e| {
+                let mut v = e.clone();
+                if let Some(m) = v.get("msg").and_then(|x| x.as_str()) {
+                    if m.chars().count() > 500 {
+                        let cut: String = m.chars().take(500).collect();
+                        v["msg"] = json!(format!("{cut}..."));
+                    }
+                }
+                v
+            })
+            .collect::<Vec<Value>>(),
         // Process-wide Dhan 429 timeline (one account / one data gate). Rides
         // the snapshot so the Paper Trade 1 "Rate Limit Log" panel stays in
         // sync without a second poll.
@@ -24879,9 +26557,8 @@ fn snap_of(rt: &RealtimeState) -> Value {
         "aiPicks": ai_picks,
         "staging": d.staging,
         "stagingAuto": d.staging_auto,
-        "entryTiming": d.entry_timing,
         "final": final_list,
-        "container": container_stats(&d.closed, &d.strategies, charges_on),
+        "container": container_stats_from_agg(&closed_agg, &d.strategies, charges_on),
         "funds": funds,
         "brokerPositions": broker_positions,
         "holdings": broker_holdings,
@@ -24900,6 +26577,20 @@ fn snap_of(rt: &RealtimeState) -> Value {
         "strikes": picked_strikes,
         "fnoExpiries": fno_expiry_info(),
     })
+}
+
+/// Panic-safe reset for the per-engine `snap_building` single-flight latch.
+/// A snapshot build runs on the blocking pool; if `snap_of` ever PANICS (a bad
+/// row, an unexpected shape), the explicit `store(false)` at the end of the
+/// closure is skipped, so the latch stays `true` forever and that tab's cache
+/// never rebuilds again - the UI silently freezes with stale P&L/data ("ruk
+/// gaya"). Holding the flag in a guard whose Drop runs during unwinding clears
+/// the latch even on panic, so the next poll can retry instead of wedging.
+struct SnapBuildingGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for SnapBuildingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 pub async fn snapshot(State(rt): State<RealtimeState>) -> impl IntoResponse {
@@ -24927,40 +26618,46 @@ pub async fn snapshot(State(rt): State<RealtimeState>) -> impl IntoResponse {
         // Stale copy in hand: return it now, refresh in the background.
         Some((_, v)) => {
             if !rt.snap_building.swap(true, Ordering::AcqRel) {
-                // Only one snapshot rebuild may run process-wide at a time.
-                // If another engine is already building, serve this cached copy
-                // and let a later poll retry instead of stacking more CPU.
-                match heavy_gate().try_acquire_owned() {
-                    Ok(permit) => {
-                        let rt2 = rt.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            let t0 = Instant::now();
-                            let built = Arc::new(snap_of(&rt2));
-                            let ms = t0.elapsed().as_millis();
-                            if ms >= 500 {
-                                tracing::info!(
-                                    "snapshot build {} took {}ms (heavy-gate serialised)",
-                                    rt2.engine_id(),
-                                    ms
-                                );
-                            }
-                            if let Ok(mut g) = rt2.snap_cache.lock() {
-                                *g = Some((Instant::now(), built));
-                            }
-                            rt2.snap_building.store(false, Ordering::Release);
-                        });
+                // Hold the scan-yield latch from queueing until the build
+                // finishes (incl. panic/cancel) so the heavy gate's fair queue
+                // always hands the next permit to this snapshot instead of a
+                // continuously respawning scan loop.
+                let pending = SnapshotPendingGuard::acquire();
+                let rt2 = rt.clone();
+                tokio::spawn(async move {
+                    let _pending = pending;
+                    let permit = heavy_gate().acquire_owned().await.ok();
+                    // Clears `snap_building` on normal return, panic (unwind runs
+                    // Drop) and cancellation so a bad/cancelled build can never
+                    // wedge this engine's cache latch.
+                    let _latch = SnapBuildingGuard(rt2.snap_building.clone());
+                    let t0 = Instant::now();
+                    let rt3 = rt2.clone();
+                    let built = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        Arc::new(snap_of(&rt3))
+                    })
+                    .await
+                    .unwrap_or_else(|_| Arc::new(Value::Null));
+                    let ms = t0.elapsed().as_millis();
+                    if ms >= 500 {
+                        tracing::info!(
+                            "snapshot build {} took {}ms (heavy-gate serialised)",
+                            rt2.engine_id(),
+                            ms
+                        );
                     }
-                    Err(_) => {
-                        rt.snap_building.store(false, Ordering::Release);
+                    if let Ok(mut g) = rt2.snap_cache.lock() {
+                        *g = Some((Instant::now(), built));
                     }
-                }
+                });
             }
             Json((*v).clone())
         }
         // Cold cache (first ever request): build off-runtime and wait, then seed
         // the cache so the very next poll is served instantly.
         None => {
+            let _pending = SnapshotPendingGuard::acquire();
             let rt2 = rt.clone();
             let permit = heavy_gate().acquire_owned().await.ok();
             let built = tokio::task::spawn_blocking(move || {
@@ -24981,17 +26678,22 @@ pub async fn snapshot(State(rt): State<RealtimeState>) -> impl IntoResponse {
 /// of riding along on every 1s snapshot.
 pub async fn closed_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
     let session_start = ist_day_start_ms();
-    let closed: Vec<Value> = rt
-        .doc()
-        .map(|d| {
-            d.closed
-                .iter()
-                .filter(|c| closed_in_session(c, session_start))
-                .rev()
-                .cloned()
-                .collect()
+    let (settings, rows) = {
+        let d = rt.doc();
+        let settings = d.as_ref().map(|d| d.settings.clone());
+        let rows = rt.closed_store.session_rows_newest_first(session_start);
+        (settings, rows)
+    };
+    let closed: Vec<Value> = rows
+        .iter()
+        .map(|c| {
+            let mut v = c.clone();
+            if let Some(settings) = &settings {
+                v["targetLab"] = closed_target_lab_view(c, settings);
+            }
+            v
         })
-        .unwrap_or_default();
+        .collect();
     let count = closed.len();
     Json(json!({ "ok": true, "closed": closed, "count": count, "sessionStart": session_start }))
 }
@@ -25124,6 +26826,8 @@ pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>
         // file cannot poison the trend read or block every entry.
         d.settings.trend_min_gap_pct = d.settings.trend_min_gap_pct.clamp(0.0, 5.0);
         d.settings.entry_max_ext_pct = d.settings.entry_max_ext_pct.clamp(0.0, 50.0);
+        d.settings.premium_chase_window_mins = d.settings.premium_chase_window_mins.clamp(0, 1440);
+        d.settings.anti_chase_max_pct = d.settings.anti_chase_max_pct.clamp(0.0, 500.0);
         // PRIMARY "Entry indicator filter" hygiene: trim, drop blanks and
         // de-duplicate so a hand-edited file or repeated POST can never grow the
         // list with duplicates (which would be harmless but noisy in the UI).
@@ -25431,7 +27135,11 @@ pub async fn reset_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -
     let what = js(&v, "what");
     if let Some(mut d) = rt.doc() {
         match what.as_str() {
-            "closed" => d.closed.clear(),
+            "closed" => {
+                rt.closed_store.clear();
+                d.closed.clear();
+                d.closed_agg = ClosedAgg::default();
+            }
             "logs" => {
                 d.logs.clear();
                 rt.clear_blockers();
@@ -25443,7 +27151,9 @@ pub async fn reset_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -
             // broker positions are deliberately left untouched so a UI reset can
             // never orphan a live trade.
             "smart" => {
+                rt.closed_store.clear();
                 d.closed.clear();
+                d.closed_agg = ClosedAgg::default();
                 d.logs.clear();
                 if rt.paper {
                     d.positions.clear();
@@ -25454,7 +27164,9 @@ pub async fn reset_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -
             // are deliberately left untouched so real broker trades are never
             // orphaned by a UI reset.
             "all" => {
+                rt.closed_store.clear();
                 d.closed.clear();
+                d.closed_agg = ClosedAgg::default();
                 d.logs.clear();
                 d.strategies.clear();
                 d.selected.clear();
@@ -25961,7 +27673,7 @@ pub async fn blockers_get(State(rt): State<RealtimeState>) -> impl IntoResponse 
         .unwrap_or((false, false, 0.0, false, false, false, 0.0));
     let connected = rt.dhan.is_connected().await;
     let feed_live = rt.dhan.feed_live();
-    let budget = rt.margin_budget();
+    let budget = rt.margin_budget_settled();
     let (locked, running) = rt.locked_margin();
     if let Some(o) = payload.as_object_mut() {
         o.insert("engineOn".into(), json!(engine_on));
@@ -26436,8 +28148,8 @@ pub async fn nifty_pane_get(State(rt): State<RealtimeState>) -> impl IntoRespons
 
 /// Top-N scoring strategies per side, used by the "AI picks" selector. Score is
 /// the same composite used by the Final list (win rate + avg + net).
-fn ai_pick_ids(d: &RtDoc) -> Vec<String> {
-    let stats = container_stats(&d.closed, &d.strategies, d.settings.broker_charges);
+fn ai_pick_ids(d: &RtDoc, agg: &ClosedAgg) -> Vec<String> {
+    let stats = container_stats_from_agg(agg, &d.strategies, d.settings.broker_charges);
     let mut by_id: HashMap<String, f64> = HashMap::new();
     for s in &stats {
         by_id.insert(js(s, "strategyId"), jf(s, "score"));
@@ -26467,7 +28179,8 @@ fn ai_pick_ids(d: &RtDoc) -> Vec<String> {
 
 pub async fn selection_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
     let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
-    Json(json!({ "ok": true, "selected": d.selected, "aiPicks": ai_pick_ids(&d) }))
+    let agg = rt.closed_store.agg();
+    Json(json!({ "ok": true, "selected": d.selected, "aiPicks": ai_pick_ids(&d, &agg) }))
 }
 
 pub async fn selection_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -> impl IntoResponse {
@@ -26525,7 +28238,8 @@ pub async fn selection_post(State(rt): State<RealtimeState>, Json(v): Json<Value
                     d.settings.ai_pick_bear = b;
                 }
                 d.settings.ai_pick = true;
-                let picks = ai_pick_ids(&d);
+                let agg = rt.closed_store.agg();
+                let picks = ai_pick_ids(&d, &agg);
                 for id in picks {
                     d.selected.insert(id, true);
                 }
@@ -26644,7 +28358,8 @@ pub async fn entry_timing_post(State(rt): State<RealtimeState>, Json(v): Json<Va
 pub async fn final_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
     let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
     let charges_on = d.settings.broker_charges;
-    Json(json!({ "ok": true, "final": final_scan(&d, &d.closed, charges_on) }))
+    let agg = rt.closed_store.agg();
+    Json(json!({ "ok": true, "final": final_scan_from_agg(&d, &agg, charges_on) }))
 }
 
 pub async fn final_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -> impl IntoResponse {
@@ -26692,7 +28407,8 @@ pub async fn final_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -
 
 pub async fn container_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
     let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
-    let stats = container_stats(&d.closed, &d.strategies, d.settings.broker_charges);
+    let agg = rt.closed_store.agg();
+    let stats = container_stats_from_agg(&agg, &d.strategies, d.settings.broker_charges);
     let bull = d.strategies.iter().filter(|s| strategy_is_bull(s)).count();
     let bear = d.strategies.len() - bull;
     let traded = stats.len();
@@ -30952,20 +32668,48 @@ mod gate_tests {
     fn net_tp_arms_at_floor_then_exits_on_giveback() {
         // Below the floor the exit never arms, however deep the drop.
         assert!(!net_tp_giveback_hit(0.0, 400.0, 500.0, 20.0));
-        // Peak crossed 500; a dip to 500 is still inside the 20% band.
-        assert!(!net_tp_giveback_hit(500.0, 600.0, 500.0, 20.0));
-        // 20% off peak 600 = 480 -> exit at or under 480.
+        // Peak crossed 500. The give-back line (600 - 20% = 480) is floored at
+        // the activation floor, so the give-back exit can never realise below
+        // ₹500: a dip to 500 already triggers, it does NOT ride down to 480.
+        assert!(net_tp_giveback_hit(500.0, 600.0, 500.0, 20.0));
         assert!(net_tp_giveback_hit(480.0, 600.0, 500.0, 20.0));
         assert!(net_tp_giveback_hit(400.0, 600.0, 500.0, 20.0));
+        // With a floor far below, the pure 25/20% give-back still trails above
+        // it: peak 600, floor 100 -> give-back line 480 (>= floor) is honoured.
+        assert!(!net_tp_giveback_hit(500.0, 600.0, 100.0, 20.0));
+        assert!(net_tp_giveback_hit(480.0, 600.0, 100.0, 20.0));
         // Floor 0 disables the exit entirely.
         assert!(!net_tp_giveback_hit(0.0, 600.0, 0.0, 20.0));
     }
 
     #[test]
     fn net_tp_giveback_zero_means_auto_25() {
-        // 600 - 25% = 450.
-        assert!(!net_tp_giveback_hit(460.0, 600.0, 500.0, 0.0));
+        // Floor far below the band so the 0 -> auto-25% give-back shows through:
+        // peak 600, 25% off = 450.
+        assert!(!net_tp_giveback_hit(460.0, 600.0, 100.0, 0.0));
+        assert!(net_tp_giveback_hit(450.0, 600.0, 100.0, 0.0));
+        // When the activation floor is above the 25% line (500 > 450) the exit is
+        // floored at 500 instead of booking 450 - never below the minimum.
         assert!(net_tp_giveback_hit(450.0, 600.0, 500.0, 0.0));
+        assert!(!net_tp_giveback_hit(520.0, 600.0, 500.0, 0.0));
+    }
+
+    #[test]
+    fn net_tp_per_trade_floor_respects_enabled_global_minimum() {
+        // User's reported case: global Net TP ON with min 700, per-trade From-SL
+        // target 1543 -> must NOT override the 700 floor: arm at 700.
+        assert_eq!(resolve_net_tp_floor(true, 1543.0, true, 700.0), (true, 700.0));
+        // Per-trade target tighter than the global minimum arms first.
+        assert_eq!(resolve_net_tp_floor(true, 246.0, true, 700.0), (true, 246.0));
+        // Per-trade floor still works on its own with the global switch off.
+        assert_eq!(resolve_net_tp_floor(true, 300.0, false, 700.0), (true, 300.0));
+        assert_eq!(resolve_net_tp_floor(true, 300.0, true, 0.0), (true, 300.0));
+        // No per-trade target -> normal global Net TP.
+        assert_eq!(resolve_net_tp_floor(false, 0.0, true, 700.0), (true, 700.0));
+        assert_eq!(resolve_net_tp_floor(true, 0.0, true, 700.0), (true, 700.0));
+        // Everything off -> Net TP stays off.
+        assert_eq!(resolve_net_tp_floor(false, 0.0, false, 700.0), (false, 0.0));
+        assert_eq!(resolve_net_tp_floor(true, 0.0, false, 700.0), (false, 0.0));
     }
 
     #[test]
@@ -31276,6 +33020,91 @@ mod gate_tests {
             net <= pnl + 0.01,
             "paper net PnL deducts charges (net {net} <= gross {pnl})"
         );
+    }
+
+    #[test]
+    fn engine_trigger_exits_are_trigger_level_but_manual_is_not() {
+        for r in [
+            "STOP_LOSS",
+            "TRAIL_SL",
+            "TRAIL_SL_PCT",
+            "TRAIL_SL_PTS",
+            "TRAIL_SL_BOTH",
+            "NET_TP",
+            "TREND_TARGET",
+            "TARGET",
+        ] {
+            assert!(exit_price_is_trigger_level(r), "{r} must book at trigger level");
+        }
+        for r in ["MANUAL", "RECOVERED", "FILTER_FLIP", "TIME_STOP", "REGIME_FLIP", "TREND_EXIT"] {
+            assert!(!exit_price_is_trigger_level(r), "{r} must keep the realistic book fill");
+        }
+    }
+
+    #[test]
+    fn closed_target_lab_view_never_borrows_live_plan() {
+        let mut settings = Settings::default();
+        settings.target_auto_on = true;
+        settings.target_min_confidence = 60.0;
+        // No attached plan -> Null, never today's live plan.
+        let bare = json!({
+            "side": "BUY",
+            "tradingSymbol": "NIFTY-Oct2026-22450-PE",
+            "exchangeSegment": "NSE_FNO",
+        });
+        assert!(closed_target_lab_view(&bare, &settings).is_null());
+        // Attached plan -> frozen view pinned to CLOSED with raw plan status.
+        let done = json!({
+            "side": "BUY",
+            "tradingSymbol": "NIFTY-Oct2026-22450-PE",
+            "exchangeSegment": "NSE_FNO",
+            "reason": "TREND_TARGET",
+            "targetPlan": {
+                "underlying": "NIFTY",
+                "securityId": 13,
+                "exchangeSegment": "IDX_I",
+                "direction": -1,
+                "target": 22500.0,
+                "target2": 22450.0,
+                "stop": 22650.0,
+                "confidence": 72.0,
+                "spot": 22550.0,
+                "asOf": now_ms(),
+                "expiresAt": now_ms() + 60_000,
+            },
+        });
+        let v = closed_target_lab_view(&done, &settings);
+        assert_eq!(v["status"], json!("CLOSED"));
+        assert_eq!(v["planStatus"], json!("ACTIVE"));
+        assert_eq!(v["driven"], json!("TREND_TARGET"));
+        assert_eq!(v["attached"], json!(true));
+        assert_eq!(v["target"], json!(22500.0));
+    }
+
+    #[tokio::test]
+    async fn paper_engine_trigger_exits_book_at_trigger_not_book_touch() {
+        // STOP_LOSS / TARGET carry the trigger price itself and must book there,
+        // so a wide/gappy book touch cannot realise a worse P&L than the rule.
+        let rt = RealtimeState::new_paper(crate::broker::DhanState::new(
+            crate::market::MarketState::new(),
+        ));
+        seed_mid_ltp(&rt, 7_301, "NSE_FNO", 84.0, 80.0, 84.0);
+        let mut s = Settings::default();
+        s.paper_bid_ask_on = true;
+        s.paper_bid_ask_rs = 1.0;
+        s.paper_bid_ask_pct = 0.0;
+        s.paper_slippage_bps = 10.0;
+        seed_open_position(&rt, "trig1", 7_301, "NSE_FNO", 100.0, 10, 90.0);
+        if let Some(mut d) = rt.doc() {
+            d.settings = s;
+            d.positions[0]["overallSl"] = json!(90.0);
+        }
+        let res = rt.close_position("trig1", "STOP_LOSS", 90.0).await;
+        assert!(res.is_ok(), "trigger close must book: {res:?}");
+        let d = rt.doc().unwrap();
+        let c = d.closed.iter().rev().find(|c| js(c, "reason") == "STOP_LOSS").expect("closed row");
+        assert!((jf(c, "exit") - 90.0).abs() < 1e-9, "SL booked at trigger, not book touch: {}", jf(c, "exit"));
+        assert!((jf(c, "pnl") - (-100.0)).abs() < 0.01, "pnl at trigger level: {}", jf(c, "pnl"));
     }
 
     #[test]
@@ -32722,6 +34551,31 @@ mod gate_tests {
         crate::shared_margin::set_total_for_test("paper", 0.0);
     }
 
+    #[test]
+    fn paper_pool_settles_loss_immediate_profit_next_day() {
+        // Broker-style settlement for the PAPER margin pool: a realized loss
+        // bites at once, while a positive P&L is credited only on the NEXT IST
+        // day. `paper_wallet_of` (the P&L ledger) keeps the old instant view.
+        let today = now_ms();
+        let yesterday = ist_day_start_ms() - 1_000;
+        let loss_today = json!({ "pnl": -10_000.0, "closedAt": today });
+        let profit_yesterday = json!({ "pnl": 15_000.0, "closedAt": yesterday });
+        let profit_today = json!({ "pnl": 8_000.0, "closedAt": today });
+        let loss_yesterday = json!({ "pnl": -4_000.0, "closedAt": yesterday });
+
+        // Today's loss reduces the pool immediately.
+        assert!((paper_pool_pnl(&[loss_today.clone()], false) - -10_000.0).abs() < 1e-9);
+        // Today's profit is NOT credited yet.
+        assert!((paper_pool_pnl(&[profit_today.clone()], false) - 0.0).abs() < 1e-9);
+        // Yesterday's profit IS credited today.
+        assert!((paper_pool_pnl(&[profit_yesterday.clone()], false) - 15_000.0).abs() < 1e-9);
+        // Yesterday's loss is already baked in, still carried (never refunded).
+        assert!((paper_pool_pnl(&[loss_yesterday.clone()], false) - -4_000.0).abs() < 1e-9);
+        // Combined: -10k (today loss) + 15k (yesterday profit) + 0 (today profit) - 4k.
+        let all = [loss_today, profit_today, profit_yesterday, loss_yesterday];
+        assert!((paper_pool_pnl(&all, false) - 1_000.0).abs() < 1e-9);
+    }
+
     // --- Engine controls: timeframe / MTF / auto-lots wiring -----------------
 
     #[test]
@@ -33736,42 +35590,16 @@ mod gate_tests {
     }
 
     #[test]
-    fn exchange_sessions_gate_closed_market_but_keep_commodities_till_2300() {
-        // Epoch seed: 1970-01-05 (day 4) is a Monday; day 2 = Saturday, day 3 =
-        // Sunday. `ist(day, h, m)` builds the matching IST wall-clock instant.
-        let ist = |day: i64, h: i64, m: i64| day * 86_400 + h * 3_600 + m * 60 - 19_800;
-        let mon = 4;
-        let sat = 2;
-        let sun = 3;
-
-        // NSE: 09:15-15:30 inclusive, weekdays only.
-        assert!(!nse_session_open(ist(mon, 9, 0)), "cash pre-open is not a session");
-        assert!(nse_session_open(ist(mon, 9, 15)));
-        assert!(nse_session_open(ist(mon, 15, 30)));
-        assert!(!nse_session_open(ist(mon, 15, 31)));
-        assert!(!nse_session_open(ist(sat, 10, 0)));
-        assert!(!nse_session_open(ist(sun, 10, 0)));
-
-        // MCX: 09:00-23:00 inclusive, weekdays only.
-        assert!(mcx_session_open(ist(mon, 9, 0)));
-        assert!(mcx_session_open(ist(mon, 15, 31)), "commodities still trade after the cash close");
-        assert!(mcx_session_open(ist(mon, 22, 59)));
-        assert!(!mcx_session_open(ist(mon, 23, 1)), "commodity evening session ends at 23:00");
-        assert!(!mcx_session_open(ist(sat, 10, 0)));
-        assert!(!mcx_session_open(ist(sun, 20, 0)));
-
-        // Per-instrument decision: a closed cash/F&O market blocks non-commodity
-        // entries, while commodities keep running till 23:00. The operator window
-        // only narrows the non-commodity side.
-        let evening = ist(mon, 20, 0);
-        assert!(strat_session_open(StratCat::Comm, false, evening), "MCX commodity trades in the evening even with the operator window closed");
-        assert!(!strat_session_open(StratCat::Fno, true, evening), "F&O blocked once the cash market is closed");
-        assert!(!strat_session_open(StratCat::Index, true, evening), "index blocked once the cash market is closed");
-        let morning = ist(mon, 10, 0);
-        assert!(strat_session_open(StratCat::Fno, true, morning));
-        assert!(!strat_session_open(StratCat::Fno, false, morning), "operator window still narrows the day side");
-        assert!(strat_session_open(StratCat::Comm, false, morning), "commodities ignore the operator window");
-        assert!(!strat_session_open(StratCat::Comm, true, ist(sun, 12, 0)), "weekend blocks everything");
+    fn exchange_session_hours_no_longer_gate_entries() {
+        // No exchange clock gate: operator settings are the only timing
+        // authority. Commodities ignore even the operator window (as before);
+        // everything else follows it.
+        assert!(strat_entry_allowed(StratCat::Comm, false), "commodities trade regardless of operator window");
+        assert!(strat_entry_allowed(StratCat::Comm, true));
+        assert!(strat_entry_allowed(StratCat::Fno, true));
+        assert!(strat_entry_allowed(StratCat::Index, true));
+        assert!(!strat_entry_allowed(StratCat::Fno, false), "operator window still narrows the day side");
+        assert!(!strat_entry_allowed(StratCat::Index, false));
     }
 
     fn pos(sid: i64, side: &str, entry: f64, ltp: f64, sl: f64, tp: f64, trail: f64, qty: i64) -> Value {
@@ -35028,5 +36856,264 @@ mod pnl_match_tests {
             &ltp(1001, 100.0),
         );
         assert_eq!(offline["status"], "offline");
+    }
+}
+
+#[cfg(test)]
+mod closed_store_tests {
+    use super::*;
+
+    fn temp_archive(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "algodhan-closed-test-{}-{}-{}.closed.ndjson",
+            std::process::id(),
+            tag,
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn row(id: &str, day_ms: i64, pnl: f64, net: f64, strat: &str, reason: &str) -> Value {
+        json!({
+            "id": id,
+            "positionId": format!("pos-{id}"),
+            "strategyId": format!("sid-{strat}"),
+            "strategyName": strat,
+            "closedAt": day_ms,
+            "pnl": pnl,
+            "netPnl": net,
+            "charges": (pnl - net).abs(),
+            "reason": reason,
+            "symbol": "NIFTY",
+            "tradingSymbol": "NIFTY-TEST",
+            "securityId": 13,
+            "side": "BUY",
+            "qty": 10,
+            "entry": 100.0,
+            "exit": 100.0 + pnl,
+        })
+    }
+
+    fn day_start(days_ago: i64) -> i64 {
+        ist_day_start_ms() - days_ago * 86_400_000 + 60_000
+    }
+
+    #[test]
+    fn archive_appends_and_aggregates_match_full_scan() {
+        let path = temp_archive("agg");
+        let store = ClosedStore::open(path.clone());
+        let rows = vec![
+            row("c1", day_start(2), 100.0, 90.0, "S1", "NET_TP"),
+            row("c2", day_start(2), -40.0, -50.0, "S1", "STOP_LOSS"),
+            row("c3", day_start(1), 70.0, 60.0, "S2", "MANUAL"),
+            row("c4", day_start(0), 25.0, 15.0, "S2", "NET_TP"),
+        ];
+        for r in &rows {
+            store.append(r);
+        }
+        let full = ClosedAgg::from_rows(&rows);
+        let agg = store.agg();
+        assert_eq!(agg, full);
+        assert_eq!(agg.count, 4);
+        assert_eq!(agg.gross_realized, 155.0);
+        assert_eq!(agg.net_realized, 115.0);
+        assert_eq!(agg.wins(true), 3);
+        assert_eq!(agg.losses(true), 1);
+        assert_eq!(agg.charges_total, 40.0);
+
+        // Re-opening the archive replays the same ledger + aggregate.
+        let reopened = ClosedStore::open(path);
+        assert_eq!(reopened.count(), 4);
+        assert_eq!(reopened.agg(), full);
+        assert_eq!(reopened.rows().len(), 4);
+    }
+
+    #[test]
+    fn append_updates_existing_row_by_id_without_duplicating() {
+        let path = temp_archive("update");
+        let store = ClosedStore::open(path);
+        let mut r = row("c1", day_start(0), 100.0, 90.0, "S1", "MANUAL");
+        store.append(&r);
+        r["exitPending"] = json!(true);
+        r["reason"] = json!("RECOVERED");
+        r["netPnl"] = json!(80.0);
+        store.append(&r);
+        assert_eq!(store.count(), 1);
+        assert_eq!(store.agg().net_realized, 80.0);
+        let rows = store.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(js(&rows[0], "reason"), "RECOVERED");
+        assert_eq!(jb(&rows[0], "exitPending"), true);
+        // Re-open also dedupes the replayed update line.
+        let reopened = ClosedStore::open(store.path.clone());
+        assert_eq!(reopened.count(), 1);
+        assert_eq!(js(&reopened.rows()[0], "reason"), "RECOVERED");
+    }
+
+    #[test]
+    fn absorb_doc_migrates_legacy_rows_and_compacts_doc() {
+        let path = temp_archive("migrate");
+        let store = ClosedStore::open(path.clone());
+        let mut doc = RtDoc::default();
+        let legacy: Vec<Value> = (0..60)
+            .map(|i| row(&format!("old{i}"), day_start(0), i as f64, i as f64 - 1.0, "S", "MANUAL"))
+            .collect();
+        doc.closed = legacy.clone();
+        let spilled = store.absorb_doc(&mut doc);
+        assert!(spilled, "doc must be rewritten when compacted");
+        assert_eq!(doc.closed.len(), CLOSED_RECENT_CAP);
+        assert_eq!(doc.closed_agg.count, 60);
+        assert_eq!(store.count(), 60);
+        assert_eq!(doc.closed_agg, store.agg());
+        // Only the newest slice stays in the doc.
+        assert_eq!(js(&doc.closed[0], "id"), "old20");
+        assert_eq!(js(&doc.closed[39], "id"), "old59");
+        // A second absorb is a no-op (archive already holds everything).
+        let again = store.absorb_doc(&mut doc);
+        assert!(!again);
+        assert_eq!(store.count(), 60);
+        // Re-open sees all 60 rows from the archive file.
+        let reopened = ClosedStore::open(path);
+        assert_eq!(reopened.count(), 60);
+    }
+
+    #[test]
+    fn session_slice_helpers_only_expose_current_ist_session() {
+        let path = temp_archive("session");
+        let store = ClosedStore::open(path);
+        for i in 0..50 {
+            let day = if i % 5 == 0 { day_start(1) } else { day_start(0) };
+            store.append(&row(&format!("s{i}"), day, 10.0, 9.0, "S", "MANUAL"));
+        }
+        let start = ist_day_start_ms();
+        let (count, newest) = store.session_count_and_newest(start, 40);
+        assert_eq!(count, 40, "only today's IST closes count");
+        assert_eq!(newest.len(), 40);
+        assert!(newest.iter().all(|r| jb(r, "exitPending") == false));
+        assert_eq!(store.session_rows_newest_first(start).len(), 40);
+        // The full ledger still has all 50 rows.
+        assert_eq!(store.count(), 50);
+    }
+
+    #[test]
+    fn clear_and_replace_all_rewrite_archive() {
+        let path = temp_archive("replace");
+        let store = ClosedStore::open(path.clone());
+        store.append(&row("a", day_start(0), 10.0, 9.0, "S", "MANUAL"));
+        store.append(&row("b", day_start(0), 20.0, 19.0, "S", "MANUAL"));
+        store.replace_all(vec![
+            row("x", day_start(1), 5.0, 4.0, "S", "MANUAL"),
+            row("x", day_start(1), 6.0, 5.0, "S", "MANUAL"),
+        ]);
+        assert_eq!(store.count(), 1, "duplicate keys collapse on import");
+        assert_eq!(store.agg().gross_realized, 6.0);
+        let reopened = ClosedStore::open(path.clone());
+        assert_eq!(reopened.count(), 1);
+        assert_eq!(js(&reopened.rows()[0], "id"), "x");
+
+        store.clear();
+        assert_eq!(store.count(), 0);
+        assert_eq!(store.agg().count, 0);
+        assert_eq!(ClosedStore::open(path).count(), 0);
+    }
+
+    #[test]
+    fn pending_exit_reconciliation_updates_archive_row_once() {
+        let path = temp_archive("pending");
+        let store = ClosedStore::open(path);
+        let mut r = row("p1", day_start(0), 0.0, 0.0, "S", "MANUAL");
+        r["exitPending"] = json!(true);
+        r["exitOrderIds"] = json!(["oid1"]);
+        r["positionId"] = json!("pos1");
+        r["side"] = json!("BUY");
+        r["qty"] = json!(10);
+        r["entry"] = json!(100.0);
+        store.append(&r);
+        assert_eq!(store.pending_exit_order_ids(), vec!["oid1".to_string()]);
+        let mut map = HashMap::new();
+        map.insert("oid1".to_string(), (105.5, 10, "TRADED".to_string()));
+        let (changed, refresh) = store.reconcile_pending_exits(&map);
+        assert!(changed);
+        assert!(refresh);
+        assert!(store.pending_exit_order_ids().is_empty());
+        let rows = store.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(jb(&rows[0], "exitPending"), false);
+        assert!((jf(&rows[0], "exit") - 105.5).abs() < 1e-9);
+        assert!((jf(&rows[0], "pnl") - 55.0).abs() < 1e-9);
+        // No pending rows left -> a second reconcile is a no-op.
+        let (changed2, refresh2) = store.reconcile_pending_exits(&map);
+        assert!(!changed2);
+        assert!(!refresh2);
+    }
+
+    #[tokio::test]
+    async fn export_import_round_trip_keeps_full_archive_ledger() {
+        let rt = RealtimeState::new_paper3(crate::broker::DhanState::new(
+            crate::market::MarketState::new(),
+        ));
+        {
+            let mut d = rt.doc().unwrap();
+            d.closed.clear();
+            d.closed_agg = ClosedAgg::default();
+        }
+        rt.closed_store.clear();
+        for i in 0..45 {
+            rt.closed_store.append(&row(
+                &format!("rt{i}"),
+                day_start(0),
+                10.0 + i as f64,
+                9.0 + i as f64,
+                "S",
+                "MANUAL",
+            ));
+        }
+        let mut held = rt.doc().unwrap();
+        sync_closed_doc(&mut held, &rt.closed_store);
+        drop(held);
+        let exported = rt.export_state();
+        assert_eq!(
+            exported["closed"].as_array().unwrap().len(),
+            45,
+            "backup must carry the full ledger"
+        );
+        rt.closed_store.clear();
+        {
+            let mut d = rt.doc().unwrap();
+            d.closed.clear();
+            d.closed_agg = ClosedAgg::default();
+        }
+        let restored = rt.import_state(&exported).expect("import must succeed");
+        assert!(restored >= 45);
+        assert_eq!(rt.closed_store.count(), 45);
+        assert_eq!(rt.doc().unwrap().closed.len(), CLOSED_RECENT_CAP);
+    }
+
+    #[tokio::test]
+    async fn snapshot_ships_only_bounded_session_slice_with_full_count() {
+        let rt = RealtimeState::new_paper3(crate::broker::DhanState::new(
+            crate::market::MarketState::new(),
+        ));
+        rt.closed_store.clear();
+        for i in 0..45 {
+            rt.closed_store.append(&row(
+                &format!("sn{i}"),
+                day_start(0),
+                10.0,
+                9.0,
+                "S",
+                "MANUAL",
+            ));
+        }
+        if let Some(mut d) = rt.doc() {
+            sync_closed_doc(&mut d, &rt.closed_store);
+            d.positions.clear();
+        }
+        let snap = snap_of(&rt);
+        assert_eq!(snap["closedCount"], json!(45));
+        assert_eq!(snap["closed"].as_array().unwrap().len(), 40);
+        assert_eq!(snap["stats"]["total"], json!(45));
     }
 }

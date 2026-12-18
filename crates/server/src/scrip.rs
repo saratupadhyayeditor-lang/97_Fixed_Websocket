@@ -93,8 +93,13 @@ fn mcx_lot_override(trading_symbol: &str) -> f64 {
         "SILVER100" => 100.0,
         "CRUDEOIL" => 100.0,
         "CRUDEOILM" => 10.0,
-        "NATURALGAS" => 250.0,
-        "NATGASMINI" => 125.0,
+        // MCX contract sizes in the exchange's quote unit (MMBtu). The Dhan
+        // scrip master reports SEM_LOT_UNITS = 1 for every MCX future, so these
+        // hardcoded values are the real lot. Natural Gas main is 1250 MMBtu and
+        // the Mini is 250 MMBtu - mixing them up (main -> 250) sized the order
+        // 5x too small, the exact "main commodity gets the Mini lot" bug.
+        "NATURALGAS" => 1250.0,
+        "NATGASMINI" => 250.0,
         "COPPER" => 2500.0,
         "ALUMINIUM" => 5000.0,
         "ALUMINI" => 1000.0,
@@ -102,14 +107,25 @@ fn mcx_lot_override(trading_symbol: &str) -> f64 {
         "LEADMINI" => 1000.0,
         "ZINC" => 5000.0,
         "ZINCMINI" => 1000.0,
-        "NICKEL" => 250.0,
-        "MENTHAOIL" => 960.0,
+        // Nickel main is 1500 kg; the old 250 value sized orders ~6x too small.
+        "NICKEL" => 1500.0,
+        // Agri / steel / others. The Dhan master reports lot 1 for every MCX
+        // future, so these are the real contract multipliers (quote-units per
+        // lot) taken from the MCX contract specs, cross-checked against the
+        // Upstox master (`MCX_FO` lot_size) and the exchange freeze-quantity x
+        // contract-value sanity cap. Mentha Oil is 360 kg (was wrongly 960),
+        // Cardamom 100 kg (was 120), Kapas 4 bales (was the placeholder 1).
+        "MENTHAOIL" => 360.0,
         "COTTON" => 25.0,
-        "COTTONOIL" => 10000.0,
-        "KAPAS" => 1.0,
-        "CARDAMOM" => 120.0,
-        "STEELREBAR" => 10000.0,
-        "ELECDMBL" => 10000.0,
+        // Cotton oil / steel rebar / electrode / sunflower oil are small
+        // contracts quoted per 10kg-1MT; the old 10000 placeholder multiplied
+        // order value into the hundreds of crores and was wrong everywhere.
+        "COTTONOIL" => 5.0,
+        "STEELREBAR" => 5.0,
+        "ELECDMBL" => 50.0,
+        "SUNOIL" => 5.0,
+        "KAPAS" => 4.0,
+        "CARDAMOM" => 100.0,
         _ => 0.0,
     }
 }
@@ -259,6 +275,47 @@ fn normalize_expiry(expiry: &str) -> String {
 /// stale master keeps listing so the resolver never picks a dead contract.
 pub fn expiry_day(expiry: &str) -> Option<i64> {
     bs::parse_ymd(&normalize_expiry(expiry))
+}
+
+/// Extract the `MonYYYY` expiry token (e.g. `Dec2026`) from a trading symbol
+/// such as `PIIND-Dec2026-1340-PE` or `PIIND-Dec2026-FUT`. Used to make lot
+/// resolution contract-specific: Dhan lists a *different* `SEM_LOT_UNITS` per
+/// expiry when the exchange revises a market lot, so grabbing "the first
+/// futures row" sized a Dec option with a Jan/Feb lot (PIIND Dec = 175 but
+/// Jan/Feb = 225 - the qty was booked 28% too large).
+fn month_year_token(s: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i + 7 <= n {
+        if b[i..i + 3].iter().all(|c| c.is_ascii_alphabetic())
+            && b[i + 3..i + 7].iter().all(|c| c.is_ascii_digit())
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && (i + 7 == n || !b[i + 7].is_ascii_digit())
+        {
+            let mon = s[i..i + 3].to_ascii_uppercase();
+            if MONTHS.contains(&mon.as_str()) {
+                return Some(format!("{}{}", mon, &s[i + 3..i + 7]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Nearest live expiry among the given rows: earliest expiry on/after `today`,
+/// else the least-past one. Deterministic replacement for "the first row".
+fn nearest_expiry_row<'a>(rows: &[&'a FutRow], today: i64) -> Option<&'a FutRow> {
+    rows.iter()
+        .copied()
+        .min_by_key(|r| match expiry_day(&r.expiry) {
+            Some(d) if d >= today => (0i64, d),
+            Some(d) => (1i64, -d),
+            None => (2i64, 0),
+        })
 }
 
 /// Clamp a scrip-master tick to a value that is safe for an exchange price.
@@ -782,6 +839,8 @@ impl Scrip {
             }
         }
         let exch = scrip_exch(segment);
+        let want_my = month_year_token(symbol_name);
+        let today = today_days();
         for prefix in prefixes {
             for instr in ["FUTIDX", "FUTSTK", "FUTCOM"] {
                 let all = self.fo_rows(&prefix, instr);
@@ -798,7 +857,19 @@ impl Scrip {
                         seg
                     }
                 };
-                let row = filtered.first()?;
+                // Prefer the row for the exact expiry this contract belongs to
+                // (so a Dec option uses Dec's lot, not a Jan/Feb lot). When the
+                // caller passed a plain underlying, take the nearest live expiry
+                // so the "current" contract's lot wins deterministically.
+                let row = match want_my.as_deref() {
+                    Some(my) => filtered
+                        .iter()
+                        .copied()
+                        .find(|r| month_year_token(&r.trading_symbol).as_deref() == Some(my))
+                        .or_else(|| nearest_expiry_row(&filtered, today)),
+                    None => nearest_expiry_row(&filtered, today),
+                };
+                let Some(row) = row else { continue };
                 if !(row.lot > 0.0) {
                     continue;
                 }
