@@ -436,6 +436,16 @@ pub struct MarketState {
     /// the write instant at the single write chokepoint (`set_quote_owned`) so a
     /// missing/stale exit LTP is detected BEFORE it books a wrong SL/target.
     quote_at: Arc<Mutex<HashMap<String, i64>>>,
+    /// Wall-clock (ms) of the last write that carried a valid two-sided book
+    /// (bid > 0, ask > 0, ask >= bid). A quote may keep ticking its LTP on a
+    /// depthless packet while the bid/ask it once had is carried forward - this
+    /// stamp lets execution tell a FRESH book from a fossil and refuse to trade
+    /// on depth that is no longer live.
+    book_at: Arc<Mutex<HashMap<String, i64>>>,
+    /// Per-quote running book LOW-water (best ask low for shorts), so a short
+    /// paper leg's profit peak can be measured off its mark (the ask) the same
+    /// way a long's is measured off the bid high-water.
+    low_water: Arc<Mutex<HashMap<String, f64>>>,
 }
 
 /// A live, tick-maintained candle series.
@@ -478,6 +488,8 @@ impl MarketState {
             locked_keys: Arc::new(Mutex::new(HashSet::new())),
             high_water: Arc::new(Mutex::new(HashMap::new())),
             quote_at: Arc::new(Mutex::new(HashMap::new())),
+            book_at: Arc::new(Mutex::new(HashMap::new())),
+            low_water: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -693,6 +705,12 @@ impl MarketState {
     /// Carries the *previous* print's LTP forward as `prev_ltp` so consumers can
     /// read a premium's own tick-to-tick direction (the "+/-" of the LTP itself)
     /// without ever recomputing a change against a previous close.
+    ///
+    /// Also carries a previously-known two-sided book (bid/ask + `book_at`)
+    /// forward when the incoming write is depthless (a Ticker-mode packet or a
+    /// packet missing depth). The REST quote snapshot and the option-chain seed
+    /// publish real depth that the LTP-only packets then tick around; without
+    /// the carry the book would blink out on every trade tick.
     pub fn set_quote(&self, key: String, value: Value) {
         if self.is_locked(&key) {
             return;
@@ -721,6 +739,48 @@ impl MarketState {
                 }
             }
         }
+        let incoming_book = value
+            .get("bid")
+            .and_then(|v| v.as_f64())
+            .zip(value.get("ask").and_then(|v| v.as_f64()))
+            .filter(|(b, a)| *b > 0.0 && *a > 0.0 && *a >= *b);
+        if incoming_book.is_none() {
+            if let Some(prev) = g.get(&key) {
+                let prev_book = prev
+                    .get("bid")
+                    .and_then(|v| v.as_f64())
+                    .zip(prev.get("ask").and_then(|v| v.as_f64()))
+                    .filter(|(b, a)| *b > 0.0 && *a > 0.0 && *a >= *b);
+                if let Some((pb, pa)) = prev_book {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.entry("bid".to_string()).or_insert_with(|| json!(pb));
+                        obj.entry("ask".to_string()).or_insert_with(|| json!(pa));
+                        let prev_at = prev
+                            .get("book_at")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        if prev_at > 0 {
+                            obj.entry("book_at".to_string()).or_insert_with(|| json!(prev_at));
+                        }
+                    }
+                }
+            }
+        } else {
+            let at = now_millis();
+            if at > 0 {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("book_at".to_string(), json!(at));
+                }
+                if let Ok(mut m) = self.book_at.lock() {
+                    m.insert(key.clone(), at);
+                }
+            }
+        }
+        let book_after = value
+            .get("bid")
+            .and_then(|v| v.as_f64())
+            .zip(value.get("ask").and_then(|v| v.as_f64()))
+            .filter(|(b, a)| *b > 0.0 && *a > 0.0 && *a >= *b);
         g.insert(key.clone(), value);
         drop(g);
         // Ratchet the high-water at the write point (the ONLY place the latest
@@ -731,6 +791,15 @@ impl MarketState {
                 m.insert(key.clone(), now_millis());
             }
             self.raise_high(&key, last_ltp);
+        }
+        // The exit-side touch (best BID for a long) is what paper positions are
+        // marked and triggered against, so its high-water must be tracked
+        // separately from the traded LTP high.
+        if let Some((bid, ask)) = book_after {
+            self.raise_high(&format!("{key}|bid"), bid);
+            self.raise_high(&format!("{key}|ask"), ask);
+            self.lower_low(&format!("{key}|ask"), ask);
+            self.lower_low(&format!("{key}|bid"), bid);
         }
     }
 
@@ -747,6 +816,77 @@ impl MarketState {
             return None;
         }
         Some((now - at).max(0))
+    }
+
+    /// Age in milliseconds of the last two-sided-book-bearing write for `key`.
+    /// `None` when no valid bid/ask has ever been seen for the key. A carried-
+    /// forward book keeps its ORIGINAL stamp, so a fossil book shows its true
+    /// age instead of looking fresh because its LTP kept ticking.
+    pub fn book_age_ms(&self, key: &str) -> Option<i64> {
+        let at = self.book_at.lock().ok().and_then(|m| m.get(key).copied())?;
+        if at <= 0 {
+            return None;
+        }
+        let now = now_millis();
+        if now <= 0 {
+            return None;
+        }
+        Some((now - at).max(0))
+    }
+
+    /// The live two-sided book for `key` ONLY when it is younger than
+    /// `max_age_ms`: `Some((bid, ask, age_ms))`. Stale or missing books are
+    /// returned as `None` so callers can refuse to price off a frozen touch.
+    pub fn fresh_book(&self, key: &str, max_age_ms: i64) -> Option<(f64, f64, i64)> {
+        let age = self.book_age_ms(key)?;
+        if age > max_age_ms {
+            return None;
+        }
+        let q = self.quotes.lock().ok()?;
+        let v = q.get(key)?;
+        let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if bid > 0.0 && ask > 0.0 && ask >= bid {
+            Some((bid, ask, age))
+        } else {
+            None
+        }
+    }
+
+    /// Test-only: backdate the book freshness stamp for `key` by `age_ms` so a
+    /// test can exercise the stale-book guard without sleeping.
+    #[cfg(test)]
+    pub fn age_book_for_test(&self, key: &str, age_ms: i64) {
+        if let Ok(mut m) = self.book_at.lock() {
+            if let Some(at) = m.get_mut(key) {
+                *at = now_millis() - age_ms.max(0);
+            }
+        }
+    }
+
+    /// Record a valid two-sided book directly (used by quote seeders that fill
+    /// the cache without going through `set_quote`). Keeps `book_at` in step.
+    pub fn mark_book(&self, key: &str) {
+        if let Ok(mut m) = self.book_at.lock() {
+            m.insert(key.to_string(), now_millis());
+        }
+    }
+
+    /// Drop the cached bid/ask and its freshness stamp for `key` (the LTP is
+    /// kept). Used when a quote snapshot proves the instrument currently has no
+    /// live two-sided depth, so a carried-forward fossil book is not mistaken
+    /// for a live touch.
+    pub fn clear_book(&self, key: &str) {
+        if let Ok(mut m) = self.book_at.lock() {
+            m.remove(key);
+        }
+        if let Ok(mut g) = self.quotes.lock() {
+            if let Some(obj) = g.get_mut(key).and_then(|v| v.as_object_mut()) {
+                obj.remove("bid");
+                obj.remove("ask");
+                obj.remove("book_at");
+            }
+        }
     }
 
     /// Raise the recorded high-water LTP for `key` to at least `ltp`.
@@ -768,11 +908,36 @@ impl MarketState {
             .unwrap_or(0.0)
     }
 
+    fn lower_low(&self, key: &str, ltp: f64) {
+        if let Ok(mut h) = self.low_water.lock() {
+            let e = h.entry(key.to_string()).or_insert(0.0);
+            if *e <= 0.0 || ltp < *e {
+                *e = ltp;
+            }
+        }
+    }
+
+    /// Lowest price seen for `key` since the last `reset_high` (0.0 if none).
+    pub fn low_of(&self, key: &str) -> f64 {
+        self.low_water
+            .lock()
+            .ok()
+            .and_then(|h| h.get(key).copied())
+            .unwrap_or(0.0)
+    }
+
     /// Seed/reset the high-water for `key` to `seed` (the entry price). Called
     /// when a position opens so the peak is measured from entry, never from a
     /// higher print that happened before the trade existed. `seed <= 0` clears it.
     pub fn reset_high(&self, key: &str, seed: f64) {
         if let Ok(mut h) = self.high_water.lock() {
+            if seed > 0.0 {
+                h.insert(key.to_string(), seed);
+            } else {
+                h.remove(key);
+            }
+        }
+        if let Ok(mut h) = self.low_water.lock() {
             if seed > 0.0 {
                 h.insert(key.to_string(), seed);
             } else {

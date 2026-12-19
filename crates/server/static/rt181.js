@@ -1441,7 +1441,6 @@ function shell() {
         <label class="rtom-f" style="color:#66ccff" title="Charge-based Net TP: ON hone par har executed trade ka Net TP target khud = (multiplier) x us trade ke total round-trip charges (entry+exit) par set ho jayega - per tab, per symbol, per lot. Global Net TP target bhi ON ho to jo chhota (pehle cross hone wala) target hai wahi floor banega. Blank/0 multiplier = default 5x. OFF = normal Net TP jaisa."><input type="checkbox" id="rtEngNetTpCharges"> Net TP = Charges × <input type="number" id="rtEngNetTpChargesMult" step="1" min="0" style="width:48px" placeholder="5 auto"> x</label>
         <label class="rtom-f" style="color:#ff5252" title="Premium-chase guard (STRICT, default OFF). ON: agar usi contract par pichhli entry se is window ke andar premium ZYADA (mehenga) ho, to nayi entry block ho jayegi - extended top par 'green-chase' loss rukega. OFF (default): guard poori tarah band, purana behaviour. Window 0 = koi time limit nahi."><input type="checkbox" id="rtEngChaseGuard"> Premium-chase guard (no re-entry at a higher premium) · Window <input type="number" id="rtEngChaseGuardWin" step="1" min="0" style="width:56px" placeholder="30"> min</label>
         <label class="rtom-f" style="color:#ff5252" title="Anti-chase guard (STRICT, default OFF). ON: nayi entry block ho jayegi agar RESOLVED OPTION contract ka premium aaj already itna % upar chala gaya ho (day-change %). Option premium 10-20x leveraged hota hai, isliye underlying EMA9 band ke andar hote hue bhi CE/PE +40-100% ho sakta hai - us extended top ko kharidna hi 'green-chase' loss hai. EMA9 extension guard sirf UNDERLYING dekhta hai, premium move nahi. OFF (default) = guard poori tarah band, purana behaviour. Cap 0 = cap off."><input type="checkbox" id="rtEngAntiChase"> Anti-chase guard (no entry on an extended premium) · Max <input type="number" id="rtEngAntiChaseMax" step="1" min="0" style="width:56px" placeholder="25"> %</label>
-        <label class="rtom-f" style="color:#ff7043" title="Real-market strict mode (default OFF, per-tab). ON: paper bilkul real broker jaisa behave karega - entry BUY best ASK par aur exit SELL best BID par fill hogi (adverse slippage + tick-snap ke saath), aur har position LTP par mark hogi (mid par nahi) - yani entry ke turant baad wahi chhota spread-sized grey loss dikhega jo real terminal par dikhta hai. OFF (default): purana model (signal LTP par half-spread cross, mid par mark) - kuch nahi badlega. Live (real) fills par iska koi asar nahi."><input type="checkbox" id="rtEngStrictReal"> Real-market strict mode (fill at bid/ask, mark at LTP)</label>
         <label class="rtom-f" title="Lot size (per-lot qty). Khaali chhodne par engine har contract ka actual lot size Dhan scrip-master se auto fetch karta hai.">Lot size <input type="number" id="rtEngLot" step="1" min="0" style="width:64px" placeholder="auto"></label>
         <label class="rtom-f">Lots <input type="number" id="rtEngLots" step="1" min="1" style="width:56px"></label>
         <label class="rtom-f" style="color:#ffd700"><input type="checkbox" id="rtEngAutoLots"> Auto-Lot qty (OI + volume + margin)</label>
@@ -2607,7 +2606,6 @@ function syncEngineRisk() {
   setNum("rtEngChaseGuardWin", u.premiumChaseWindowMins);
   setCb("rtEngAntiChase", u.antiChaseOn);
   setNum("rtEngAntiChaseMax", u.antiChaseMaxPct);
-  setCb("rtEngStrictReal", u.strictRealOn);
   setNum("rtEngNetTpGiveback", u.netTpGivebackPct);
   setCb("rtEngPointTrailSl", u.manualPointTrailSl);
   setNum("rtEngPointTrailSlPts", u.manualPointTrailSlPoints);
@@ -3528,8 +3526,6 @@ function wire() {
   const antiCb = $("rtEngAntiChase");
   const antiMax = $("rtEngAntiChaseMax");
   if (antiCb) antiCb.onchange = () => pushSetting({ antiChaseOn: antiCb.checked });
-  const strictCb = $("rtEngStrictReal");
-  if (strictCb) strictCb.onchange = () => pushSetting({ strictRealOn: strictCb.checked });
   if (antiMax) antiMax.oninput = () => pushSetting({ antiChaseMaxPct: num(antiMax.value) || 0 });
   const ptrCb = $("rtEngPointTrailSl");
   if (ptrCb) {

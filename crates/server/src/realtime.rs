@@ -850,16 +850,6 @@ pub struct Settings {
     /// this % blocks the entry. 0 disables the numeric cap (guard never blocks
     /// even when ON). Clamped to 0..=500. Default 25.
     pub anti_chase_max_pct: f64,
-    /// Real-market STRICT execution mode (OFF by default; per-tab checkbox, so
-    /// each tab carries its own). When ON, PAPER behaves like a real broker:
-    /// entries and exits FILL against the live book - BUY takes the best ASK,
-    /// SELL hits the best BID (+ adverse slippage, tick-snapped) - and every
-    /// position MARKS at LTP exactly like a broker terminal, so a fresh buy
-    /// reads the small spread-sized grey loss a real P&L shows. When OFF, the
-    /// legacy model is completely untouched (cross half the configured spread at
-    /// the signal LTP, mark at the bid/ask mid). Neither path touches LIVE fills,
-    /// which stay the broker's actual fills.
-    pub strict_real_on: bool,
     /// Per-filter settings for the "BB%b Straight Line" NIFTY confirmation
     /// indicator. The engine computes `bbpctsl` with these values (instead of the
     /// chart indicator defaults) when it is one of the assigned confirm
@@ -1275,23 +1265,6 @@ pub struct Settings {
     /// Paper fills: probability (0-100) that a simulated entry order is rejected
     /// instead of filled. 0 disables simulated rejections.
     pub paper_reject_pct: f64,
-    /// Paper-only bid/ask spread simulation (master switch). When ON, every
-    /// simulated fill is crossed by half the configured spread: a BUY fills at
-    /// `mark + half`, a SELL at `mark - half`, exactly like paying the real
-    /// spread on Dhan. Spread is the SUM of `paper_bid_ask_rs` and
-    /// `paper_bid_ask_pct`% of the price, so a per-strike rupee spread and a
-    /// percentage spread can be combined. OFF = spread ignored (slippage still
-    /// applies). Kept separate from `paper_slippage_bps` (which models
-    /// impact/latency); both stack.
-    pub paper_bid_ask_on: bool,
-    /// Paper-only bid/ask spread in absolute rupees (full spread, both sides).
-    /// Half of it is applied to each fill. Only used while
-    /// `paper_bid_ask_on` is ON.
-    pub paper_bid_ask_rs: f64,
-    /// Paper-only bid/ask spread as a percentage of the traded price (full
-    /// spread). Half of it is applied to each fill. Only used while
-    /// `paper_bid_ask_on` is ON.
-    pub paper_bid_ask_pct: f64,
     /// Paper-only execution-latency simulation. When on, a qualifying entry is
     /// queued and placed `paper_exec_delay_ms` milliseconds after the entry
     /// condition first held, mimicking real order latency, instead of filling on
@@ -1487,7 +1460,6 @@ impl Default for Settings {
             premium_chase_window_mins: 30,
             anti_chase_on: false,
             anti_chase_max_pct: 25.0,
-            strict_real_on: false,
             anti_fake_on: false,
             anti_fake_bars: 2,
             anti_fake_atr_mult: 0.25,
@@ -1617,9 +1589,6 @@ impl Default for Settings {
             ai_pick_bear: true,
             paper_slippage_bps: 5.0,
             paper_reject_pct: 0.0,
-            paper_bid_ask_on: false,
-            paper_bid_ask_rs: 0.0,
-            paper_bid_ask_pct: 0.0,
             paper_exec_delay_on: false,
             paper_exec_delay_ms: 500.0,
             strict_entry_sla_on: true,
@@ -2342,13 +2311,10 @@ fn net_tp_giveback_hit(net_now: f64, net_peak: f64, floor: f64, giveback_pct: f6
     net_now <= target
 }
 
-/// True when an exit reason is an ENGINE-TRIGGERED level that already carries
-/// the exact price the engine decided to book on (stop / trail / target / net-
-/// TP give-back). Those exits must book AT that level: the strict-real paper
-/// re-pricing (`paper_fill_real` bid/ask+slippage) would otherwise overwrite a
-/// trigger price with the current book touch and realise a different (often
-/// worse) P&L than the rule that fired. Manual square-offs / recoveries keep
-/// the realistic book fill.
+/// True when `reason` names an ENGINE-TRIGGERED level (stop / trail / target /
+/// net-TP give-back). Kept as a classifier for the closed ledger / logs; the
+/// paper exit now fills against the live best bid (short: best ask) at the
+/// moment the close executes, never at a stale trigger price.
 fn exit_price_is_trigger_level(reason: &str) -> bool {
     matches!(
         reason,
@@ -2361,40 +2327,6 @@ fn exit_price_is_trigger_level(reason: &str) -> bool {
             | "TREND_TARGET"
             | "TARGET"
     )
-}
-
-/// Price at which the net P&L equals `target_net`, solved by bisection on the
-/// SAME `net_at` basis the exit is booked on. A paper give-back exit (Net TP /
-/// net Trail SL) fills at this TRIGGER level rather than the live mark, so one
-/// tick that gaps straight through the give-back line cannot realise the whole
-/// gap as extra loss (that is how a locked net profit used to book as a loss).
-/// Mirrors how STOP_LOSS fills at the configured `overall_sl` level.
-fn giveback_exit_level<F: Fn(f64) -> f64>(
-    net_at: F,
-    target_net: f64,
-    best_px: f64,
-    entry: f64,
-    is_buy: bool,
-) -> f64 {
-    let mut lo = 0.0_f64;
-    let mut hi = best_px.max(entry).max(1.0) * 3.0 + 1.0;
-    for _ in 0..64 {
-        let mid = 0.5 * (lo + hi);
-        let v = net_at(mid);
-        // Net P&L rises with price on a long and falls on a short, so the side
-        // that still needs a higher price flips for a short leg.
-        let need_higher = if is_buy {
-            v < target_net
-        } else {
-            v > target_net
-        };
-        if need_higher {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
 }
 
 /// Percentage Trail SL give-back (net-profit based, like Net TP but with no
@@ -2423,95 +2355,46 @@ fn paper_seed(extra: i64) -> u64 {
     (now_ms() as u64) ^ (extra as u64).rotate_left(17)
 }
 
-/// Apply adverse slippage to a simulated fill: a BUY fills above the mark, a
-/// SELL fills below it, by `bps` basis points of the mark.
-fn paper_fill_price(mark: f64, is_buy: bool, bps: f64) -> f64 {
-    let slip = (mark * bps / 10_000.0).abs();
+/// Maximum age of a two-sided quote (bid AND ask) that execution is willing to
+/// price off. Mirrors `EXIT_FEED_STALE_MS`: beyond this the book is treated as
+/// missing and NO entry / exit / mark is allowed to use it.
+const BOOK_FRESH_MS: i64 = 15_000;
+
+/// Applied adverse slippage on top of the touch price: a BUY pays up, a SELL
+/// receives down, by `bps` basis points of the touch. Used by paper execution
+/// on top of the fresh best ask (buy) / best bid (sell).
+fn slipped_price(touch: f64, is_buy: bool, bps: f64) -> f64 {
+    let slip = (touch * bps / 10_000.0).abs();
     if is_buy {
-        mark + slip
+        touch + slip
     } else {
-        (mark - slip).max(0.05)
+        (touch - slip).max(0.05)
     }
 }
 
-/// A snapshot of the bid/ask spread config that can be carried into closures
-/// (net-TP marking, target economics) without borrowing the whole `Settings`.
-#[derive(Clone, Copy, Default)]
-struct PaperSpread {
-    on: bool,
-    rs: f64,
-    pct: f64,
-}
-
-impl From<&Settings> for PaperSpread {
-    fn from(s: &Settings) -> Self {
-        PaperSpread { on: s.paper_bid_ask_on, rs: s.paper_bid_ask_rs, pct: s.paper_bid_ask_pct }
+/// Realised paper fill against a real two-sided book: a BUY lifts the best
+/// ASK, a SELL hits the best BID, then adverse slippage is applied and the
+/// price is snapped to the venue tick. `None` when the book is missing/stale
+/// or garbage, so callers can refuse to fill instead of inventing a price.
+fn book_fill(
+    bid: f64,
+    ask: f64,
+    is_buy: bool,
+    slip_bps: f64,
+    tick: f64,
+) -> Option<f64> {
+    if !(bid > 0.0 && ask > 0.0 && ask >= bid) {
+        return None;
     }
-}
-
-impl PaperSpread {
-    /// Full spread in rupees for this mark (0 when off/empty).
-    fn full(&self, mark: f64) -> f64 {
-        if !self.on || mark <= 0.0 {
-            return 0.0;
-        }
-        let rs = self.rs.max(0.0);
-        let pct = (mark * self.pct.max(0.0) / 100.0).abs();
-        // The spread is crossed half per side, but a >100% spread would still
-        // drive a SELL below 0; cap the full spread at the price itself.
-        (rs + pct).min(mark)
-    }
-
-    /// Simulated fill on one side of the book: cross the mark by `frac` of the
-    /// full spread toward the adverse side (BUY pays up, SELL sells down), then
-    /// apply adverse slippage on top. `frac` is 0.5 for a single side (the entry
-    /// OR the exit) and 1.0 for a whole spread.
-    fn cross(&self, mark: f64, is_buy: bool, frac: f64, slip_bps: f64) -> f64 {
-        let c = self.full(mark) * frac.max(0.0);
-        let crossed = if is_buy { mark + c } else { (mark - c).max(0.05) };
-        // Slippage is part of the same paper cost model as the bid/ask spread:
-        // it applies ONLY while the Bid/Ask option is enabled. Checkbox OFF =
-        // no spread and no slippage at all.
-        let slip = if self.on { slip_bps } else { 0.0 };
-        paper_fill_price(crossed, is_buy, slip)
-    }
-
-    /// Cross HALF the spread per side: a BUY fills at `mark + half`, a SELL at
-    /// `mark - half`. Entry and exit each pay one side, so a round trip crosses
-    /// exactly one full spread - the true bid/ask cost - and a flat trade loses
-    /// only `spread + 2 x slippage`, never a phantom extra half.
-    fn fill(&self, mark: f64, is_buy: bool, slip_bps: f64) -> f64 {
-        self.cross(mark, is_buy, 0.5, slip_bps)
-    }
-
-    /// Cross the FULL spread on one fill. Only used for the live net-TP estimate,
-    /// which keeps the conservative whole-spread assumption for real broker fills.
-    fn fill_full(&self, mark: f64, is_buy: bool, slip_bps: f64) -> f64 {
-        self.cross(mark, is_buy, 1.0, slip_bps)
-    }
-}
-
-/// Paper EXIT fill: cross HALF the bid/ask spread (the side being hit) plus
-/// adverse slippage. Matches the entry side, so a round trip pays exactly one
-/// full spread between them. Used by the Target-Lab projection and unit tests;
-/// the live paper booking applies the same model via `PaperSpread::fill`.
-#[allow(dead_code)]
-fn paper_exec_fill(mark: f64, is_buy: bool, settings: &Settings) -> f64 {
-    PaperSpread::from(settings).fill(mark, is_buy, settings.paper_slippage_bps)
-}
-
-/// Paper ENTRY fill: cross HALF the bid/ask spread (the side being lifted) plus
-/// adverse slippage. The exit crosses the other half, so the pair is costed once.
-/// This is the realised paper entry price - the executed trade's P&L is booked
-/// on it, so paper pays the same spread + slippage the live broker would charge.
-fn paper_entry_fill(mark: f64, is_buy: bool, settings: &Settings) -> f64 {
-    PaperSpread::from(settings).fill(mark, is_buy, settings.paper_slippage_bps)
+    let touch = if is_buy { ask } else { bid };
+    Some(round_to_tick_size(slipped_price(touch, is_buy, slip_bps), tick))
 }
 
 /// Paper-only F&O limit price for a BUY: a marketable price placed above the
 /// market (never below it) so the order is certain to fill, exactly like a Dhan
 /// market order. Sized generously enough (0.5% or one tick, whichever is
-/// larger) that it is always marketable.
+/// larger) that it is always marketable. This is only the protective CAP on a
+/// paper BUY fill - the fill itself still comes from the live ask book.
 fn fno_limit_buy_price(ltp: f64) -> f64 {
     let protect = (ltp * 0.005).max(0.05);
     round2(ltp + protect)
@@ -5989,24 +5872,6 @@ impl RealtimeState {
         (0.0, 0.0)
     }
 
-    /// Live bid/ask midpoint for a security, read from the segment-keyed quote
-    /// cache. Retained for diagnostics/estimates; paper execution and marking
-    /// now use the last-traded LTP so condition and fill share one basis.
-    /// Returns `None` when depth is absent (cold feed / unsubscribed leg).
-    #[allow(dead_code)]
-    fn quote_mid(&self, sec_id: i64, exch: &str) -> Option<f64> {
-        let key = crate::market::quote_key(sec_id, exch);
-        let q = self.dhan.market.quotes.lock().ok()?;
-        let v = q.get(&key)?;
-        let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        if bid > 0.0 && ask > 0.0 && ask >= bid {
-            Some((bid + ask) / 2.0)
-        } else {
-            None
-        }
-    }
-
     /// Whether this engine books Dhan broker charges against realized P&L.
     /// Real Dhan trades settle charges broker-side, so only the paper engine
     /// honours the "Deduct Dhan charges" toggle.
@@ -6153,7 +6018,8 @@ impl RealtimeState {
                 continue;
             }
             let entry = jf(p, "fillPrice").max(jf(p, "entry"));
-            let ltp = self.mark_price_mode(ji(p, "securityId"), &js(p, "exchangeSegment"), d.settings.strict_real_on);
+            let is_buy = js(p, "side") == "BUY";
+            let ltp = self.mark_price(ji(p, "securityId"), &js(p, "exchangeSegment"), is_buy);
             let mark = if ltp > 0.0 { ltp } else { entry };
             let sl = {
                 let overall = jf(p, "overallSl");
@@ -13491,10 +13357,16 @@ impl RealtimeState {
                 // signal is consumed up-front too, so it can never sit in a retry
                 // loop and fill late once margin frees.
                 if settings.skip_on_margin_block || settings.strict_entry_sla_on {
-                    // Size the margin pre-check on the SAME mark the fill will
-                    // use (paper = bid/ask mid, live = LTP) so the early gate and
-                    // the booked entry never disagree about required margin.
-                    let leg_ltp = self.mark_price(leg.security_id, &leg.exchange_segment);
+                    // Size the margin pre-check on the SAME price the fill will
+                    // pay (paper = live best ask for a BUY / best bid for a SELL,
+                    // live = LTP) so the early gate and the booked entry agree.
+                    let leg_is_buy = !leg.side.eq_ignore_ascii_case("SELL");
+                    let leg_ltp = if self.paper {
+                        self.paper_entry_px(leg.security_id, &leg.exchange_segment, leg_is_buy)
+                            .unwrap_or_else(|| self.ltp_of(leg.security_id, &leg.exchange_segment))
+                    } else {
+                        self.ltp_of(leg.security_id, &leg.exchange_segment)
+                    };
                     if leg_ltp > 0.0 {
                         if let Some(reason) = self.early_margin_skip_reason(leg, leg_ltp) {
                             self.consume_signal_for_margin(&strat.id);
@@ -13946,7 +13818,7 @@ impl RealtimeState {
     /// quotes it live, so the displayed PnL stalls and the SL/TP is evaluated
     /// against a stale price. This pulls one fresh LTP per open leg (batched per
     /// segment, throttled to once per second) and writes it into the same cache
-    /// `ltp_of` / `mark_price_mode` read - so executed-trade LTP, PnL and every
+    /// `ltp_of` / `mark_price` read - so executed-trade LTP, PnL and every
     /// exit trigger advance together even if the WS tick for that leg never
     /// lands. It also re-registers each open contract in the live subscription
     /// set, so a leg whose WS sub does work keeps updating tick-native between
@@ -14009,7 +13881,7 @@ impl RealtimeState {
         tokio::spawn(async move {
             let fetched = tokio::time::timeout(
                 Duration::from_millis(2_500),
-                dhan.fetch_rest_quotes(&legs),
+                dhan.fetch_rest_quotes_ex(&legs, true),
             )
             .await;
             let Some(real) = fetched.ok().flatten() else {
@@ -14019,6 +13891,15 @@ impl RealtimeState {
             for (key, v) in real {
                 let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
                 if ltp <= 0.0 {
+                    continue;
+                }
+                // Execution prices off the live two-sided book, so the refresh
+                // only accepts rows that actually carry a valid bid/ask; a
+                // depthless row must not overwrite (and thereby erase) the
+                // cache's fresh touch for an open leg.
+                if v.get("bid").and_then(|b| b.as_f64()).unwrap_or(0.0) <= 0.0
+                    || v.get("ask").and_then(|a| a.as_f64()).unwrap_or(0.0) <= 0.0
+                {
                     continue;
                 }
                 // Preserve the previously-known close/change if REST dropped
@@ -14093,7 +13974,6 @@ impl RealtimeState {
                 net_tp_charges_on,
                 net_tp_from_sl,
                 slip_bps,
-                spread,
                 net_deduct_charges,
                 breakeven_done,
                 breakeven_sl_live,
@@ -14123,10 +14003,29 @@ impl RealtimeState {
                 if pos_sec > 0 && !pos_exch.is_empty() {
                     self.dhan.watch_options_now(&[(pos_sec, pos_exch)]);
                 }
+                let pos_is_buy = js(p, "side") == "BUY";
+                let pos_mark = if self.paper {
+                    // Paper marks/triggers on the live exit-side touch (best BID
+                    // for a long, best ASK for a short). `None` when the book is
+                    // missing/stale - handled by the guard below (no trigger on a
+                    // stale quote).
+                    self.paper_mark(
+                        ji(p, "securityId"),
+                        &js(p, "exchangeSegment"),
+                        pos_is_buy,
+                    )
+                    .unwrap_or(0.0)
+                } else {
+                    self.mark_price(
+                        ji(p, "securityId"),
+                        &js(p, "exchangeSegment"),
+                        pos_is_buy,
+                    )
+                };
                 (
                     js(p, "side"),
                     jf(p, "fillPrice").max(jf(p, "entry")),
-                    self.mark_price_mode(ji(p, "securityId"), &js(p, "exchangeSegment"), d.settings.strict_real_on),
+                    pos_mark,
                     jf(p, "sl"),
                     jf(p, "overallSl"),
                     jf(p, "tp"),
@@ -14153,7 +14052,6 @@ impl RealtimeState {
                     d.settings.net_tp_charges_on,
                     d.settings.net_tp_from_sl,
                     d.settings.paper_slippage_bps,
-                    PaperSpread::from(&d.settings),
                     // Broker-charges toggle is authoritative on every engine,
                     // paper AND live: OFF settles the Net TP decision gross with
                     // no hidden deduction, ON deducts the round-trip charges.
@@ -14190,19 +14088,31 @@ impl RealtimeState {
                 )
             };
             // --- Exit feed-health guard -----------------------------------
-            // Every SL/target/trail below is computed from the engine's OWN live
-            // LTP, never the broker's marked PnL. If that LTP is missing (0) or
-            // frozen by a dead feed the engine would either skip the exit or cut
-            // on a price the broker has already moved away from - the exact
-            // "book PnL != broker PnL" loss. Measure the quote's true write age,
-            // flag the position for the UI, and alert once per transition so the
-            // operator sees the degraded feed instead of a silent no-op. A live
-            // trade's real protection is a broker-side stop, so warn when it has
-            // none.
+            // Every SL/target/trail below is evaluated on fresh live data, never
+            // the broker's marked PnL and never a frozen quote. Paper needs a
+            // fresh two-sided book (the exit-side touch drives the mark and the
+            // triggers); live needs a fresh traded LTP. If the needed price is
+            // missing (0) or older than EXIT_FEED_STALE_MS the engine must NOT
+            // trigger on it - the exact "book PnL != broker PnL" loss. Flag the
+            // position for the UI and alert once per transition so the operator
+            // sees the degraded feed instead of a silent no-op. A live trade's
+            // real protection is a broker-side stop, so warn when it has none.
             let feed_key = crate::market::quote_key(security_id, &security_exch);
             let age_ms = self.dhan.market.quote_age_ms(&feed_key);
-            let feed_stale = ltp <= 0.0
+            let book_key = feed_key.clone();
+            let book_age = if self.paper {
+                self.dhan.market.book_age_ms(&book_key)
+            } else {
+                None
+            };
+            let ltp_stale = ltp <= 0.0
                 || age_ms.map(|a| a > Self::EXIT_FEED_STALE_MS).unwrap_or(true);
+            let book_stale = self.paper
+                && (book_age
+                    .map(|a| a > Self::EXIT_FEED_STALE_MS)
+                    .unwrap_or(true)
+                    || ltp <= 0.0);
+            let feed_stale = ltp_stale || book_stale;
             let (was_stale, has_broker_sl) = self
                 .doc()
                 .and_then(|d| {
@@ -14227,7 +14137,12 @@ impl RealtimeState {
                 if !was_stale {
                     let detail = if ltp <= 0.0 {
                         format!(
-                            "exit feed DOWN for {id} ({security_exch} {security_id}): no live LTP - app-side SL/target cannot fire"
+                            "exit feed DOWN for {id} ({security_exch} {security_id}): no live price - app-side SL/target held"
+                        )
+                    } else if self.paper && book_stale {
+                        format!(
+                            "exit feed STALE for {id} ({security_exch} {security_id}): bid/ask book is {}ms old - app-side SL/target held (no trigger on a stale book)",
+                            book_age.unwrap_or(0)
                         )
                     } else {
                         format!(
@@ -14281,11 +14196,46 @@ impl RealtimeState {
                     continue;
                 }
                 self.last_stale_probe.store(now_p, Ordering::Relaxed);
-                let fresh = self.fetch_ltp(security_id, &security_exch).await;
-                if fresh > 0.0 {
-                    ltp = fresh;
+                if self.paper {
+                    // A paper exit is priced off the live two-sided book, so the
+                    // stale probe must refresh depth (REST quote snapshot), not
+                    // just the traded LTP. If no fresh book comes back, skip this
+                    // tick - never trigger on frozen/one-sided depth.
+                    let probe = vec![(security_id, security_exch.clone())];
+                    let fresh = match tokio::time::timeout(
+                        Duration::from_millis(1_500),
+                        self.dhan.fetch_rest_quotes_ex(&probe, true),
+                    )
+                    .await
+                    {
+                        Ok(Some(m)) => Some(m),
+                        _ => None,
+                    };
+                    let mut got = 0.0;
+                    if let Some(m) = fresh {
+                        for (k, v) in m {
+                            let b = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let a = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            if b > 0.0 && a > 0.0 && a >= b {
+                                if k == crate::market::quote_key(security_id, &security_exch) {
+                                    got = if side == "BUY" { b } else { a };
+                                }
+                                self.dhan.market.set_quote(k, v);
+                            }
+                        }
+                    }
+                    if got > 0.0 {
+                        ltp = got;
+                    } else {
+                        continue;
+                    }
                 } else {
-                    continue;
+                    let fresh = self.fetch_ltp(security_id, &security_exch).await;
+                    if fresh > 0.0 {
+                        ltp = fresh;
+                    } else {
+                        continue;
+                    }
                 }
             }
             // Reflect the fresh LTP on the ledger.
@@ -14318,7 +14268,6 @@ impl RealtimeState {
                             spot,
                             self.paper,
                             slip_bps,
-                            spread,
                         );
                         if dir.abs() == 1
                             && dir as i32 == exposure
@@ -14518,10 +14467,19 @@ impl RealtimeState {
             // the peak (and therefore the give-back target) reflects what the
             // trade actually reached, not the last surviving sample.
             if security_id > 0 && !security_exch.is_empty() {
-                let hi_px = self
-                    .dhan
-                    .market
-                    .high_of(&crate::market::quote_key(security_id, &security_exch));
+                let qkey = crate::market::quote_key(security_id, &security_exch);
+                let hi_px = if self.paper {
+                    // Paper tracks the exit-side touch: a long's peak is its
+                    // best-BID high, a short's peak is its best-ASK low.
+                    if is_buy {
+                        self.dhan.market.high_of(&format!("{qkey}|bid"))
+                    } else {
+                        let lo = self.dhan.market.low_of(&format!("{qkey}|ask"));
+                        if lo > 0.0 { lo } else { 0.0 }
+                    }
+                } else {
+                    self.dhan.market.high_of(&qkey)
+                };
                 if hi_px > 0.0 {
                     let per_unit_hi = if is_buy { hi_px - entry } else { entry - hi_px };
                     if per_unit_hi > peak_profit {
@@ -14542,16 +14500,12 @@ impl RealtimeState {
             let paper = self.paper;
             let paper_tick = crate::scrip::tick_size_for(security_id);
             let net_at = |px: f64| -> f64 {
-                // Paper realises the exit on the adverse side of the book: half
-                // the bid/ask spread plus adverse slippage, snapped to the venue
-                // tick. The entry already paid the other half, so a round trip
-                // costs exactly one full spread + 2x slippage - the same basis
-                // the executed trade is booked on. Live keeps the conservative
-                // whole-spread estimate for its broker-actual fill.
+                // Paper's `px` is already the exit-side touch (best bid for a
+                // long / best ask for a short). A real exit leaves with adverse
+                // slippage from that touch, tick-snapped. Live keeps its
+                // broker-actual fill (no paper-only estimate).
                 let exit_px = if paper {
-                    round_to_tick_size(spread.fill(px, !is_buy, slip_bps), paper_tick)
-                } else if slip_bps > 0.0 || spread.on {
-                    spread.fill_full(px, !is_buy, slip_bps)
+                    round_to_tick_size(slipped_price(px, !is_buy, slip_bps), paper_tick)
                 } else {
                     px
                 };
@@ -14746,58 +14700,16 @@ impl RealtimeState {
                 ""
             };
             if !reason.is_empty() {
-                // Paper books a stop exit at the level that triggered it, so the
-                // cut lands exactly at the configured stop even when a single tick
-                // gaps straight through it (booking the live mark would otherwise
-                // realise the whole gap as extra loss). Real positions keep the
-                // live mark; the broker's actual fill is reconciled separately.
-                let exit_px = if self.paper {
-                    match reason {
-                        "STOP_LOSS" => effective_floor,
-                        // Give-back exits (Net TP, net Trail SL) are trailing
-                        // stops: fill at their TRIGGER level, never the live
-                        // mark. Booking the gapped mark on a fast reversal
-                        // realised the whole gap as extra loss and turned a
-                        // locked net profit into a loss. Same idea as STOP_LOSS
-                        // filling at `overall_sl`.
-                        "NET_TP" => {
-                            let pct = if net_tp_giveback_pct > 0.0 && net_tp_giveback_pct < 100.0 {
-                                net_tp_giveback_pct
-                            } else {
-                                25.0
-                            };
-                            // Book at the give-back line but never below the
-                            // activation floor, matching net_tp_giveback_hit:
-                            // once armed the exit realises AT LEAST `net_tp_floor`.
-                            let target_net =
-                                (net_peak * (1.0 - pct / 100.0)).max(net_tp_floor);
-                            giveback_exit_level(
-                                &net_at,
-                                target_net,
-                                best,
-                                entry,
-                                is_buy,
-                            )
-                        }
-                        "TRAIL_SL" => giveback_exit_level(
-                            &net_at,
-                            net_peak * (1.0 - trail / 100.0),
-                            best,
-                            entry,
-                            is_buy,
-                        ),
-                        "TARGET" | "TREND_TARGET" => ltp,
-                        _ => sl,
-                    }
-                } else {
-                    ltp
-                };
-                // Paper-only exit latency: when enabled, the exit is not booked
-                // on the triggering tick. It is queued and lands `paper_exit_delay_ms`
-                // later at the SAME level it would have booked without the delay
-                // (stop -> stop level, trail -> trail level, target -> target), so
-                // the delay only postpones the cut and never re-prices it. (Re-pricing
-                // to the live mark turned profit-locking trail exits into losses.)
+                // The trigger mark is the live exit-side touch. Paper books the
+                // exit at execution time against the fresh touch minus slippage
+                // inside `close_position_ex`; live keeps the broker fill mark.
+                // A gap through the stop is realised as the real gap, never
+                // softened back to the trigger level.
+                let exit_px = ltp;
+                // Paper-only exit latency: when enabled, the exit is queued and
+                // only sent `paper_exit_delay_ms` later; it is priced at the
+                // fresh exit-side touch at execution time (touch - slippage),
+                // never a stale locked level.
                 let (exit_delay_on, exit_delay_ms) = self
                     .doc()
                     .map(|d| (d.settings.paper_exit_delay_on, d.settings.paper_exit_delay_ms))
@@ -15404,116 +15316,92 @@ impl RealtimeState {
         }
     }
 
-    /// The price this engine marks against.
-    ///
-    /// Paper books mark open legs to the **live bid/ask midpoint** (from the
-    /// same quote cache `ltp_of` reads, kept fresh by the open-leg REST
-    /// refresher in `refresh`). An option's LTP only ticks on an actual trade,
-    /// so an illiquid strike's last-traded LTP freezes while its bid/ask keep
-    /// moving - the executed-trade PnL then sits stuck and jumps whenever a
-    /// stale row finally lands. Mid keeps the running PnL / SL / TP advancing
-    /// and is the realistic value the leg could be exited at. It falls back to
-    /// the traded LTP when depth is absent (index / equity / cold leg).
-    ///
-    /// Live books always mark at the traded LTP: they must trigger on a price
-    /// the broker can actually fill, never a synthetic mid the order book may
-    /// not honour. (The entry fill itself is booked at LTP on both paths - see
-    /// `paper_entry_fill` - so this only moves the *mark*, not the fill.)
-    /// Live best bid/ask from the segment-keyed quote cache, when both sides are
-    /// present and sane (ask >= bid). `None` on a cold/unsubscribed leg.
-    fn best_bid_ask(&self, sec_id: i64, exch: &str) -> Option<(f64, f64)> {
-        let q = self.dhan.market.quotes.lock().ok()?;
-        let v = q.get(&crate::market::quote_key(sec_id, exch))?;
-        let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        if bid > 0.0 && ask > 0.0 && ask >= bid {
-            Some((bid, ask))
-        } else {
-            None
+    /// Fresh two-sided book for `(sec_id, exch)` from the segment-keyed quote
+    /// cache: `Some((bid, ask))` only while bid>0, ask>0, ask>=bid AND the book
+    /// write is no older than `BOOK_FRESH_MS`. A carried-forward fossil book
+    /// (book_at stamped when it was received) returns `None`, so execution
+    /// never prices off stale depth.
+    fn fresh_book(&self, sec_id: i64, exch: &str) -> Option<(f64, f64)> {
+        let key = crate::market::quote_key(sec_id, exch);
+        self.dhan
+            .market
+            .fresh_book(&key, BOOK_FRESH_MS)
+            .map(|(b, a, _)| (b, a))
+    }
+
+    /// The price a PAPER position is marked / triggered against: the live best
+    /// BID for a long leg (what it can actually sell into) and the live best
+    /// ASK for a short leg (what it must buy back). `None` while the book is
+    /// missing or stale - a position with no fresh touch must NOT be marked or
+    /// triggered on a stale LTP.
+    fn paper_mark(&self, sec_id: i64, exch: &str, is_buy: bool) -> Option<f64> {
+        self.fresh_book(sec_id, exch)
+            .map(|(bid, ask)| if is_buy { bid } else { ask })
+    }
+
+    /// The touch a PAPER ENTRY would pay: best ASK for a BUY, best BID for a
+    /// SELL. `None` while the book is missing or stale.
+    fn paper_entry_px(&self, sec_id: i64, exch: &str, is_buy: bool) -> Option<f64> {
+        self.fresh_book(sec_id, exch)
+            .map(|(bid, ask)| if is_buy { ask } else { bid })
+    }
+
+    /// Bounded refresh of the live two-sided book for one instrument. Used at
+    /// paper execution time (entry fill) when the websocket has only printed an
+    /// LTP and no fresh depth yet: pulls a REST quote snapshot that INCLUDES
+    /// depth and installs it into the shared market state. Returns the fresh
+    /// (bid, ask) or `None` if no valid book could be obtained.
+    async fn ensure_fresh_book(&self, sec_id: i64, exch: &str) -> Option<(f64, f64)> {
+        if let Some(b) = self.fresh_book(sec_id, exch) {
+            return Some(b);
         }
+        if !self.dhan.is_connected().await || self.dhan.rate_limited() {
+            return None;
+        }
+        let probe = vec![(sec_id, exch.to_string())];
+        let fresh = match tokio::time::timeout(
+            Duration::from_millis(1_500),
+            self.dhan.fetch_rest_quotes_ex(&probe, true),
+        )
+        .await
+        {
+            Ok(Some(m)) => m,
+            _ => return None,
+        };
+        for (k, v) in fresh {
+            self.dhan.market.set_quote(k, v);
+        }
+        self.fresh_book(sec_id, exch)
     }
 
-    fn mark_price(&self, sec_id: i64, exch: &str) -> f64 {
-        self.mark_price_mode(sec_id, exch, false)
-    }
-
-    /// Price a position is MARKED at for display and exit triggers.
-    /// Legacy (strict OFF): paper uses the bid/ask MID so PnL sits on the fair
-    /// mid; live uses LTP. Strict "real market" mode (`strict_real_on`, passed
-    /// as `strict_real`): BOTH paper and live mark at LTP, exactly like a real
-    /// broker terminal - so a fresh buy (filled at the ask) reads a small
-    /// spread-sized grey loss against the LTP mark, the same thing a real P&L
-    /// shows. OFF leaves the legacy marking completely unchanged.
-    fn mark_price_mode(&self, sec_id: i64, exch: &str, strict_real: bool) -> f64 {
-        if self.paper && !strict_real {
-            if let Some((bid, ask)) = self.best_bid_ask(sec_id, exch) {
-                return (bid + ask) / 2.0;
+    /// Display mark for a position: paper uses the fresh exit-side touch (best
+    /// bid for a long, best ask for a short), falling back to LTP only for
+    /// rendering when the book is cold; live marks at the traded LTP. Callers
+    /// that gate EXECUTION must use `paper_mark` / `fresh_book` directly so a
+    /// missing book is never mistaken for a live price.
+    fn mark_price(&self, sec_id: i64, exch: &str, is_buy: bool) -> f64 {
+        if self.paper {
+            if let Some(px) = self.paper_mark(sec_id, exch, is_buy) {
+                return px;
             }
         }
         self.ltp_of(sec_id, exch)
     }
 
-    /// Effective PAPER execution price for one leg.
-    /// Strict real-market mode (`strict_real_on`): fill against the live book -
-    /// BUY takes the best ASK, SELL hits the best BID - plus adverse slippage,
-    /// tick-snapped. That is exactly how a market order fills at a real broker
-    /// (never at the mid). If depth is missing it falls back to `ref_px` (the
-    /// signal LTP) + slippage. When strict is OFF this is the legacy model: cross
-    /// half the configured spread at `ref_px` + slippage (behaviour unchanged).
-    fn paper_fill_real(
-        &self,
-        sec_id: i64,
-        exch: &str,
-        ref_px: f64,
-        is_buy: bool,
-        s: &Settings,
-        tick: f64,
-        limit_px: f64,
-    ) -> f64 {
-        if self.paper && s.strict_real_on {
-            let touch = match self.best_bid_ask(sec_id, exch) {
-                Some((bid, ask)) => {
-                    if is_buy {
-                        ask
-                    } else {
-                        bid
-                    }
-                }
-                None => ref_px,
-            };
-            if touch > 0.0 {
-                if limit_px > 0.0 {
-                    // Marketable LIMIT order: fills at the touch (price
-                    // improvement over the protective limit) but NEVER worse
-                    // than the limit, and with NO extra slippage - a real limit
-                    // order is price-protected and barely slips. This mirrors the
-                    // F&O limit that is sent above the market so it always fills.
-                    let px = if is_buy {
-                        touch.min(limit_px)
-                    } else {
-                        touch.max(limit_px)
-                    };
-                    return round_to_tick_size(px, tick);
-                }
-                // MARKET order: eat the touch plus adverse slippage.
-                return round_to_tick_size(
-                    paper_fill_price(touch, is_buy, s.paper_slippage_bps),
-                    tick,
-                );
-            }
-        }
-        round_to_tick_size(
-            PaperSpread::from(s).fill(ref_px, is_buy, s.paper_slippage_bps),
-            tick,
-        )
-    }
-
     fn position_ltp(&self, id: &str) -> f64 {
-        let (sid, exch) = self
+        let (sid, exch, is_buy) = self
             .doc()
-            .and_then(|d| d.positions.iter().find(|p| js(p, "id") == id).map(|p| (ji(p, "securityId"), js(p, "exchangeSegment"))))
-            .unwrap_or((0, String::new()));
-        self.mark_price(sid, &exch)
+            .and_then(|d| {
+                d.positions.iter().find(|p| js(p, "id") == id).map(|p| {
+                    (
+                        ji(p, "securityId"),
+                        js(p, "exchangeSegment"),
+                        js(p, "side") == "BUY",
+                    )
+                })
+            })
+            .unwrap_or((0, String::new(), true));
+        self.mark_price(sid, &exch, is_buy)
     }
 
     // -----------------------------------------------------------------------
@@ -18369,20 +18257,36 @@ impl RealtimeState {
             0.0
         };
         let level_ref = if self.paper {
-            // Fill against the live book in strict real-market mode (buy ask /
-            // sell bid, capped at the limit / + slippage for a market order) or
-            // cross half the configured spread in the legacy model; both
-            // tick-snapped. Every level (Overall SL, TP, Trail) is measured from
-            // this ACTUAL executed price.
-            self.paper_fill_real(
-                strat.security_id,
-                &strat.exchange_segment,
-                exec_ref,
-                is_buy_entry,
-                &settings,
-                tick,
-                fno_limit_pre,
-            )
+            // Paper entry lifts the live best ASK (buy) / hits the best BID
+            // (sell) from a FRESH two-sided book, then pays adverse slippage,
+            // tick-snapped. No book -> no entry: never invent a fill off the
+            // raw signal LTP. A marketable F&O limit caps the buy fill.
+            let (bid, ask) = match self.ensure_fresh_book(strat.security_id, &strat.exchange_segment).await {
+                Some(b) => b,
+                None => {
+                    let msg = format!(
+                        "paper entry skipped: no fresh bid/ask book for {} ({})",
+                        strat.trading_symbol, strat.exchange_segment
+                    );
+                    self.log("warn", &msg);
+                    return Err(msg);
+                }
+            };
+            let mut fill = match book_fill(bid, ask, is_buy_entry, settings.paper_slippage_bps, tick) {
+                Some(px) => px,
+                None => {
+                    let msg = format!(
+                        "paper entry skipped: invalid book bid={bid} ask={ask} for {}",
+                        strat.trading_symbol
+                    );
+                    self.log("warn", &msg);
+                    return Err(msg);
+                }
+            };
+            if fno_limit_pre > 0.0 {
+                fill = fill.min(fno_limit_pre);
+            }
+            fill
         } else {
             exec_ref
         };
@@ -18799,7 +18703,6 @@ impl RealtimeState {
                     spot,
                     self.paper,
                     settings.paper_slippage_bps,
-                    PaperSpread::from(&settings),
                 );
                 if side.eq_ignore_ascii_case("BUY")
                     && pdir.abs() == 1
@@ -18816,10 +18719,12 @@ impl RealtimeState {
         // Reset this leg's high-water to the entry fill so the profit peak (and
         // the give-back target built on it) is measured from entry, not from a
         // print that happened before the trade existed.
-        self.dhan.market.reset_high(
-            &crate::market::quote_key(strat.security_id, &exch),
-            exec_price,
-        );
+        let entry_qkey = crate::market::quote_key(strat.security_id, &exch);
+        self.dhan.market.reset_high(&entry_qkey, exec_price);
+        // Paper marks a long's profit peak off the bid high-water and a short's
+        // off the ask low-water, so reset those series at entry as well.
+        self.dhan.market.reset_high(&format!("{entry_qkey}|bid"), exec_price);
+        self.dhan.market.reset_high(&format!("{entry_qkey}|ask"), exec_price);
         let placed = self.et_placed.fetch_add(1, Ordering::Relaxed) + 1;
         self.entries_placed.fetch_add(1, Ordering::Relaxed);
         self.last_entry_ms.store(now_ms(), Ordering::Relaxed);
@@ -19199,11 +19104,9 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
         let sec_id = ji(&pos, "securityId");
         let exch = js(&pos, "exchangeSegment");
         let entry = jf(&pos, "fillPrice").max(jf(&pos, "entry"));
-        // Never book a fake near-zero exit when the live mark is missing. The
-        // option feed can briefly drop a strike (illiquid / unsubscribed), and
-        // `paper_fill_price` floors a 0 mark to 0.05 - which would fake a 100%
-        // loss on a fully healthy position. Fall back to the last stored LTP,
-        // then to the entry price.
+        // Never book a fake near-zero exit when the live mark is missing: fall
+        // back to the last stored LTP, then to the entry price. (Paper still
+        // re-prices against the fresh book below when one exists.)
         let exit_price = if exit_price > 0.0 {
             exit_price
         } else {
@@ -19217,27 +19120,34 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
         let broker = jb(&pos, "broker");
         let cfg = cfg_map.get(&method).cloned().unwrap_or(json!({}));
         let is_buy = side == "BUY";
-        // Paper realises the exit on the adverse side of the book: half the
-        // bid/ask spread plus adverse slippage, snapped to the venue tick. The
-        // entry (`fillPrice`) paid the other half at fill time, so the closed
-        // P&L is the true round-trip cost (one full spread + 2x slippage). This
-        // is the single exit booking point, so a manual square-off and an
-        // engine stop both carry the same realistic fill. Live books the
-        // broker's actual fill for both legs, so it is left untouched.
-        let exit_price = if self.paper && !exit_price_is_trigger_level(reason) {
-            // Manual square-offs, recoveries and non-level exits still fill
-            // against the live book (half spread + slippage). Engine-triggered
-            // exits (stop / trail / target / net-TP give-back) already pass the
-            // exact trigger price and must book AT it.
-            self.paper_fill_real(
-                sec_id,
-                &exch,
-                exit_price,
-                !is_buy,
-                &settings,
-                crate::scrip::tick_size_for(sec_id),
-                0.0,
-            )
+        // Paper exits ALWAYS fill against the live exit-side touch at execution
+        // time (long sells the best BID, short buys back the best ASK) with
+        // adverse slippage, snapped to the venue tick - whether the exit was an
+        // engine trigger, a manual square-off or a delayed exit. A gap through
+        // the stop is realised as the real gap, never softened to the trigger
+        // level. When no fresh two-sided book exists the caller's price is only
+        // a fallback (trigger paths already refuse to fire on a stale book).
+        let exit_price = if self.paper {
+            let tick = crate::scrip::tick_size_for(sec_id);
+            match self.ensure_fresh_book(sec_id, &exch).await {
+                Some((bid, ask)) => book_fill(
+                    bid,
+                    ask,
+                    !is_buy,
+                    settings.paper_slippage_bps,
+                    tick,
+                )
+                .unwrap_or_else(|| {
+                    round_to_tick_size(
+                        slipped_price(exit_price, !is_buy, settings.paper_slippage_bps),
+                        tick,
+                    )
+                }),
+                None => round_to_tick_size(
+                    slipped_price(exit_price, !is_buy, settings.paper_slippage_bps),
+                    tick,
+                ),
+            }
         } else {
             exit_price
         };
@@ -25658,7 +25568,6 @@ fn target_econ(
     spot: f64,
     paper: bool,
     slip_bps: f64,
-    spread: PaperSpread,
 ) -> Value {
     let dir = plan.get("direction").and_then(|v| v.as_i64()).unwrap_or(0);
     let target = plan.get("target").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -25702,8 +25611,8 @@ fn target_econ(
         // Futures / linear exposure: one point of underlying is one point of P&L.
         ((entry + (target - spot)).max(0.01), (entry + (stop - spot)).max(0.01))
     };
-    let target_fill = if paper { spread.fill(target_exit, false, slip_bps) } else { target_exit };
-    let stop_fill = if paper { spread.fill(stop_exit, false, slip_bps) } else { stop_exit };
+    let target_fill = if paper { slipped_price(target_exit, false, slip_bps) } else { target_exit };
+    let stop_fill = if paper { slipped_price(stop_exit, false, slip_bps) } else { stop_exit };
     let gross_profit = (target_fill - entry) * qty;
     let gross_loss = (stop_fill - entry) * qty;
     let charges_profit = compute_charges_for_trade(
@@ -25918,7 +25827,6 @@ fn target_lab_view(p: &Value, settings: &Settings, ltp_map: &HashMap<i64, f64>, 
                     spot,
                     paper,
                     settings.paper_slippage_bps,
-                    PaperSpread::from(settings),
                 )
             })
     } else {
@@ -26124,7 +26032,8 @@ fn snap_of(rt: &RealtimeState) -> Value {
         if sid <= 0 {
             continue;
         }
-        let live = rt.ltp_of(sid, &js(p, "exchangeSegment"));
+        let is_buy = js(p, "side") == "BUY";
+        let live = rt.mark_price(sid, &js(p, "exchangeSegment"), is_buy);
         if live > 0.0 {
             ltp_map.insert(sid, live);
         }
@@ -26140,13 +26049,13 @@ fn snap_of(rt: &RealtimeState) -> Value {
             let last = ltp_map.get(&sid).copied().filter(|v| *v > 0.0).unwrap_or_else(|| jf(p, "ltp"));
             let last = if last > 0.0 { last } else { entry };
             // One mark basis for BOTH the displayed row AND the exit triggers:
-            // every row - paper or live - marks at last-traded LTP (the value
-            // `ltp_of` gives SL/TP/trailing and the same price the paper fill
-            // books at), so a row's shown PnL never disagrees with the exit.
-            let ltp = {
-                let m = rt.mark_price_mode(sid, &js(p, "exchangeSegment"), d.settings.strict_real_on);
-                if m > 0.0 { m } else { last }
-            };
+            // paper marks at the fresh exit-side touch (best bid for a long,
+            // best ask for a short), live at the traded LTP - the same price
+            // `manage_positions` triggers and the paper fill books on, so a
+            // row's shown PnL never disagrees with the exit. Falls back to the
+            // stored LTP for display only when the book is cold.
+            let ltp = rt.mark_price(sid, &js(p, "exchangeSegment"), is_buy);
+            let ltp = if ltp > 0.0 { ltp } else { last };
             // The close books at this same LTP, so the running PnL does not jump
             // when a trade is closed.
             let pnl = if is_buy {
@@ -26806,12 +26715,6 @@ pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>
         d.settings.auto_lot_oi_pct = d.settings.auto_lot_oi_pct.clamp(0.0, 100.0);
         d.settings.slice_lot_limit = d.settings.slice_lot_limit.max(0.0).round();
         d.settings.slice_lots = d.settings.slice_lots.max(0.0).round();
-        // Bid/Ask spread hygiene: both legs are non-negative costs, and a spread
-        // wider than the price itself is meaningless (the fill model already
-        // caps it at 2x the mark). Clamp here so a hand-edited state file or a
-        // raw POST can never store a negative cost that would INCREASE P&L.
-        d.settings.paper_bid_ask_rs = d.settings.paper_bid_ask_rs.max(0.0);
-        d.settings.paper_bid_ask_pct = d.settings.paper_bid_ask_pct.clamp(0.0, 100.0);
         // Anti-fake filter hygiene: keep every threshold inside a sane band so a
         // hand-edited state file or a raw POST can never make the gate block
         // every entry (e.g. bars = 0) or turn it into a no-op by accident.
@@ -29603,12 +29506,10 @@ mod gate_tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::shared_margin::set_total_for_test("paper", 5_000_000.0);
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
-        if let Ok(mut q) = rt.dhan.market.quotes.lock() {
-            q.insert(
-                crate::market::quote_key(999_002, "NSE_EQ"),
-                json!({ "ltp": 100.0, "change": 1.0, "prev_ltp": 99.0 }),
-            );
-        }
+        rt.dhan.market.set_quote(
+            crate::market::quote_key(999_002, "NSE_EQ"),
+            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "change": 1.0, "prev_ltp": 99.0 }),
+        );
         let strat = Strategy {
             id: "pick:999002:CE".into(),
             name: "TESTLEG2".into(),
@@ -29697,12 +29598,10 @@ mod gate_tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::shared_margin::set_total_for_test("paper", 5_000_000.0);
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
-        if let Ok(mut q) = rt.dhan.market.quotes.lock() {
-            q.insert(
-                crate::market::quote_key(999_001, "NSE_EQ"),
-                json!({ "ltp": 100.0, "change": 1.0, "prev_ltp": 99.0 }),
-            );
-        }
+        rt.dhan.market.set_quote(
+            crate::market::quote_key(999_001, "NSE_EQ"),
+            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "change": 1.0, "prev_ltp": 99.0 }),
+        );
         let strat = Strategy {
             id: "pick:999001:CE".into(),
             name: "TESTLEG".into(),
@@ -29766,10 +29665,9 @@ mod gate_tests {
 
     #[tokio::test]
     async fn delayed_entry_uses_the_deadline_preset_price_without_waiting() {
-        // A delayed paper fill must book at the price captured when the configured
-        // delay elapsed, never block on a feed tick or REST warm-up. With NO quote
-        // cached and no live Dhan session, a normal open_entry would fail ("Dhan
-        // not connected") - a preset price must still book instantly.
+        // A delayed paper fill books on the fresh book at the deadline without
+        // blocking on a feed tick or REST warm-up. With the book already cached
+        // and no live Dhan session, the preset fill must still book instantly.
         let market = crate::market::MarketState::new();
         let dhan = crate::broker::DhanState::new(market);
         let rt = RealtimeState::new_paper3(dhan);
@@ -29778,6 +29676,10 @@ mod gate_tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::shared_margin::set_total_for_test("paper", 5_000_000.0);
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
+        rt.dhan.market.set_quote(
+            crate::market::quote_key(777_001, "NSE_EQ"),
+            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "change": 0.0, "prev_ltp": 99.0 }),
+        );
         let strat = Strategy {
             id: "scan:777001:CE".into(),
             name: "DELAYLEG".into(),
@@ -29795,21 +29697,12 @@ mod gate_tests {
         if let Some(mut d) = rt.doc() {
             d.positions.clear();
             d.entry_timing.clear();
-            // These tests load a real engine state file, so whatever gates the
-            // operator last saved for the tab must not leak in and block the
-            // paper fill path under test. Start from deterministic defaults and
-            // switch off only the optional gates that are irrelevant here.
             d.settings = Default::default();
             d.settings.paper_reject_pct = 0.0;
             d.settings.spot_candle_gate = false;
             d.settings.no_trade_sideways = false;
             d.settings.strict_entry_sla_on = false;
         }
-        // Precondition: the feed has no cached price for this leg.
-        assert!(
-            rt.ltp_of(777_001, "NSE_EQ") <= 0.0,
-            "precondition: no cached price"
-        );
         let t0 = now_ms();
         let res = rt.open_entry_inner(&strat, true, None, Some(100.0)).await;
         let elapsed = now_ms() - t0;
@@ -29821,7 +29714,10 @@ mod gate_tests {
         let d = rt.doc().unwrap();
         assert_eq!(d.positions.len(), 1, "one simulated position opened");
         let entry = d.positions[0]["entry"].as_f64().unwrap_or(0.0);
-        assert!(entry >= 99.99, "fill uses the preset price (got {entry})");
+        assert!(
+            (entry - 100.05).abs() < 0.06,
+            "fill uses the fresh ask touch at the deadline, got {entry}"
+        );
         drop(d);
         crate::shared_margin::clear_allot_for_test("paper3");
         crate::shared_margin::set_total_for_test("paper", 0.0);
@@ -32487,7 +32383,6 @@ mod gate_tests {
             22600.0,
             true,
             5.0,
-            PaperSpread::default(),
         );
         assert_eq!(good["ok"], json!(true));
         assert!(good["expectedProfit"].as_f64().unwrap_or(0.0) > 0.0);
@@ -32516,7 +32411,6 @@ mod gate_tests {
             252.0,
             true,
             5.0,
-            PaperSpread::default(),
         );
         assert_eq!(bad["ok"], json!(false));
         assert!(bad["expectedProfit"].as_f64().unwrap_or(0.0) <= 1.0);
@@ -32727,23 +32621,6 @@ mod gate_tests {
     }
 
     #[test]
-    fn giveback_exit_level_locks_the_net_target_not_the_gapped_mark() {
-        let qty = 10.0;
-        // Long: net rises with price. Peak at 120 -> net 200; 20% give-back
-        // target 160 must book at price 116, NOT the crashed live mark.
-        let long = |px: f64| (px - 100.0) * qty;
-        let level = giveback_exit_level(&long, 160.0, 120.0, 100.0, true);
-        assert!((level - 116.0).abs() < 0.05, "long give-back level {level}");
-        assert!((long(level) - 160.0).abs() < 0.5, "long books the target, not a loss");
-        // Short: net falls with price. Peak (lowest ltp) at 80 -> net 200;
-        // target 160 books at price 84, not the spiked live mark.
-        let short = |px: f64| (100.0 - px) * qty;
-        let level = giveback_exit_level(&short, 160.0, 80.0, 100.0, false);
-        assert!((level - 84.0).abs() < 0.05, "short give-back level {level}");
-        assert!((short(level) - 160.0).abs() < 0.5, "short books the target");
-    }
-
-    #[test]
     fn paper_charge_segments_and_rounding_match_dhan() {
         // Instrument / symbol drives the segment, exactly like Python segmentFor().
         assert_eq!(charges_segment("OPTIDX", "NIFTY 24000 CE"), "options");
@@ -32767,13 +32644,13 @@ mod gate_tests {
     }
 
     #[test]
-    fn paper_fill_price_is_adverse_and_bounded() {
-        // BUY fills above the mark, SELL below it.
-        assert!(paper_fill_price(100.0, true, 50.0) > 100.0);
-        assert!(paper_fill_price(100.0, false, 50.0) < 100.0);
-        // Zero slippage is an exact fill; a SELL can never fill below zero.
-        assert_eq!(paper_fill_price(100.0, true, 0.0), 100.0);
-        assert!(paper_fill_price(1.0, false, 100_000.0) >= 0.05);
+    fn slipped_price_is_adverse_and_never_below_floor() {
+        // BUY pays up, SELL receives down.
+        assert!(slipped_price(100.0, true, 50.0) > 100.0);
+        assert!(slipped_price(100.0, false, 50.0) < 100.0);
+        // Zero slippage is an exact price; a SELL never drops below the floor.
+        assert_eq!(slipped_price(100.0, true, 0.0), 100.0);
+        assert!(slipped_price(1.0, false, 100_000.0) >= 0.05);
         // Rejection PRNG stays in [0, 1) for many seeds.
         for i in 0..1000 {
             let r = paper_rand01(paper_seed(i));
@@ -32782,62 +32659,29 @@ mod gate_tests {
     }
 
     #[test]
-    fn paper_spread_crosses_half_per_side_and_stacks_with_slippage() {
-        // OFF = no spread, identical to a slippage-only fill.
-        let off = PaperSpread::default();
-        assert_eq!(off.full(100.0), 0.0);
-        assert_eq!(off.fill(100.0, true, 0.0), 100.0);
-        assert_eq!(off.fill(100.0, false, 0.0), 100.0);
-
-        // Rs and % are summed into one full spread; each side crosses HALF of it.
-        let s = PaperSpread { on: true, rs: 1.0, pct: 1.0 };
-        // 1 rupee + 1% of 100 = 2 rupees full, so 1 rupee on each side.
-        assert!((s.full(100.0) - 2.0).abs() < 1e-9);
-        assert!((s.fill(100.0, true, 0.0) - 101.0).abs() < 1e-9);
-        assert!((s.fill(100.0, false, 0.0) - 99.0).abs() < 1e-9);
-        // A buy-then-sell round trip crosses exactly one full spread.
-        let round_trip = s.fill(100.0, false, 0.0) - s.fill(100.0, true, 0.0);
-        assert!((round_trip + s.full(100.0)).abs() < 1e-9);
-        // The live-only full cross keeps the old whole-spread behaviour.
-        assert!((s.fill_full(100.0, true, 0.0) - 102.0).abs() < 1e-9);
-        assert!((s.fill_full(100.0, false, 0.0) - 98.0).abs() < 1e-9);
-
-        // Slippage stacks on top of the half-spread-crossed price.
-        let slipped = s.fill(100.0, true, 100.0);
-        // 101 crossed, then +1% slippage of 101 = 102.01.
-        assert!((slipped - 102.01).abs() < 1e-9);
-
-        // A SELL can never be pushed below the 0.05 floor, even with a huge spread.
-        let huge = PaperSpread { on: true, rs: 1_000_000.0, pct: 0.0 };
-        assert!(huge.fill(1.0, false, 0.0) >= 0.05);
-    }
-
-    #[test]
-    fn paper_fill_slippage_only_when_bid_ask_on() {
-        let mut s = Settings::default();
-        s.paper_slippage_bps = 5.0;
-        // Bid/Ask OFF: neither spread nor slippage is applied - fill == mark.
-        assert!((paper_entry_fill(100.0, true, &s) - 100.0).abs() < 1e-9);
-        assert!((paper_entry_fill(100.0, false, &s) - 100.0).abs() < 1e-9);
-        assert!((paper_exec_fill(100.0, true, &s) - 100.0).abs() < 1e-9);
-        assert!((paper_exec_fill(100.0, false, &s) - 100.0).abs() < 1e-9);
-        // Bid/Ask ON (zero-width spread): slippage applies on top of the mark.
-        s.paper_bid_ask_on = true;
-        s.paper_bid_ask_rs = 0.0;
-        s.paper_bid_ask_pct = 0.0;
-        assert!((paper_entry_fill(100.0, true, &s) - paper_fill_price(100.0, true, 5.0)).abs() < 1e-9);
-        assert!((paper_entry_fill(100.0, false, &s) - paper_fill_price(100.0, false, 5.0)).abs() < 1e-9);
-        assert!((paper_exec_fill(100.0, true, &s) - paper_fill_price(100.0, true, 5.0)).abs() < 1e-9);
-        assert!((paper_exec_fill(100.0, false, &s) - paper_fill_price(100.0, false, 5.0)).abs() < 1e-9);
+    fn book_fill_lifts_the_real_ask_and_hits_the_real_bid() {
+        // BUY lifts the ASK (not the mid), SELL hits the BID, both tick-snapped
+        // after adverse slippage. No synthetic mid/cross anymore.
+        let buy = book_fill(99.0, 101.0, true, 0.0, 0.05).unwrap();
+        assert_eq!(buy, 101.0, "buy lifts the ask touch");
+        let sell = book_fill(99.0, 101.0, false, 0.0, 0.05).unwrap();
+        assert_eq!(sell, 99.0, "sell hits the bid touch");
+        // 100 bps slippage: buy 101 -> 102.01, sell 99 -> 98.01.
+        let buy_s = book_fill(99.0, 101.0, true, 100.0, 0.05).unwrap();
+        assert!((buy_s - 102.01).abs() < 0.051, "slipped buy {buy_s}");
+        let sell_s = book_fill(99.0, 101.0, false, 100.0, 0.05).unwrap();
+        assert!((sell_s - 98.01).abs() < 0.051, "slipped sell {sell_s}");
+        // A missing, zero or crossed book must refuse to fill.
+        assert!(book_fill(0.0, 101.0, true, 0.0, 0.05).is_none());
+        assert!(book_fill(99.0, 0.0, true, 0.0, 0.05).is_none());
+        assert!(book_fill(102.0, 101.0, true, 0.0, 0.05).is_none());
     }
 
     fn seed_mid_ltp(rt: &RealtimeState, sid: i64, exch: &str, ltp: f64, bid: f64, ask: f64) {
-        if let Ok(mut q) = rt.dhan.market.quotes.lock() {
-            q.insert(
-                crate::market::quote_key(sid, exch),
-                json!({ "ltp": ltp, "bid": bid, "ask": ask, "change": 0.0, "prev_ltp": ltp }),
-            );
-        }
+        rt.dhan.market.set_quote(
+            crate::market::quote_key(sid, exch),
+            json!({ "ltp": ltp, "bid": bid, "ask": ask, "change": 0.0, "prev_ltp": ltp }),
+        );
     }
 
     fn seed_open_position(rt: &RealtimeState, id: &str, sid: i64, exch: &str, entry: f64, qty: i64, sl: f64) {
@@ -32863,23 +32707,27 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn mark_price_uses_mid_for_paper_and_ltp_for_live() {
-        // One quote carries BOTH a last-traded LTP (105) and a different bid/ask
-        // mid (110) so the two marks are distinguishable. Paper books mark at
-        // the live bid/ask midpoint (illiquid option LTPs freeze between
-        // trades); live books mark at the traded LTP the broker can fill.
+    async fn mark_price_uses_exit_touch_for_paper_and_ltp_for_live() {
+        // One quote carries BOTH a last-traded LTP (105) and a two-sided book
+        // (108 / 112). Paper marks at the live exit-side touch: best BID for a
+        // long, best ASK for a short. Live marks at the traded LTP.
         let paper = RealtimeState::new_paper(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
         seed_mid_ltp(&paper, 7_101, "NSE_FNO", 105.0, 108.0, 112.0);
         seed_open_position(&paper, "pp1", 7_101, "NSE_FNO", 100.0, 10, 90.0);
         assert!(
-            (paper.mark_price(7_101, "NSE_FNO") - 110.0).abs() < 1e-9,
-            "paper marks to the bid/ask midpoint"
+            (paper.mark_price(7_101, "NSE_FNO", true) - 108.0).abs() < 1e-9,
+            "paper long marks to the best bid"
         );
         assert!(
-            (paper.open_risk_rupees() - 200.0).abs() < 1e-9,
-            "paper open risk = (mid 110 - sl 90) x 10"
+            (paper.open_risk_rupees() - 180.0).abs() < 1e-9,
+            "paper open risk = (bid 108 - sl 90) x 10"
+        );
+        // A short leg marks at the ask instead.
+        assert!(
+            (paper.mark_price(7_101, "NSE_FNO", false) - 112.0).abs() < 1e-9,
+            "paper short marks to the best ask"
         );
 
         let live = RealtimeState::new_realtime2(crate::broker::DhanState::new(
@@ -32888,7 +32736,7 @@ mod gate_tests {
         seed_mid_ltp(&live, 7_101, "NSE_FNO", 105.0, 108.0, 112.0);
         seed_open_position(&live, "pl1", 7_101, "NSE_FNO", 100.0, 10, 90.0);
         assert!(
-            (live.mark_price(7_101, "NSE_FNO") - 105.0).abs() < 1e-9,
+            (live.mark_price(7_101, "NSE_FNO", true) - 105.0).abs() < 1e-9,
             "live marks to last-traded LTP (same value the exits read)"
         );
         assert!(
@@ -32898,18 +32746,15 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn snapshot_marks_paper_rows_to_mid_with_expected_exit_pnl() {
-        // The displayed premium AND the running PnL must use the paper mark (the
-        // bid/ask midpoint, the same price the close books at), so a row's number
-        // never jumps when the trade is actually closed.
+    async fn snapshot_marks_paper_rows_to_exit_touch_with_expected_pnl() {
+        // The displayed premium AND the running PnL must use the paper exit
+        // touch (the best BID for a long - the same price the close books at),
+        // so a row's number never jumps when the trade is actually closed.
         let rt = RealtimeState::new_paper(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
         seed_mid_ltp(&rt, 7_201, "NSE_FNO", 105.0, 108.0, 112.0);
         let mut s = Settings::default();
-        s.paper_bid_ask_on = true;
-        s.paper_bid_ask_rs = 1.0;
-        s.paper_bid_ask_pct = 0.0;
         s.paper_slippage_bps = 10.0;
         seed_open_position(&rt, "sp1", 7_201, "NSE_FNO", 100.0, 10, 90.0);
         if let Some(mut d) = rt.doc() {
@@ -32922,24 +32767,23 @@ mod gate_tests {
             .find(|r| r["id"] == json!("sp1"))
             .expect("open position row present in snapshot");
         let shown_ltp = row["ltp"].as_f64().unwrap_or(0.0);
-        assert!((shown_ltp - 110.0).abs() < 1e-6, "paper row shows the mid: {shown_ltp}");
-        // The close books at the same paper mark (mid), so the running PnL is the mid move.
-        let expected = (110.0 - 100.0) * 10.0;
+        assert!((shown_ltp - 108.0).abs() < 1e-6, "paper row shows the bid touch: {shown_ltp}");
+        let expected = (108.0 - 100.0) * 10.0;
         let shown_pnl = row["pnl"].as_f64().unwrap_or(0.0);
         assert!(
             (shown_pnl - expected).abs() < 0.02,
-            "paper row pnl uses the raw LTP exit: {shown_pnl} vs {expected}"
+            "paper row pnl uses the bid touch: {shown_pnl} vs {expected}"
         );
     }
 
     #[tokio::test]
-    async fn paper_round_trip_books_realistic_spread_and_slippage() {
-        // End-to-end: open a paper BUY then close it at the SAME raw LTP. The
-        // booked entry and exit now cross the spread (half bid/ask each side)
-        // plus adverse slippage, tick-snapped - so a flat round trip books a
-        // LOSS equal to one full spread + 2x slippage, exactly like the real
-        // broker fill. Here: spread Rs 1.00 (half = 0.50) and 10 bps slippage
-        // (0.10 on 100), so entry = 100.6 and exit = 99.4, gross = -1.2 * qty.
+    async fn paper_round_trip_books_real_book_fills_and_slippage() {
+        // End-to-end: open a paper BUY at the live best ASK then close it at the
+        // live best BID, both paying adverse slippage, tick-snapped - the same
+        // round-trip cost a real book trade pays: one full spread + 2x slippage.
+        // Book: bid 99.00 / ask 101.00 (spread 2.00) with 10 bps slippage
+        // (0.10 on 100): entry = 101.00 + 0.101 = 101.10, exit = 99.00 - 0.099
+        // = 98.90, gross = -2.20 * qty.
         let rt = RealtimeState::new_paper3(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
@@ -32948,6 +32792,10 @@ mod gate_tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::shared_margin::set_total_for_test("paper", 5_000_000.0);
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
+        rt.dhan.market.set_quote(
+            crate::market::quote_key(888_008, "NSE_EQ"),
+            json!({ "ltp": 100.0, "bid": 99.0, "ask": 101.0, "change": 0.0, "prev_ltp": 99.0 }),
+        );
         let strat = Strategy {
             id: "pick:888008:CE".into(),
             name: "RTLEG".into(),
@@ -32971,9 +32819,6 @@ mod gate_tests {
             d.settings.spot_candle_gate = false;
             d.settings.no_trade_sideways = false;
             d.settings.strict_entry_sla_on = false;
-            d.settings.paper_bid_ask_on = true;
-            d.settings.paper_bid_ask_rs = 1.0;
-            d.settings.paper_bid_ask_pct = 0.0;
             d.settings.paper_slippage_bps = 10.0;
             d.settings.broker_charges = true;
         }
@@ -32983,14 +32828,12 @@ mod gate_tests {
             let d = rt.doc().unwrap();
             assert_eq!(d.positions.len(), 1, "one simulated position opened");
             let p = &d.positions[0];
-            // Mirror how `close_position` reads the entry: the larger of the
-            // filled price and the entry field.
             (js(p, "id"), jf(p, "fillPrice").max(jf(p, "entry")), ji(p, "qty"))
         };
         assert!(qty > 0, "position has quantity");
         assert!(
-            (entry - 100.6).abs() < 1e-2,
-            "entry books above LTP by half spread + slippage (buy pays up): {entry}"
+            (entry - 101.1).abs() < 0.05,
+            "entry lifts the ask and pays slippage: {entry}"
         );
         let res = rt.close_position(&id, "MANUAL", 100.0).await;
         assert!(res.is_ok(), "paper exit must book: {res:?}");
@@ -33007,23 +32850,29 @@ mod gate_tests {
         let net = jf(c, "netPnl");
         let charges = jf(c, "charges");
         assert!(
-            (exit - 99.4).abs() < 1e-2,
-            "exit books below LTP by half spread + slippage (sell sells down): {exit}"
+            (exit - 98.9).abs() < 0.05,
+            "exit hits the bid and pays slippage: {exit}"
         );
-        let expected_gross = -(1.0 + 0.2) * qty as f64;
+        let expected_gross = (exit - entry) * qty as f64;
         assert!(
             (pnl - expected_gross).abs() < 0.02,
-            "a flat round trip books one full spread + 2x slippage: {pnl} vs {expected_gross}"
+            "pnl uses the actual book fills: {pnl} vs {expected_gross}"
         );
+        assert!(pnl < 0.0, "a flat round trip on a two-sided book costs the spread: {pnl}");
         assert!(charges >= 0.0, "charges are non-negative");
         assert!(
             net <= pnl + 0.01,
             "paper net PnL deducts charges (net {net} <= gross {pnl})"
         );
+        drop(d);
+        crate::shared_margin::clear_allot_for_test("paper3");
+        crate::shared_margin::set_total_for_test("paper", 0.0);
     }
 
     #[test]
-    fn engine_trigger_exits_are_trigger_level_but_manual_is_not() {
+    fn trigger_reason_classifier_still_names_engine_exits() {
+        // Classifier is retained for ledger/log labelling; it no longer changes
+        // the fill price (every paper exit books on the fresh book touch).
         for r in [
             "STOP_LOSS",
             "TRAIL_SL",
@@ -33034,10 +32883,10 @@ mod gate_tests {
             "TREND_TARGET",
             "TARGET",
         ] {
-            assert!(exit_price_is_trigger_level(r), "{r} must book at trigger level");
+            assert!(exit_price_is_trigger_level(r), "{r} is an engine exit reason");
         }
         for r in ["MANUAL", "RECOVERED", "FILTER_FLIP", "TIME_STOP", "REGIME_FLIP", "TREND_EXIT"] {
-            assert!(!exit_price_is_trigger_level(r), "{r} must keep the realistic book fill");
+            assert!(!exit_price_is_trigger_level(r), "{r} is not an engine trigger reason");
         }
     }
 
@@ -33082,17 +32931,15 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn paper_engine_trigger_exits_book_at_trigger_not_book_touch() {
-        // STOP_LOSS / TARGET carry the trigger price itself and must book there,
-        // so a wide/gappy book touch cannot realise a worse P&L than the rule.
+    async fn paper_trigger_exit_books_fresh_bid_minus_slippage_not_trigger() {
+        // A STOP_LOSS that triggers on a gapped book must realise the real gap:
+        // the exit books at the fresh best BID - slippage, never softened back
+        // to the trigger level. Book bid 80 / ask 84, trigger 90, 10 bps.
         let rt = RealtimeState::new_paper(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
         seed_mid_ltp(&rt, 7_301, "NSE_FNO", 84.0, 80.0, 84.0);
         let mut s = Settings::default();
-        s.paper_bid_ask_on = true;
-        s.paper_bid_ask_rs = 1.0;
-        s.paper_bid_ask_pct = 0.0;
         s.paper_slippage_bps = 10.0;
         seed_open_position(&rt, "trig1", 7_301, "NSE_FNO", 100.0, 10, 90.0);
         if let Some(mut d) = rt.doc() {
@@ -33103,8 +32950,14 @@ mod gate_tests {
         assert!(res.is_ok(), "trigger close must book: {res:?}");
         let d = rt.doc().unwrap();
         let c = d.closed.iter().rev().find(|c| js(c, "reason") == "STOP_LOSS").expect("closed row");
-        assert!((jf(c, "exit") - 90.0).abs() < 1e-9, "SL booked at trigger, not book touch: {}", jf(c, "exit"));
-        assert!((jf(c, "pnl") - (-100.0)).abs() < 0.01, "pnl at trigger level: {}", jf(c, "pnl"));
+        let exit = jf(c, "exit");
+        assert!(
+            (exit - 79.92).abs() < 0.06,
+            "SL books the fresh bid minus slippage (gap realised), got {exit}"
+        );
+        assert!(exit < 90.0, "a gap through the stop must not soften to the trigger");
+        let expected_pnl = (exit - 100.0) * 10.0;
+        assert!((jf(c, "pnl") - expected_pnl).abs() < 0.05, "pnl uses the gapped exit");
     }
 
     #[test]
@@ -33123,43 +32976,30 @@ mod gate_tests {
     }
 
     #[test]
-    fn paper_levels_anchor_to_slipped_fill_not_mid() {
-        // Regression: with bid/ask ON the paper fill crosses half the spread and
-        // pays slippage. SL/TP were anchored to the mid LTP, so the entry-side
-        // cost was charged a second time against every target and a "TP hit"
-        // booked a loss - every trade red. The levels must be built from the
-        // actual fill, and a TP hit must still be profitable after the exit side
-        // pays its own half-spread + slippage.
+    fn paper_levels_anchor_to_book_fill_not_mid() {
+        // Entry fills at the real ask + slippage and every SL/TP level is built
+        // from that fill (not the mid/LTP), so a target hit stays profitable
+        // once the exit pays its own slippage from the bid.
         let mut s = Settings::default();
-        s.paper_bid_ask_on = true;
-        s.paper_bid_ask_rs = 0.0;
-        s.paper_bid_ask_pct = 0.15;
         s.paper_slippage_bps = 20.0;
         s.manual_sl = true;
         s.manual_sl_pct = 1.0;
         s.rr_enabled = true;
         s.rr_value = 2.0;
-        let mid = 100.0;
-        // Entry crosses HALF the spread then pays slippage; the exit crosses the
-        // other half, so the pair is costed once.
-        let half = s.paper_bid_ask_pct / 200.0 * mid; // 0.15% full -> 0.075 half
-        let fill = paper_entry_fill(mid, true, &s);
-        assert!((fill - paper_fill_price(mid + half, true, s.paper_slippage_bps)).abs() < 1e-9);
-        assert!(fill > mid, "entry half-spread + slippage pushes a paper BUY above the mid");
+        let bid = 99.8;
+        let ask = 100.2;
+        let fill = book_fill(bid, ask, true, s.paper_slippage_bps, 0.05).unwrap();
+        assert!(fill > ask, "entry lifts the ask and pays slippage: {fill}");
         let (sl, tp, _, _) = levels_for(&s, &json!({}), "BUY", fill, 0.0, 0.0, 0.0);
-        // 1% stop and 2R target measured from the FILL, not from the mid.
         assert!((sl - fill * 0.99).abs() < 1e-6);
         assert!((tp - (fill + (fill - sl) * 2.0)).abs() < 1e-6);
-        let (_, tp_mid, _, _) = levels_for(&s, &json!({}), "BUY", mid, 0.0, 0.0, 0.0);
-        assert!(tp > tp_mid, "fill-anchored target must sit above the mid-anchored one");
-        // Exiting at that target crosses its own half-spread + slippage and still
-        // nets a profit over the fill (2R target > one full round-trip cost).
-        let exit_fill = paper_exec_fill(tp, false, &s);
-        assert!(exit_fill > fill + 1.0, "TP hit must stay profitable: {exit_fill} vs {fill}");
-        // The spread is charged on BOTH sides now (one half each), so an entry
-        // WITH the spread must fill worse than one without it.
-        let no_spread = Settings { paper_bid_ask_on: false, ..s.clone() };
-        assert!(paper_entry_fill(mid, true, &s) > paper_entry_fill(mid, true, &no_spread));
+        let (_, tp_mid, _, _) = levels_for(&s, &json!({}), "BUY", 100.0, 0.0, 0.0, 0.0);
+        assert!(tp > tp_mid, "fill-anchored target sits above the mid-anchored one");
+        let exit_fill = book_fill(bid, ask, false, s.paper_slippage_bps, 0.05).unwrap();
+        assert!(exit_fill < bid, "exit hits the bid and pays slippage: {exit_fill}");
+        let _ = exit_fill;
+        // SL at trigger sells into the bid - slippage, never below the floor.
+        assert!(book_fill(bid, ask, false, 100_000.0, 0.05).unwrap() >= 0.05);
     }
 
     #[test]

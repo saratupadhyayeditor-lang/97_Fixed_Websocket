@@ -1484,6 +1484,20 @@ impl DhanState {
         &self,
         secs: &[(i64, String)],
     ) -> Option<HashMap<String, Value>> {
+        self.fetch_rest_quotes_ex(secs, false).await
+    }
+
+    /// Like [`Self::fetch_rest_quotes`], but when `require_book` is set the
+    /// batch is asked even for keys that already have a fresh LTP - execution
+    /// needs the live two-sided depth, not just the last traded price - and a
+    /// row that carries no valid bid/ask is dropped together with any stale
+    /// carried-forward book so a caller never mistakes old depth for live depth.
+    /// Rows without depth that were NOT freshly fetched are also omitted.
+    pub async fn fetch_rest_quotes_ex(
+        &self,
+        secs: &[(i64, String)],
+        require_book: bool,
+    ) -> Option<HashMap<String, Value>> {
         let client = self.client().await?;
         let now_check = now_secs();
         // Reuse anything the websocket built within the last couple of seconds.
@@ -1511,7 +1525,10 @@ impl DhanState {
                     let at = v.get("at").and_then(|a| a.as_i64()).unwrap_or(0);
                     let ltp = v.get("ltp").and_then(|l| l.as_f64()).unwrap_or(0.0);
                     let close = v.get("close").and_then(|c| c.as_f64()).unwrap_or(0.0);
-                    now_check.saturating_sub(at) <= 2 && ltp > 0.0 && close > 0.0
+                    let book_ok = !require_book
+                        || (v.get("bid").and_then(|b| b.as_f64()).unwrap_or(0.0) > 0.0
+                            && v.get("ask").and_then(|a| a.as_f64()).unwrap_or(0.0) > 0.0);
+                    now_check.saturating_sub(at) <= 2 && ltp > 0.0 && close > 0.0 && book_ok
                 })
                 .unwrap_or(false);
             if reusable {
@@ -1646,7 +1663,23 @@ impl DhanState {
             if ask > 0.0 {
                 v["ask"] = json!(round2(ask));
             }
+            let book_ok = bid > 0.0 && ask > 0.0 && ask >= bid;
+            if require_book && !book_ok {
+                // Never hand back a depthless row to an execution caller: drop
+                // any stale carried-forward book on the cache entry so a later
+                // reader cannot price off fossil depth, and omit this key.
+                self.market.clear_book(&quote_key(*sid, exch));
+                continue;
+            }
             out.insert(quote_key(*sid, exch), v);
+        }
+        if require_book {
+            // Cached rows were checked for a finite book above; drop any that
+            // still have none (e.g. a book that expired between check and use).
+            cached.retain(|_, v| {
+                v.get("bid").and_then(|b| b.as_f64()).unwrap_or(0.0) > 0.0
+                    && v.get("ask").and_then(|a| a.as_f64()).unwrap_or(0.0) > 0.0
+            });
         }
         out.extend(cached);
         if out.is_empty() {
