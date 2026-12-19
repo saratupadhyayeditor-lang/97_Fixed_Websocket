@@ -1111,23 +1111,11 @@ pub struct Settings {
     /// strike/contract that is already running is never entered twice; the
     /// orders/sec cap still bounds the fill rate.
     pub multi_always_on: bool,
-    /// "One side per underlying": an underlying may hold positions on only ONE
-    /// direction at a time. When a new entry would open the OPPOSITE side of a
-    /// direction already running on the same underlying, the new entry is simply
-    /// BLOCKED until the running side exits on its own plan (target / stop /
-    /// regime flip). The running position is never force-closed - doing so booked
-    /// a `SIDE_FLIP` loss on every wobble and churned on the next flip. Without
-    /// this guard the bullish CE leg and the bearish PE leg are separate
-    /// strategies with separate one-position guards, so a trend flip opened the
-    /// opposite leg while the old one was still live and the two cancelled each
-    /// other's profit. Same-side entries (additional strikes / stacking) are
-    /// unaffected. Default ON.
-    pub one_side_per_underlying: bool,
     /// "Instant Trend Following" (strict): when ON, the legacy trend latencies
     /// are bypassed for this tab - no scan/idle cycle pause, no Engine Scan
     /// interval or bar-close wait (the scan runs every loop pass), no reversal
     /// cooldown bars on the fake-move filter, no tick persistence window before
-    /// a flip commits, and the opposite-side guard does not block the new side.
+    /// a flip commits.
     /// A committed trend change re-ranks the scanner and re-picks the strikes in
     /// the same pass, so the new side can execute immediately. Running
     /// positions are never force-closed. OFF (default) = the legacy behaviour,
@@ -1518,7 +1506,6 @@ impl Default for Settings {
             flip_trigger_pct: 50.0,
             multi_fresh_on: true,
             multi_always_on: false,
-            one_side_per_underlying: true,
             instant_trend_on: false,
             reversal_guard_on: false,
             etf_top_n: 5.0,
@@ -6634,36 +6621,6 @@ impl RealtimeState {
         guard && self.contract_running(security_id)
     }
 
-    /// Open positions whose exposure sits on the OPPOSITE direction of `dir` for
-    /// the canonical `underlying`. `dir` is +1 for a bullish exposure (a long
-    /// call / long future) and -1 for a bearish one (a long put / short future),
-    /// as computed by [`option_exposure_dir`]. Returns `(position id, side)` for
-    /// every conflicting row so the caller can close exactly those.
-    ///
-    /// This is the "one side per underlying" guard. The bullish CE leg and the
-    /// bearish PE leg are two separate synthetic strategies, so the legacy
-    /// one-position-per-strategy rule never saw them as a pair: a trend flip
-    /// opened the opposite leg while the old one was still live and the two legs
-    /// cancelled each other's profit. Underlying (not contract) granularity is
-    /// what makes the pair visible.
-    fn opposite_side_positions(&self, underlying: &str, dir: i32) -> Vec<(String, String)> {
-        if underlying.trim().is_empty() || dir == 0 {
-            return Vec::new();
-        }
-        let want = underlying.trim().to_uppercase();
-        self.doc()
-            .map(|d| {
-                d.positions
-                    .iter()
-                    .filter(|p| {
-                        js(p, "underlying").trim().to_uppercase() == want
-                            && option_exposure_dir(&js(p, "side"), &js(p, "tradingSymbol")) != dir
-                    })
-                    .map(|p| (js(p, "id"), js(p, "side")))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
 
     /// Any running position on this underlying, regardless of side or strike.
     /// Used in single-strike mode so ATM drift cannot stack a second option
@@ -6866,7 +6823,7 @@ impl RealtimeState {
     ///   * a fresh opposite confirmation inside the flip cooldown is treated as a
     ///     warning, not a new side - this is the whipsaw churn guard.
     /// It never closes or trims a running position: old legs keep their own
-    /// SL/target/trail, exactly like the one-side guard.
+    /// SL/target/trail.
     async fn reversal_entry_block(&self, s: &Settings, strat: &Strategy) -> Option<String> {
         if !s.reversal_guard_on || !self.reversal_guard_applies(strat, s) {
             return None;
@@ -6932,44 +6889,6 @@ impl RealtimeState {
         None
     }
 
-    /// Enforce "one side per underlying" for a pending entry on `leg`. When the
-    /// guard is off or the leg has no opposite-side conflict it returns
-    /// `Ok(None)`. On a conflict it leaves the running position completely
-    /// untouched and returns `Ok(Some(reason))` so the caller blocks THIS entry.
-    ///
-    /// The guard applies to EVERY automatic entry, including strict Instant Trend
-    /// mode: a confirmed trend flip must never stack the new side on top of the
-    /// still-running opposite leg (that is how both a CE and a PE ended up open
-    /// on the same commodity). The running leg exits on its own plan; only after
-    /// it closes may the opposite side open.
-    ///
-    /// It deliberately does NOT close the opposite leg: force-closing it booked a
-    /// `SIDE_FLIP` loss every time a trend wobbled, then re-opened the new side
-    /// and churned again on the next flip - the exact self-inflicted bleeding the
-    /// guard was supposed to stop.
-    async fn enforce_one_side_per_underlying(
-        &self,
-        settings: &Settings,
-        leg: &Strategy,
-        entry_side: &str,
-    ) -> Result<Option<String>, String> {
-        if !settings.one_side_per_underlying {
-            return Ok(None);
-        }
-        let underlying = underlying_of(&leg.trading_symbol, &leg.exchange_segment);
-        let dir = option_exposure_dir(entry_side, &leg.trading_symbol);
-        let conflicts = self.opposite_side_positions(&underlying, dir);
-        if conflicts.is_empty() {
-            return Ok(None);
-        }
-        let sides: Vec<String> = conflicts.iter().map(|(_, s)| s.clone()).collect();
-        Ok(Some(format!(
-            "{} - {:?} already running on {underlying}; opposite {} entry blocked until it exits",
-            leg.name,
-            sides,
-            if dir > 0 { "bullish" } else { "bearish" }
-        )))
-    }
 
     /// Margin bar readout for the Running Trades section. Takes the already
     /// cloned settings/positions plus the caller-resolved available funds so a
@@ -13229,37 +13148,6 @@ impl RealtimeState {
                     self.dhan
                         .subscribe_options(&[(leg.security_id, leg.exchange_segment.clone())])
                         .await;
-                }
-                // "One side per underlying": never hold a bullish and a bearish
-                // exposure on the same underlying at once. When the opposite side
-                // is already running this entry is blocked (the running leg exits
-                // on its own plan); we never force-close it to flip, which only
-                // booked SIDE_FLIP losses and churned.
-                match self
-                    .enforce_one_side_per_underlying(&settings, leg, &leg.side)
-                    .await
-                {
-                    Ok(None) => {}
-                    Ok(Some(reason)) => {
-                        self.note_blocker("info", "side-flip", &strat.name, &format!("{reason}"));
-                        self.log_throttled(
-                            &format!("sideflip:{}", strat.id),
-                            10_000,
-                            "info",
-                            &format!("skip entry {} -> {}: {reason}", strat.name, leg.trading_symbol),
-                        );
-                        continue;
-                    }
-                    Err(reason) => {
-                        self.note_blocker("warn", "side-flip", &strat.name, &format!("{reason}"));
-                        self.log_throttled(
-                            &format!("sideflip:{}", strat.id),
-                            10_000,
-                            "warn",
-                            &format!("skip entry {} -> {}: {reason}", strat.name, leg.trading_symbol),
-                        );
-                        continue;
-                    }
                 }
                 // "Skip when margin unavailable": decide BEFORE the signal is queued.
                 // The margin gate is pure in-memory arithmetic (microseconds), so when
@@ -29525,30 +29413,6 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn one_side_guard_detects_the_opposite_leg_of_the_same_underlying() {
-        let market = crate::market::MarketState::new();
-        let dhan = crate::broker::DhanState::new(market);
-        let rt = RealtimeState::new_paper(dhan);
-        // A bullish CE is running on CRUDEOIL.
-        if let Some(mut d) = rt.doc() {
-            d.positions.push(json!({
-                "id": "bull1", "side": "BUY", "underlying": "CRUDEOIL",
-                "tradingSymbol": "CRUDEOIL-17Nov2026-8600-CE",
-            }));
-        }
-        // A bearish PE entry on the SAME underlying conflicts (+1 vs -1).
-        let conflict = rt.opposite_side_positions("CRUDEOIL", -1);
-        assert_eq!(conflict.len(), 1, "the running call is the opposite side of a put");
-        assert_eq!(conflict[0].0, "bull1");
-        // A bullish entry agrees with the running call: no conflict.
-        assert!(rt.opposite_side_positions("CRUDEOIL", 1).is_empty());
-        // A different underlying is never a conflict.
-        assert!(rt.opposite_side_positions("NATURALGAS", -1).is_empty());
-        // Case/`fno_underlying` normalisation: the stored name is canonical.
-        assert_eq!(rt.opposite_side_positions("crudeoil", -1).len(), 1);
-    }
-
-    #[tokio::test]
     async fn duplicate_entry_on_the_same_contract_is_blocked() {
         let market = crate::market::MarketState::new();
         let dhan = crate::broker::DhanState::new(market);
@@ -36096,135 +35960,6 @@ mod no_premium_cache_tests {
         assert!(!rt.no_premium_cached(13, "ce"));
     }
 }
-
-#[cfg(test)]
-mod one_side_guard_tests {
-    use super::*;
-
-    /// The guard's whole premise: a long call and a long put on the SAME
-    /// underlying are opposite exposures (+1 / -1). Without this distinction the
-    /// bullish CE strategy and the bearish PE strategy looked unrelated and a
-    /// trend flip left both legs live, cancelling each other's profit.
-    #[test]
-    fn long_call_and_long_put_are_opposite_exposures() {
-        assert_eq!(option_exposure_dir("BUY", "CRUDEOIL-17Nov2026-8600-CE"), 1);
-        assert_eq!(option_exposure_dir("BUY", "CRUDEOIL-17Nov2026-8500-PE"), -1);
-        assert_eq!(option_exposure_dir("BUY", "SENSEX-Nov2026-80000-CE"), 1);
-        assert_eq!(option_exposure_dir("BUY", "SENSEX-Nov2026-80000-PE"), -1);
-        // The two commodity legs of the same underlying map to the same key, so
-        // the pair is visible to the guard.
-        assert_eq!(
-            underlying_of("CRUDEOIL-17Nov2026-8600-CE", "MCX_COMM"),
-            underlying_of("CRUDEOIL-17Nov2026-8500-PE", "MCX_COMM")
-        );
-    }
-
-    /// A bullish CE and a bearish PE on different underlyings must never be
-    /// treated as a conflict - the guard is per underlying, not global.
-    #[test]
-    fn different_underlyings_are_not_a_conflict() {
-        let ce = "CRUDEOIL-17Nov2026-8600-CE";
-        let pe = "NATURALGAS-20Nov2026-275-PE";
-        assert_ne!(underlying_of(ce, "MCX_COMM"), underlying_of(pe, "MCX_COMM"));
-        assert_eq!(option_exposure_dir("BUY", ce), 1);
-        assert_eq!(option_exposure_dir("BUY", pe), -1);
-    }
-
-    /// Default ON so the protection is active on every tab without the operator
-    /// having to discover a new switch.
-    #[test]
-    fn guard_is_on_by_default() {
-        assert!(Settings::default().one_side_per_underlying);
-    }
-
-    /// The guard must BLOCK the opposite entry, never force-close the running
-    /// leg. Force-closing booked a SIDE_FLIP loss on every wobble and churned
-    /// again on the next flip - self-inflicted bleeding. Here the running CE is
-    /// left completely intact and the conflicting PE entry is refused.
-    #[tokio::test]
-    async fn guard_blocks_the_flip_without_closing_the_running_leg() {
-        let market = crate::market::MarketState::new();
-        let dhan = crate::broker::DhanState::new(market);
-        let rt = RealtimeState::new_paper(dhan);
-        if let Some(mut d) = rt.doc() {
-            d.positions.push(json!({
-                "id": "ce1", "side": "BUY", "status": "running",
-                "underlying": "CRUDEOIL",
-                "tradingSymbol": "CRUDEOIL-17Nov2026-8600-CE",
-            }));
-        }
-        let s = Settings::default();
-        // A PE leg on the same underlying is the opposite exposure and is blocked.
-        let pe_leg = Strategy {
-            trading_symbol: "CRUDEOIL-17Nov2026-8500-PE".into(),
-            exchange_segment: "MCX_COMM".into(),
-            side: "BUY".into(),
-            ..Strategy::default()
-        };
-        let res = rt.enforce_one_side_per_underlying(&s, &pe_leg, &pe_leg.side).await;
-        assert!(matches!(res, Ok(Some(_))), "opposite PE entry must be blocked");
-        // The running CE is untouched: still open, never force-closed.
-        let still_open = rt
-            .doc()
-            .map(|d| d.positions.iter().any(|p| js(p, "id") == "ce1" && js(p, "status") == "running"))
-            .unwrap_or(false);
-        assert!(still_open, "guard must NOT close the running leg");
-        // A same-side CE leg is not a conflict and proceeds.
-        let ce_leg = Strategy {
-            trading_symbol: "CRUDEOIL-17Nov2026-8700-CE".into(),
-            exchange_segment: "MCX_COMM".into(),
-            side: "BUY".into(),
-            ..Strategy::default()
-        };
-        assert!(matches!(
-            rt.enforce_one_side_per_underlying(&s, &ce_leg, &ce_leg.side).await,
-            Ok(None)
-        ));
-    }
-
-    /// Instant mode is strictly opt-in: a fresh tab or an old saved settings file
-    /// must keep the legacy timing.
-    #[test]
-    fn instant_trend_is_off_by_default() {
-        assert!(!Settings::default().instant_trend_on);
-    }
-
-    /// Strict instant mode must never stack the new side on top of the
-    /// still-running opposite leg: that is exactly how a CE and a PE ended up
-    /// open together. The confirmed flip waits for the old leg to exit on its
-    /// own plan (it is never force-closed), then the new side may open.
-    #[tokio::test]
-    async fn instant_trend_blocks_the_confirmed_opposite_entry_until_the_old_leg_exits() {
-        let market = crate::market::MarketState::new();
-        let dhan = crate::broker::DhanState::new(market);
-        let rt = RealtimeState::new_paper(dhan);
-        if let Some(mut d) = rt.doc() {
-            d.positions.push(json!({
-                "id": "ce1", "side": "BUY", "status": "running",
-                "underlying": "CRUDEOIL",
-                "tradingSymbol": "CRUDEOIL-17Nov2026-8600-CE",
-            }));
-        }
-        let s = Settings { instant_trend_on: true, ..Settings::default() };
-        let pe_leg = Strategy {
-            trading_symbol: "CRUDEOIL-17Nov2026-8500-PE".into(),
-            exchange_segment: "MCX_COMM".into(),
-            side: "BUY".into(),
-            ..Strategy::default()
-        };
-        assert!(matches!(
-            rt.enforce_one_side_per_underlying(&s, &pe_leg, &pe_leg.side).await,
-            Ok(Some(_))
-        ));
-        let still_open = rt
-            .doc()
-            .map(|d| d.positions.iter().any(|p| js(p, "id") == "ce1" && js(p, "status") == "running"))
-            .unwrap_or(false);
-        assert!(still_open, "instant mode must never force-close the running leg");
-    }
-
-}
-
 
 mod loss_cooldown_tests {
     use super::*;
