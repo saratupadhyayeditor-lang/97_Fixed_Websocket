@@ -785,11 +785,6 @@ pub struct Settings {
     /// instead of flip-flopping on tick noise (and a fresh knife-edge never arms).
     /// 0 disables the guard. Default 0.03 (= 3 bps of price).
     pub trend_min_gap_pct: f64,
-    /// Anti-chase entry guard. A new entry is refused when price is already more
-    /// than this percent beyond EMA9 in the trade direction - i.e. the move has
-    /// run away and the entry would be a "green-chase" at the extended top /
-    /// bottom. 0 disables the guard. Default 1.5.
-    pub entry_max_ext_pct: f64,
     /// "Ignore fake breakouts / fake reversals" master switch. When ON, every
     /// trend-driven entry (NIFTY, per-index, per-commodity) is checked at the
     /// pre-order gate against the underlying candles and BLOCKED while the move
@@ -1053,15 +1048,6 @@ pub struct Settings {
     // --- Entry gate modes ---
     pub all_in_one: bool,
     pub overall_dir: bool,
-    /// Spot forming-candle colour gate. When ON, a bullish leg (Top Gainer / CE
-    /// side) may enter ONLY while the spot chart's live forming candle is GREEN,
-    /// and a bearish leg (Top Loser / PE side) ONLY while it is RED. Applies when
-    /// the run chart is the spot chart (strategy mode or Indicator-filters mode);
-    /// premium-only / futures-only runs are unaffected. A doji (close == open) is
-    /// neither green nor red, so the entry is held until a coloured candle forms.
-    /// The colour is re-checked at the actual execution instant as well, so a
-    /// candle that flips between the scan and the fill still blocks the trade.
-    pub spot_candle_gate: bool,
     /// "Premium chart double confirmation": when ON, an option entry whose
     /// signal runs on the SPOT chart (run mode spot / both) is re-checked on the
     /// traded contract's OWN option-premium chart at the execution instant. The
@@ -1455,7 +1441,6 @@ impl Default for Settings {
             nifty_all_agree_strict: false,
             strict_trend_lock: false,
             trend_min_gap_pct: 0.03,
-            entry_max_ext_pct: 1.5,
             premium_chase_guard_on: false,
             premium_chase_window_mins: 30,
             anti_chase_on: false,
@@ -1526,7 +1511,6 @@ impl Default for Settings {
             entry_no_trade_before_min: 0.0,
             all_in_one: false,
             overall_dir: true,
-            spot_candle_gate: false,
             premium_confirm_on: false,
             entry_trend_check_on: false,
             closed_bar_compute: false,
@@ -9309,49 +9293,6 @@ impl RealtimeState {
         Ok(())
     }
 
-    /// Anti-chase entry gate (fixes the "green-chase" loss). When price is
-    /// already more than [`ENTRY_MAX_EXT_PCT`] percent beyond EMA9 in the trade
-    /// direction, the move has run away from the average and an entry here buys
-    /// the extended top / sells the extended bottom - exactly the entry that
-    /// reverses right after a breakout close. The read is on the live forming
-    /// bar so the veto catches the chase at the fill instant. A series that
-    /// cannot be read is fail-OPEN (the trend gates already fail closed).
-    async fn entry_not_extended_ok(
-        &self,
-        sid: i64,
-        seg: &str,
-        inst: &str,
-        tf: &str,
-        bull: bool,
-        s: &Settings,
-    ) -> Result<(), String> {
-        if s.entry_max_ext_pct <= 0.0 {
-            return Ok(());
-        }
-        let read_tf = if tf.eq_ignore_ascii_case("both") { "1min" } else { tf };
-        let Ok(c) = self.live_candles(sid, seg, inst, read_tf).await else {
-            return Ok(());
-        };
-        let (Some(e9), Some(close)) = (ema_val(9, &c, 0), close_at(&c, 0)) else {
-            return Ok(());
-        };
-        if e9 <= 0.0 {
-            return Ok(());
-        }
-        let ext_pct = if bull {
-            (close - e9) / e9 * 100.0
-        } else {
-            (e9 - close) / e9 * 100.0
-        };
-        if ext_pct > s.entry_max_ext_pct {
-            return Err(format!(
-                "entry skipped - price {:.2}% beyond EMA9 (max {:.2}%) - not chasing the move",
-                ext_pct, s.entry_max_ext_pct
-            ));
-        }
-        Ok(())
-    }
-
     /// Premium-chase entry guard (STRICT, inert unless `premium_chase_guard_on`).
     /// Compares the entry fill premium against the LAST entry premium this engine
     /// booked on the SAME option contract. When the new premium is HIGHER (the
@@ -9713,7 +9654,6 @@ impl RealtimeState {
                     return Err(reason);
                 }
                 self.anti_fake_entry_ok(under.security_id, &under.exchange_segment, &under.instrument, &tf, want > 0, s).await?;
-                self.entry_not_extended_ok(under.security_id, &under.exchange_segment, &under.instrument, &tf, want > 0, s).await?;
                 gated = Some(json!({ "source": "index", "side": want, "dir": dir, "underlying": under.trading_symbol, "checkedAt": checked_at }));
             }
             if self.allows_commodities() && s.comm_trend_on && s.commodity_list.contains(&under.security_id) {
@@ -9750,7 +9690,6 @@ impl RealtimeState {
                     return Err(reason);
                 }
                 self.anti_fake_entry_ok(under.security_id, &under.exchange_segment, &under.instrument, &tf, want > 0, s).await?;
-                self.entry_not_extended_ok(under.security_id, &under.exchange_segment, &under.instrument, &tf, want > 0, s).await?;
                 gated = Some(json!({ "source": "commodity", "side": want, "dir": dir, "underlying": under.trading_symbol, "checkedAt": checked_at }));
             }
             return Ok(gated);
@@ -9817,7 +9756,6 @@ impl RealtimeState {
                     return Err(reason);
                 }
                 self.anti_fake_entry_ok(u.security_id, &u.exchange_segment, &u.instrument, &tf, want > 0, s).await?;
-                self.entry_not_extended_ok(u.security_id, &u.exchange_segment, &u.instrument, &tf, want > 0, s).await?;
             }
             let source = if s.stock_trend_on && nifty_dir_feature_on(s) {
                 "stock+nifty"
@@ -12983,30 +12921,6 @@ impl RealtimeState {
                     self.log_throttled(
                         &format!("reversal:{}", strat.id),
                         15_000,
-                        "info",
-                        &format!("skip entry {}: {reason}", strat.name),
-                    );
-                    if self.end_signal_if_due(&strat.id) {
-                        self.clear_signal_edge(&strat.id);
-                    }
-                    if settings.entry_latch_on {
-                        self.latch_note_gate_off(&strat.id, settings.entry_latch_secs);
-                    }
-                    continue;
-                }
-            }
-            // Spot forming-candle colour gate: a Top Gainer (bullish) leg may enter
-            // only while the spot chart's live forming candle is GREEN, a Top Loser
-            // (bearish) leg only while it is RED. The signal is HELD (not consumed)
-            // while the candle is the wrong colour, so a still-met condition enters
-            // as soon as the colour flips. Runs only when the entry rule is on the
-            // spot chart and the checkbox is on.
-            if !instant_ok {
-                if let Some(reason) = self.spot_candle_gate_skip(&settings, &strat).await {
-                    self.note_blocker("info", "spot-candle", &strat.name, &format!("{} - {reason}", strat.name));
-                    self.log_throttled(
-                        &format!("candlegate:{}", strat.id),
-                        10_000,
                         "info",
                         &format!("skip entry {}: {reason}", strat.name),
                     );
@@ -16472,30 +16386,6 @@ impl RealtimeState {
         None
     }
 
-    /// Whether an option's own premium is consistent with the underlying: a long
-    /// option can never be worth less than its intrinsic value, so a print below
-    /// intrinsic means the option feed (or the underlying's) is stale/crossed and
-    /// must not be filled. The 2% slack absorbs the underlying's own last-trade
-    /// lag without letting a genuinely stale premium through. Fails open for
-    /// non-options, unknown symbols or a missing underlying quote.
-    fn option_premium_sane(&self, opt: &Strategy, premium: f64) -> bool {
-        if premium <= 0.0 {
-            return false;
-        }
-        let Some((strike, ot)) = option_strike_type(&opt.trading_symbol) else { return true };
-        let Some(und) = underlying_strategy(opt) else { return true };
-        let spot = self.ltp_of(und.security_id, &und.exchange_segment);
-        if spot <= 0.0 {
-            return true;
-        }
-        let intrinsic = if ot.eq_ignore_ascii_case("PE") {
-            (strike - spot).max(0.0)
-        } else {
-            (spot - strike).max(0.0)
-        };
-        premium >= intrinsic * 0.98
-    }
-
     /// Resolve a strategy to its option-premium contract and fetch that chart's
     /// candles (used by "run in premium" / dual-confirmation modes). `None` when
     /// the contract or its candles cannot be resolved.
@@ -17255,51 +17145,6 @@ impl RealtimeState {
         });
     }
 
-    /// Spot forming-candle colour gate. Returns `Some(reason)` when an entry must
-    /// be skipped right now because the spot chart's live forming candle is the
-    /// wrong colour for this leg's direction: a bullish leg (Top Gainer) may enter
-    /// only on a GREEN candle, a bearish leg (Top Loser) only on a RED one. Returns
-    /// `None` when the gate is off, the order is the operator's manual order, the
-    /// entry rule is not evaluated on the spot chart, or the required colour is
-    /// present. A doji (close == open) is neither green nor red, so the entry is
-    /// held until a coloured candle forms.
-    async fn spot_candle_gate_skip(&self, settings: &Settings, strat: &Strategy) -> Option<String> {
-        if !settings.spot_candle_gate || strat.manual {
-            return None;
-        }
-        // Only when the entry rule runs on the spot chart. A premium-only or
-        // futures-only run has no spot candle to read, so the gate is a no-op.
-        let run_mode = run_mode_of(strat, settings);
-        if run_mode != "spot" && run_mode != "both" {
-            return None;
-        }
-        // The spot chart is the strategy's own chart for a cash/stock leg, and the
-        // resolved underlying spot for an option leg. When the underlying of an
-        // option leg cannot be resolved we must NOT fall back to the option's own
-        // premium candle - that compares the premium colour, not the spot, and
-        // blocked perfectly valid entries. Fail open (no gate) in that case.
-        let spot = match underlying_strategy(strat) {
-            Some(u) => u,
-            None if is_option_leg(strat) => return None,
-            None => strat.clone(),
-        };
-        let candles = self
-            .live_candles(spot.security_id, &spot.exchange_segment, &spot.instrument, &spot.timeframe)
-            .await
-            .ok()?;
-        // Offset 0 (the live forming bar) is the last candle in the series.
-        let last = candles.last()?;
-        let bull = strategy_is_bull(strat);
-        if !spot_candle_color_ok(bull, last.open, last.close) {
-            return Some(if bull {
-                "spot candle not green (Top Gainer needs green)".into()
-            } else {
-                "spot candle not red (Top Loser needs red)".into()
-            });
-        }
-        None
-    }
-
     /// "Trend check before entry": after the indicator-filter condition is met,
     /// read the CURRENT trend on the underlying (spot) chart and refuse the entry
     /// unless it agrees with the leg's side. This is a pure pre-order filter - it
@@ -17423,17 +17268,7 @@ impl RealtimeState {
             s,
         )
         .await?;
-        // Anti-chase: refuse an entry already extended past EMA9 in the trade
-        // direction (buying the extended top / selling the extended bottom).
-        self.entry_not_extended_ok(
-            u.security_id,
-            &u.exchange_segment,
-            &u.instrument,
-            &tf,
-            want > 0,
-            s,
-        )
-        .await
+        Ok(())
     }
 
     /// Execution-instant premium-chart confirmation ("Premium confirm"). When the
@@ -17463,7 +17298,8 @@ impl RealtimeState {
         let bull = strategy_is_bull(strat);
         let ltp = self.ltp_of(strat.security_id, &strat.exchange_segment);
         let close = if ltp > 0.0 { ltp } else { last.close };
-        if !spot_candle_color_ok(bull, last.open, close) {
+        let color_ok = if bull { close > last.open } else { close < last.open };
+        if !color_ok {
             return Err(format!(
                 "premium confirm: {} forming premium bar {} - premium not moving with the {} leg",
                 strat.trading_symbol,
@@ -17886,15 +17722,6 @@ impl RealtimeState {
                 ));
             }
         }
-        // Phantom-profit guard: a long option is never worth less than its
-        // intrinsic value, so a premium below intrinsic means the option's feed
-        // print (or the underlying's) is stale or crossed. Booking an entry on
-        // such a print is exactly what produced fake deep-ITM profits - filled at
-        // a stale-low premium, then exited at the true higher one when the next
-        // print landed. Skip the entry instead of trading on an inconsistent LTP.
-        if option_strike_type(&strat.trading_symbol).is_some() && !self.option_premium_sane(&strat, ltp) {
-            return Err("stale option LTP (premium below intrinsic); entry skipped".into());
-        }
         // Execution-time +green guard: the "Only +green premium strikes" /
         // "Pick fastest positive rising LTP" preference is applied during strike
         // SELECTION, but the chosen leg can reach here from a frozen Leg Book, a
@@ -17962,11 +17789,6 @@ impl RealtimeState {
                 return Err(reason);
             }
         }
-        // Execution-instant candle re-check: the candle can flip between the scan
-        // and the fill (especially for the 200ms delayed paper entry), so the same
-        // spot-candle rule is enforced here too - Top Gainer needs a green forming
-        // candle, Top Loser a red one. Returns an error so the caller releases the
-        // signal and retries on a later scan instead of consuming it.
         // Strict "No trade on sideways trend" barrier at the fill instant, before
         // any trend-following exemption: a range-bound underlying blocks the
         // entry on every book and overrides the committed trend side.
@@ -17984,9 +17806,6 @@ impl RealtimeState {
         // not veto the fill.
         let instant_fill = self.instant_trend_fill_exempt(&strat, &settings);
         if !instant_fill {
-            if let Some(reason) = self.spot_candle_gate_skip(&settings, &strat).await {
-                return Err(format!("candle gate: {reason}"));
-            }
             // Execution-instant trend re-check: the tape can roll over between
             // the scan and the fill, so the "trend check before entry" rule is
             // enforced here too. Returns an error so the caller releases the
@@ -23433,18 +23252,6 @@ fn target_plan_side(plan: &Value) -> Option<bool> {
     }
 }
 
-/// Spot forming-candle colour rule for the `spot_candle_gate`: a bullish leg
-/// (Top Gainer) requires a GREEN candle (`close > open`), a bearish leg (Top
-/// Loser) a RED one (`close < open`). A doji (`close == open`) is neither, so it
-/// fails both directions and the entry is held until a coloured candle forms.
-fn spot_candle_color_ok(bull: bool, open: f64, close: f64) -> bool {
-    if bull {
-        close > open
-    } else {
-        close < open
-    }
-}
-
 fn filter_is_bull(k: &str) -> bool {
     if k.starts_with("Bull") {
         return true;
@@ -26728,7 +26535,6 @@ pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>
         // thresholds inside a sane band (0 = disabled) so a hand-edited state
         // file cannot poison the trend read or block every entry.
         d.settings.trend_min_gap_pct = d.settings.trend_min_gap_pct.clamp(0.0, 5.0);
-        d.settings.entry_max_ext_pct = d.settings.entry_max_ext_pct.clamp(0.0, 50.0);
         d.settings.premium_chase_window_mins = d.settings.premium_chase_window_mins.clamp(0, 1440);
         d.settings.anti_chase_max_pct = d.settings.anti_chase_max_pct.clamp(0.0, 500.0);
         // PRIMARY "Entry indicator filter" hygiene: trim, drop blanks and
@@ -28634,7 +28440,6 @@ mod gate_tests {
         s.comm_trend_conf_inds = vec!["ema".into()];
         s.filters.insert("slBullEma20".into(), true);
         s.overall_dir = true;
-        s.spot_candle_gate = true;
         s.slice_on = true;
         s.trail_points_from_pct = true;
         rt3.enforce_constraints(&mut s);
@@ -28655,7 +28460,6 @@ mod gate_tests {
         assert!(s.filters.get("slBullEma20").copied().unwrap_or(false), "PT3 keeps the indicator filters");
         assert!(s.filter_mode, "PT3 runs the same indicator-filter gate as PT2");
         assert!(s.overall_dir);
-        assert!(s.spot_candle_gate);
         assert!(s.slice_on, "PT3 exposes the same slicing controls as PT2");
         assert!(s.trail_points_from_pct);
     }
@@ -29533,7 +29337,6 @@ mod gate_tests {
             // switch off only the optional gates that are irrelevant here.
             d.settings = Default::default();
             d.settings.paper_reject_pct = 0.0;
-            d.settings.spot_candle_gate = false;
             d.settings.no_trade_sideways = false;
             d.settings.strict_entry_sla_on = false;
             // Route the live engines to Dhan so the paper path is proven to
@@ -29627,7 +29430,6 @@ mod gate_tests {
             // switch off only the optional gates that are irrelevant here.
             d.settings = Default::default();
             d.settings.paper_reject_pct = 0.0;
-            d.settings.spot_candle_gate = false;
             d.settings.no_trade_sideways = false;
             d.settings.strict_entry_sla_on = false;
         }
@@ -29699,7 +29501,6 @@ mod gate_tests {
             d.entry_timing.clear();
             d.settings = Default::default();
             d.settings.paper_reject_pct = 0.0;
-            d.settings.spot_candle_gate = false;
             d.settings.no_trade_sideways = false;
             d.settings.strict_entry_sla_on = false;
         }
@@ -32816,7 +32617,6 @@ mod gate_tests {
             d.entry_timing.clear();
             d.settings = Settings::default();
             d.settings.paper_reject_pct = 0.0;
-            d.settings.spot_candle_gate = false;
             d.settings.no_trade_sideways = false;
             d.settings.strict_entry_sla_on = false;
             d.settings.paper_slippage_bps = 10.0;
@@ -35608,17 +35408,6 @@ mod gate_tests {
         assert_eq!(inr_group(1234567.0), "12,34,567");
     }
 
-    #[test]
-    fn spot_candle_color_gate_needs_green_for_gainer_red_for_loser() {
-        // Top Gainer (bullish): only a green forming candle may enter.
-        assert!(spot_candle_color_ok(true, 100.0, 101.0), "bull + green");
-        assert!(!spot_candle_color_ok(true, 100.0, 99.0), "bull + red must skip");
-        assert!(!spot_candle_color_ok(true, 100.0, 100.0), "bull + doji must skip");
-        // Top Loser (bearish): only a red forming candle may enter.
-        assert!(spot_candle_color_ok(false, 100.0, 99.0), "bear + red");
-        assert!(!spot_candle_color_ok(false, 100.0, 101.0), "bear + green must skip");
-        assert!(!spot_candle_color_ok(false, 100.0, 100.0), "bear + doji must skip");
-    }
 }
 
 
