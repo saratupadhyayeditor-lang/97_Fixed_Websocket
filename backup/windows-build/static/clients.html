@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client Access - Dhan Algo</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b0f14; color: #e6edf3; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 20px; border-bottom: 1px solid #22303f; background: #101620; position: sticky; top: 0; }
+  h1 { font-size: 16px; margin: 0; }
+  a.back { color: #2f81f7; text-decoration: none; font-size: 13px; }
+  main { max-width: 920px; margin: 0 auto; padding: 20px; }
+  .status { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; }
+  .pill { font-size: 12px; padding: 6px 10px; border-radius: 999px; border: 1px solid #2b3a4b; background: #0d131b; color: #9fb3c8; }
+  .pill.on { color: #3fb950; border-color: #2ea04366; }
+  .pill.off { color: #d29922; border-color: #d2992266; }
+  .card { background: #131922; border: 1px solid #22303f; border-radius: 12px; padding: 18px; margin-bottom: 18px; }
+  .card h2 { font-size: 14px; margin: 0 0 4px; }
+  .card p { margin: 0 0 14px; color: #8aa0b4; font-size: 12.5px; line-height: 1.5; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid .full { grid-column: 1 / -1; }
+  label { display: block; font-size: 12px; color: #9fb3c8; margin-bottom: 5px; }
+  input { width: 100%; padding: 10px 11px; border-radius: 8px; border: 1px solid #2b3a4b; background: #0d131b; color: #e6edf3; font-size: 13px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  input:focus { outline: none; border-color: #3d7ea6; }
+  button { padding: 10px 14px; border: 0; border-radius: 8px; background: #2f81f7; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; }
+  button.ghost { background: #1c2733; color: #c9d7e4; }
+  button.danger { background: #b62324; }
+  button.good { background: #238636; }
+  button:disabled { opacity: .5; cursor: default; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #1c2733; vertical-align: middle; }
+  th { color: #8aa0b4; font-weight: 600; font-size: 12px; }
+  td.mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  .msg { margin-top: 12px; font-size: 13px; min-height: 18px; }
+  .msg.err { color: #ff7b72; } .msg.ok { color: #3fb950; }
+  .empty { color: #6e8398; font-size: 13px; padding: 12px 0; }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Client Access</h1>
+  <a class="back" href="/">Back to app</a>
+</header>
+<main>
+  <div class="status" id="status">
+    <span class="pill">loading...</span>
+  </div>
+
+  <div class="card">
+    <h2>Approve a client</h2>
+    <p>Paste the client id and access token shown by the generated <code>algo-client</code> app. Only the token's SHA-256 is stored on the server.</p>
+    <form id="addForm" autocomplete="off">
+      <div class="grid">
+        <div><label for="cid">Client ID</label><input id="cid" placeholder="alg-..." required spellcheck="false"></div>
+        <div><label for="label">Label (optional)</label><input id="label" placeholder="e.g. Rakesh laptop"></div>
+        <div class="full"><label for="tok">Access Token</label><input id="tok" placeholder="paste access token" required spellcheck="false"></div>
+      </div>
+      <div class="msg" id="addMsg"></div>
+      <div style="margin-top:12px"><button id="addBtn" type="submit">Approve / rotate token</button></div>
+    </form>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+      <h2 style="margin:0">Paired clients</h2>
+      <button class="ghost" id="refreshBtn" type="button">Refresh</button>
+    </div>
+    <div id="listWrap"><div class="empty">Loading...</div></div>
+  </div>
+</main>
+<script>
+(function () {
+  function el(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]; }); }
+
+  function setStatus(data) {
+    var wrap = el('status');
+    var enforced = !!data.auth_required;
+    var key = !!data.admin_key_configured;
+    wrap.innerHTML =
+      '<span class="pill ' + (enforced ? 'on' : 'off') + '">' +
+        (enforced ? 'Access gate: ON (paired clients exist)' : 'Access gate: OFF (no paired clients)') +
+      '</span>' +
+      '<span class="pill ' + (key ? 'on' : 'off') + '">' +
+        (key ? 'Admin key configured' : 'Admin key: not set (loopback only)') +
+      '</span>';
+  }
+
+  function render(list) {
+    var wrap = el('listWrap');
+    if (!list || !list.length) {
+      wrap.innerHTML = '<div class="empty">No clients paired yet. Approve one above.</div>';
+      return;
+    }
+    var rows = list.map(function (c) {
+      var btn = c.enabled
+        ? '<button class="danger" data-cid="' + esc(c.client_id) + '" data-en="0">Revoke</button>'
+        : '<button class="good" data-cid="' + esc(c.client_id) + '" data-en="1">Enable</button>';
+      return '<tr>' +
+        '<td class="mono">' + esc(c.client_id) + '</td>' +
+        '<td>' + (esc(c.label) || '<span style="color:#6e8398">-</span>') + '</td>' +
+        '<td>' + (c.enabled ? '<span class="pill on">enabled</span>' : '<span class="pill off">disabled</span>') + '</td>' +
+        '<td>' + (c.sessions || 0) + '</td>' +
+        '<td>' + btn + '</td>' +
+      '</tr>';
+    }).join('');
+    wrap.innerHTML = '<table><thead><tr><th>Client ID</th><th>Label</th><th>Status</th><th>Sessions</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
+    wrap.querySelectorAll('button[data-cid]').forEach(function (b) {
+      b.addEventListener('click', function () { toggle(b.getAttribute('data-cid'), b.getAttribute('data-en') === '1'); });
+    });
+  }
+
+  function load() {
+    el('listWrap').innerHTML = '<div class="empty">Loading...</div>';
+    fetch('/api/clients', { credentials: 'same-origin' })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, status: r.status, body: j }; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          el('status').innerHTML = '<span class="pill off">Cannot load (HTTP ' + res.status + ')</span>';
+          el('listWrap').innerHTML = '<div class="empty">' + esc((res.body && res.body.error) || 'admin only or error') + '</div>';
+          return;
+        }
+        setStatus(res.body);
+        render(res.body.clients);
+      })
+      .catch(function (e) {
+        el('status').innerHTML = '<span class="pill off">Cannot reach server</span>';
+        el('listWrap').innerHTML = '<div class="empty">' + esc(e) + '</div>';
+      });
+  }
+
+  function toggle(cid, enabled) {
+    fetch('/api/clients/revoke', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_id: cid, enabled: enabled })
+    }).then(function (r) { return r.json(); }).then(function () { load(); })
+      .catch(function () { load(); });
+  }
+
+  el('addForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var msg = el('addMsg'); msg.className = 'msg'; msg.textContent = 'Saving...';
+    el('addBtn').disabled = true;
+    fetch('/api/clients', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_id: el('cid').value.trim(),
+        access_token: el('tok').value.trim(),
+        label: el('label').value.trim()
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        el('addBtn').disabled = false;
+        if (res.ok && res.body && res.body.ok) {
+          msg.className = 'msg ok';
+          msg.textContent = 'Approved ' + res.body.client_id + '.';
+          el('tok').value = '';
+          load();
+        } else {
+          msg.className = 'msg err';
+          msg.textContent = (res.body && res.body.error) || 'failed';
+        }
+      }).catch(function (err) {
+        el('addBtn').disabled = false;
+        msg.className = 'msg err'; msg.textContent = String(err);
+      });
+  });
+
+  el('refreshBtn').addEventListener('click', load);
+  load();
+})();
+</script>
+</body>
+</html>

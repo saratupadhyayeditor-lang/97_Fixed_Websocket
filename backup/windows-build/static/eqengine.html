@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Equity Trading Engine</title>
+<link rel="stylesheet" href="./eqengine.css?v=9">
+</head>
+<body>
+<div class="eq-wrap">
+  <div class="eq-head">
+    <div>
+      <div class="eq-title" id="eqTitle">Equity Paper Engine</div>
+      <div class="eq-sub" id="eqSub">Long-term Buy calls from Equity Research, simulated delivery fills (no real orders).</div>
+    </div>
+    <div class="eq-spacer"></div>
+    <span class="eq-badge" id="eqMode">PAPER</span>
+    <span class="eq-broker" id="eqBroker">Dhan: checking</span>
+    <button class="eq-btn primary" id="eqToggle">Connect</button>
+  </div>
+  <div class="eq-banner" id="eqLiveBanner" style="display:none">LIVE MODE: real Dhan CNC delivery orders will be placed from the Equity Research calls. Entry/exit uses MARKET orders; target and stop are engine-level.</div>
+  <div class="eq-cards" id="eqStats"></div>
+  <div class="eq-book-actions">
+    <button class="eq-btn" id="eqAutoBuy" data-on="0" title="Auto Buy Mode: ON par engine research Buy calls se khud naye positions kholta hai. OFF par sirf position management (LTP, target, stop, exit) chalta rahega - koi naya automatic buy nahi. Manual Buy hamesha kaam karta hai.">Auto Buy Mode: OFF</button>
+    <button class="eq-btn small danger" id="eqExitAll" style="display:none" title="LIVE: engine ki saari open equity positions ko market SELL order se turant square off karta hai (real Dhan CNC orders).">Square off all stocks</button>
+    <button class="eq-btn small" id="eqResetPnl" title="Sirf PAPER: realised P&L reset karta hai - closed trades hat jaate hain, open positions safe rehti hain.">Reset P&amp;L</button>
+    <button class="eq-btn small danger" id="eqClearBook" title="Sirf PAPER: book ke saare added stocks (open + closed) hata deta hai aur realised P&amp;L reset karta hai.">Clear all added stocks</button>
+  </div>
+  <div class="eq-settings">
+    <div class="eq-field"><label>Per trade %</label><input type="number" id="sPer" min="1" max="50" step="1"></div>
+    <div class="eq-field"><label>Max positions</label><input type="number" id="sMax" min="1" max="50" step="1"></div>
+    <div class="eq-field"><label>Min confidence</label><input type="number" id="sConf" min="0" max="100" step="1"></div>
+    <div class="eq-field"><label>Min upside %</label><input type="number" id="sUp" min="0" max="300" step="1"></div>
+    <div class="eq-field"><label>Max holding days</label><input type="number" id="sDays" min="1" max="1000" step="1"></div>
+    <div class="eq-field" title="Ek hi sector me max kitne open positions. Correlated names ek saath girte hain, isliye cap se book ek sector ka bet nahi banta. 0 = no cap.">
+      <label>Max per sector</label>
+      <input type="number" id="sSector" min="0" max="50" step="1" placeholder="2">
+    </div>
+    <div class="eq-field" title="Trade entry ke liye minimum turnover (lacs). Patla stock gap hota hai aur fill kharab milta hai. 0 = no floor.">
+      <label>Min turnover (lacs)</label>
+      <input type="number" id="sTurnover" min="0" step="10" placeholder="100">
+    </div>
+    <div class="eq-field" title="Trade entry ke liye minimum delivery %. Kam delivery spike aksar intraday punt hota hai jo agle session me fizzle ho jaata hai. 0 = no floor.">
+      <label>Min delivery %</label>
+      <input type="number" id="sDeliv" min="0" max="100" step="1" placeholder="25">
+    </div>
+    <div class="eq-field"><label>Quantity (0 = auto)</label><input type="number" id="sQty" min="0" step="1"></div>
+    <div class="eq-field"><label>Only these symbols (comma, blank = all)</label><input type="text" id="sWatch" style="width:250px" placeholder="e.g. ITC, TCS, BEL"></div>
+    <div class="eq-field" title="Equity Research ke 'Auto send scanned stocks' se aaye hue symbols jo abhi slot ya shared margin ka wait kar rahe hain. Buy hote hi list se hat jaate hain.">
+      <label>Auto-sent waiting (<span id="sPushN">0</span>)</label>
+      <button class="eq-btn small" id="sPushClear" title="Waiting list clear karo - inme se koi bhi auto-buy nahi hoga.">Clear</button>
+    </div>
+    <label class="eq-check"><input type="checkbox" id="sAuto"> Auto exit on target / stop / Avoid</label>
+    <label class="eq-check"><input type="checkbox" id="sAcc"> Also enter Accumulate calls</label>
+    <label class="eq-check" title="Bacha hua shared margin bache hue free slots me barabar baant kar har buy ki qty nikalta hai - is tarah poora margin deploy ho jaata hai. ON hone par Per trade % aur Quantity ignore hote hain."><input type="checkbox" id="sDist"> Auto-distribute margin across slots</label>
+    <label class="eq-check" title="ON: har order me broker charges (brokerage + STT + exchange txn + SEBI + stamp + GST) reserve karke quantity nikalti hai, aur aise stock ko skip karti hai jiska target profit apne hi charges cover na kar paaye - taaki chhote profit par trade net loss me na jaaye."><input type="checkbox" id="sCharges"> Charge-aware quantity (STT + GST + brokerage)</label>
+    <div class="eq-field" title="Percentage trailing stop: jab position profit me aaye, stop peak profit ke peeche ratchet hota jaata hai. Ye utna % running profit wapas de sakta hai. 0 = band.">
+      <label>Trail SL %</label>
+      <input type="number" id="sTrailPct" min="0" max="95" step="1" placeholder="25">
+    </div>
+    <label class="eq-check" title="ON hone par profit peak ke hisaab se trailing stop lagega (fixed Stop ke upar, jo bhi tight ho wo chalega)."><input type="checkbox" id="sTrailOn"> Percentage trailing stop</label>
+    <div class="eq-field" title="Net Take-Profit (hard target): book the position the moment net profit (after delivery charges) reaches this rupee amount. It exits exactly on the target, never rides past it to give back. 0 = band.">
+      <label>Net TP target (Rs)</label>
+      <input type="number" id="sNetTpMin" min="0" step="100" placeholder="0">
+    </div>
+    <div class="eq-field" style="display:none" title="Deprecated: Net TP ab hard target hai, give-back use nahi hota.">
+      <label>Net TP give-back %</label>
+      <input type="number" id="sNetTpGb" min="0" max="99" step="1" placeholder="25">
+    </div>
+    <label class="eq-check" title="Net profit (delivery charges ke baad) set target ko touch karte hi position book ho jayegi - target se upar ride karke give-back nahi hota."><input type="checkbox" id="sNetTpOn"> Net Take-Profit (hard target)</label>
+    <label class="eq-check" title="Charge-based Net TP: ON hone par har executed trade ka Net TP target khud = (multiplier) x us trade ke total round-trip delivery charges par set ho jayega, trade execution ke waqt freeze (per trade, per symbol, per qty). Blank/0 multiplier = default 5x. OFF = upar wala normal Net TP jaisa."><input type="checkbox" id="sNetTpChOn"> Net TP = Charges ×</label>
+    <div class="eq-field" title="Charge-based Net TP multiplier: target = multiplier x us trade ke round-trip delivery charges. Default 5x. Sirf tab lagega jab 'Net TP = Charges' ON ho.">
+      <label>Charges TP multiplier (x)</label>
+      <input type="number" id="sNetTpChMult" min="0" step="1" placeholder="5">
+    </div>
+    <label class="eq-check" title="ON hone par har din diye gaye time par SAARE open positions square off ho jaayenge (jo us din khareede gaye hain wo chhod kar - CNC delivery same day sellable nahi hoti). Exit hote hi margin free hoga aur engine usi cycle me sabse zyada expected-return wale stocks kharid lega. Purane stocks dobara buy ho sakte hain."><input type="checkbox" id="sDailyExitOn"> Daily square-off all positions</label>
+    <div class="eq-field" title="IST time (HH:MM). Is time ke baad pehle hi cycle me square-off chalega - din me sirf ek baar. NSE session 09:15-15:30 ke andar rakhein.">
+      <label>Daily exit time (IST)</label>
+      <input type="time" id="sDailyExitTime" step="60" value="15:20">
+    </div>
+    <button class="eq-btn" id="eqSave">Save settings</button>
+    <button class="eq-btn" id="eqRefresh">Refresh</button>
+  </div>
+  <div class="eq-manual">
+    <b>Manual order</b>
+    <input type="text" id="mSym" placeholder="Symbol" autocomplete="off" list="eqSyms">
+    <input type="number" id="mQty" placeholder="Qty (0 = engine qty)" min="0" step="1">
+    <button class="eq-btn primary" id="mBuy">Buy now</button>
+    <span class="dim">Engine Quantity 0 = shared margin-based auto. Manual buy call filters bypass karta hai, lekin shared margin aur max-position limit lagti hai. Sell ke liye open position par Exit dabao.</span>
+    <datalist id="eqSyms"></datalist>
+  </div>
+  <div class="eq-error" id="eqError"></div>
+  <h3 class="eq-h">Buy calls <span class="dim" id="eqCallCount"></span></h3>
+  <div class="eq-table-wrap">
+    <table class="eq-t">
+      <thead><tr><th>Symbol</th><th>Call</th><th>Confidence</th><th>Upside</th><th>Price</th><th>Target</th><th>Stop</th><th>Timeframe</th><th></th></tr></thead>
+      <tbody id="eqCalls"><tr><td colspan="9" class="eq-empty">Loading Equity Research calls...</td></tr></tbody>
+    </table>
+  </div>
+  <button class="eq-btn eq-more" id="eqMore" style="display:none">Load more</button>
+  <div class="dim" style="font-size:10px;margin:4px 0 0">Poori Equity Research screen (top 300 stocks, actionable pehle). Buy sirf Strong Buy / Buy par milta hai; Accumulate tabhi jab "Also enter Accumulate calls" ON ho. Watch / Avoid rows sirf reference ke liye hain. Buy shared margin aur max-position limit ke under chalta hai, aur ek symbol par already open position ho to dobara buy block hai.</div>
+  <h3 class="eq-h">Open positions</h3>
+  <div class="eq-table-wrap">
+    <table class="eq-t">
+      <thead><tr><th>Symbol</th><th>Call</th><th>Entry</th><th>LTP</th><th>Qty</th><th>Invested</th><th>Target</th><th>Stop</th><th>Trail SL</th><th>Net P&amp;L</th><th>P&amp;L</th><th>P&amp;L %</th><th>Days</th><th></th></tr></thead>
+      <tbody id="eqOpen"><tr><td colspan="14" class="eq-empty">No open positions.</td></tr></tbody>
+    </table>
+  </div>
+  <h3 class="eq-h">Closed trades <span class="dim" id="eqClosedNote" style="font-weight:400;font-size:12px;"></span></h3>
+  <div class="eq-table-wrap">
+    <table class="eq-t">
+      <thead><tr><th>Symbol</th><th>Status</th><th>Entry</th><th>Exit</th><th>Qty</th><th>P&amp;L</th><th>P&amp;L %</th><th>Charges</th><th>Net P&amp;L</th><th>Days</th><th>Exit date</th><th>Reason</th></tr></thead>
+      <tbody id="eqClosed"><tr><td colspan="12" class="eq-empty">No closed trades yet.</td></tr></tbody>
+    </table>
+  </div>
+  <h3 class="eq-h">Activity log</h3>
+  <div class="eq-log" id="eqLog"><div class="dim">Waiting for the engine...</div></div>
+</div>
+<script type="module">
+  import { bootEqEngine } from "./eqengine.js?v=22";
+  bootEqEngine();
+</script>
+</body>
+</html>
