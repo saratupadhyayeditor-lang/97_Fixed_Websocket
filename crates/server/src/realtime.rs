@@ -351,7 +351,7 @@ pub struct Settings {
     /// held. If the option resolve / feed warm-up / margin work pushes the fill
     /// past that deadline, the entry is SKIPPED (edge consumed, not retried) just
     /// before the order would be sent - so a stale signal never fills minutes
-    /// later at a chased price. Default ON with a 3s deadline.
+    /// later at a chased price. Default OFF (opt-in via the checkbox).
     pub strict_entry_sla_on: bool,
     /// Strict entry-SLA deadline in seconds (see `strict_entry_sla_on`).
     pub strict_entry_sla_secs: f64,
@@ -779,12 +779,6 @@ pub struct Settings {
     /// F&O stocks additionally require the NIFTY trend (same TF) to agree;
     /// indices / commodities require their own instrument trend (same TF).
     pub strict_trend_lock: bool,
-    /// Trend knife-edge guard. The EMA9/EMA21 separation must be at least this
-    /// percent of price for a trend side to register; a thinner "knife-edge" read
-    /// is reported neutral, so the candle-latched trend keeps its prior side
-    /// instead of flip-flopping on tick noise (and a fresh knife-edge never arms).
-    /// 0 disables the guard. Default 0.03 (= 3 bps of price).
-    pub trend_min_gap_pct: f64,
     /// "Ignore fake breakouts / fake reversals" master switch. When ON, every
     /// trend-driven entry (NIFTY, per-index, per-commodity) is checked at the
     /// pre-order gate against the underlying candles and BLOCKED while the move
@@ -1428,7 +1422,6 @@ impl Default for Settings {
             nifty_net_strict: false,
             nifty_all_agree_strict: false,
             strict_trend_lock: false,
-            trend_min_gap_pct: 0.03,
             premium_chase_guard_on: false,
             premium_chase_window_mins: 30,
             anti_chase_on: false,
@@ -1562,7 +1555,7 @@ impl Default for Settings {
             paper_reject_pct: 0.0,
             paper_exec_delay_on: false,
             paper_exec_delay_ms: 500.0,
-            strict_entry_sla_on: true,
+            strict_entry_sla_on: false,
             strict_entry_sla_secs: 3.0,
             paper_exit_delay_on: false,
             paper_exit_delay_ms: 600.0,
@@ -1856,6 +1849,73 @@ impl ClosedAgg {
         }
     }
 
+    /// Inverse of [`record`] so a replaced row can be re-booked in O(1)
+    /// without rescanning the whole archived ledger.
+    pub fn unrecord(&mut self, c: &Value) {
+        let gross = jf(c, "pnl");
+        let net = closed_net_pnl(c);
+        let charges = jf(c, "charges");
+        self.count = self.count.saturating_sub(1);
+        self.gross_realized -= gross;
+        self.net_realized -= net;
+        if gross > 0.0 {
+            self.gross_wins = self.gross_wins.saturating_sub(1);
+        } else if gross < 0.0 {
+            self.gross_losses = self.gross_losses.saturating_sub(1);
+        }
+        if net > 0.0 {
+            self.net_wins = self.net_wins.saturating_sub(1);
+        } else if net < 0.0 {
+            self.net_losses = self.net_losses.saturating_sub(1);
+        }
+        self.charges_total -= charges;
+
+        let at = ji(c, "closedAt");
+        let ist_day = ist_day_start_for_ms(at);
+        if let Some(d) = self.days.get_mut(&ist_day) {
+            d.gross_sum -= gross;
+            d.net_sum -= net;
+            if gross > 0.0 {
+                d.gross_pos -= gross;
+            } else if gross < 0.0 {
+                d.gross_neg -= gross;
+            }
+            if net > 0.0 {
+                d.net_pos -= net;
+            } else if net < 0.0 {
+                d.net_neg -= net;
+            }
+            if d.gross_sum.abs() < 1e-9 && d.net_sum.abs() < 1e-9 {
+                self.days.remove(&ist_day);
+            }
+        }
+
+        let sid = js(c, "strategyId");
+        if let Some(agg) = self.strategies.get_mut(&sid) {
+            agg.trades = agg.trades.saturating_sub(1);
+            agg.gross_total -= gross;
+            agg.net_total -= net;
+            agg.charges -= charges;
+            if gross > 0.0 {
+                agg.gross_wins = agg.gross_wins.saturating_sub(1);
+                agg.gross_gw -= gross;
+            } else if gross < 0.0 {
+                agg.gross_losses = agg.gross_losses.saturating_sub(1);
+                agg.gross_gl -= gross;
+            }
+            if net > 0.0 {
+                agg.net_wins = agg.net_wins.saturating_sub(1);
+                agg.net_gw -= net;
+            } else if net < 0.0 {
+                agg.net_losses = agg.net_losses.saturating_sub(1);
+                agg.net_gl -= net;
+            }
+            if agg.trades == 0 {
+                self.strategies.remove(&sid);
+            }
+        }
+    }
+
     pub fn realized(&self, charges_on: bool) -> f64 {
         if charges_on { self.net_realized } else { self.gross_realized }
     }
@@ -1897,7 +1957,7 @@ fn realized_net_since_day(agg: &ClosedAgg, charges_on: bool, day_start: i64) -> 
         .sum()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RtDoc {
     pub settings: Settings,
@@ -2850,9 +2910,11 @@ impl ClosedStore {
         let mut g = self.lock();
         let mut replaced = false;
         if let Some(&i) = g.index.get(&key) {
+            let prev = g.rows[i].clone();
             g.rows[i] = row.clone();
             replaced = true;
-            g.agg = ClosedAgg::from_rows(&g.rows);
+            g.agg.unrecord(&prev);
+            g.agg.record(row);
         } else {
             let idx = g.rows.len();
             g.index.insert(key.clone(), idx);
@@ -6622,26 +6684,6 @@ impl RealtimeState {
     }
 
 
-    /// Any running position on this underlying, regardless of side or strike.
-    /// Used in single-strike mode so ATM drift cannot stack a second option
-    /// contract on an underlying that is already traded (which booked one
-    /// winning and one losing strike at the same time).
-    fn same_underlying_positions(&self, underlying: &str) -> Vec<(String, String)> {
-        if underlying.trim().is_empty() {
-            return Vec::new();
-        }
-        let want = underlying.trim().to_uppercase();
-        self.doc()
-            .map(|d| {
-                d.positions
-                    .iter()
-                    .filter(|p| js(p, "underlying").trim().to_uppercase() == want)
-                    .map(|p| (js(p, "id"), js(p, "tradingSymbol")))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     /// Strict "Instant Trend Following" mode for this tab. OFF is the default
     /// and reproduces the legacy timing exactly.
     fn instant_trend_enabled(&self) -> bool {
@@ -9090,11 +9132,6 @@ impl RealtimeState {
             }
         }
         let (_, _, net, votes) = nifty_indicator_read(&c, conf, 5, false, offset, s);
-        // Knife-edge guard: a razor-thin EMA9/EMA21 read (below TREND_MIN_GAP_PCT)
-        // is reported neutral, so the candle-latched trend keeps its prior side
-        // instead of flip-flopping on tick noise. Fresh reads then stay NEUTRAL
-        // (blocked by the strict lock) until the trend separation is real.
-        let net = trend_knife_edge(net, &c, offset, s);
         (net.signum(), votes, false, closed_time)
     }
 
@@ -9155,9 +9192,6 @@ impl RealtimeState {
             return Err(format!("only {} {tf} candles - not enough to confirm trend", c.len()));
         }
         let (_, _, net, _) = nifty_indicator_read(&c, conf, 5, false, trend_bar_offset(s), s);
-        // Knife-edge guard on the entry-gate read: a razor-thin EMA9/EMA21 gap is
-        // neutral, so strict_trend_side_ok blocks the churny knife-edge entry.
-        let net = trend_knife_edge(net, &c, trend_bar_offset(s), s);
         Ok(net.signum())
     }
 
@@ -9522,9 +9556,6 @@ impl RealtimeState {
                 if s.strict_trend_lock {
                     strict_trend_side_ok(want, dir)?;
                 }
-                if let Some(reason) = self.live_reversal_block(under.security_id, &under.exchange_segment, &tf, want) {
-                    return Err(reason);
-                }
                 return Ok(Some(json!({
                     "source": "nifty-index",
                     "side": want,
@@ -9569,9 +9600,6 @@ impl RealtimeState {
                         nifty_dir_label(want)
                     ));
                 }
-                if let Some(reason) = self.live_reversal_block(under.security_id, &under.exchange_segment, &tf, want) {
-                    return Err(reason);
-                }
                 self.anti_fake_entry_ok(under.security_id, &under.exchange_segment, &under.instrument, &tf, want > 0, s).await?;
                 gated = Some(json!({ "source": "index", "side": want, "dir": dir, "underlying": under.trading_symbol, "checkedAt": checked_at }));
             }
@@ -9604,9 +9632,6 @@ impl RealtimeState {
                         nifty_dir_label(dir),
                         nifty_dir_label(want)
                     ));
-                }
-                if let Some(reason) = self.live_reversal_block(under.security_id, &under.exchange_segment, &tf, want) {
-                    return Err(reason);
                 }
                 self.anti_fake_entry_ok(under.security_id, &under.exchange_segment, &under.instrument, &tf, want > 0, s).await?;
                 gated = Some(json!({ "source": "commodity", "side": want, "dir": dir, "underlying": under.trading_symbol, "checkedAt": checked_at }));
@@ -9671,9 +9696,6 @@ impl RealtimeState {
             // leg riding a small fake breakout / reversal is blocked even when the
             // armed trend still reads valid.
             if let Some(u) = underlying_strategy(strat) {
-                if let Some(reason) = self.live_reversal_block(u.security_id, &u.exchange_segment, &tf, want) {
-                    return Err(reason);
-                }
                 self.anti_fake_entry_ok(u.security_id, &u.exchange_segment, &u.instrument, &tf, want > 0, s).await?;
             }
             let source = if s.stock_trend_on && nifty_dir_feature_on(s) {
@@ -9693,59 +9715,6 @@ impl RealtimeState {
             })));
         }
         Ok(None)
-    }
-
-    /// Execution-time LIVE reversal veto.
-    ///
-    /// The scan's trend is latched to the last CLOSED candle, so during the
-    /// (multi-second) entry delay the live price can cross back through that bar
-    /// while the candle read still shows the old side. That is what let a signal
-    /// first meet on the prior trend, then fill into the opposite move. Compare
-    /// the current websocket price with the close of the bar the trend was read
-    /// on: if it has already moved against the intended side by more than a small
-    /// buffer, drop the (stale) entry and let the next scan arm a fresh one.
-    ///
-    /// Fails OPEN when there is no live price or series (never turns a feed gap
-    /// into a blocked entry) - the closed-candle trend gate already handles the
-    /// cold case.
-    fn live_reversal_block(&self, sid: i64, seg: &str, tf: &str, want: i64) -> Option<String> {
-        if want == 0 || sid <= 0 {
-            return None;
-        }
-        let cur = self.ltp_of(sid, seg);
-        if cur <= 0.0 {
-            return None;
-        }
-        let tf_read = if tf.eq_ignore_ascii_case("both") { "1min" } else { tf };
-        let bars = self
-            .dhan
-            .market
-            .live_bars_for(sid, seg, tf_read, Duration::from_secs(900))?;
-        if bars.len() < 2 {
-            return None;
-        }
-        let ref_close = bars[bars.len() - 2].close;
-        if ref_close <= 0.0 {
-            return None;
-        }
-        // Ignore sub-10bps noise; only a real cross back through the trend bar's
-        // close counts as an opposite move.
-        let buf = (ref_close * 0.001).max(0.01);
-        if want > 0 && cur < ref_close - buf {
-            return Some(format!(
-                "live price {} below trend-bar close {} - bullish entry already reversed",
-                round2(cur),
-                round2(ref_close)
-            ));
-        }
-        if want < 0 && cur > ref_close + buf {
-            return Some(format!(
-                "live price {} above trend-bar close {} - bearish entry already reversed",
-                round2(cur),
-                round2(ref_close)
-            ));
-        }
-        None
     }
 
     /// Paper Trade 2 per-instrument trend following. Unlike the NIFTY-trend
@@ -13112,36 +13081,6 @@ impl RealtimeState {
                     );
                     continue;
                 }
-                // Single-strike mode: never stack a second option contract on an
-                // underlying that already has a running position. ATM drift used
-                // to let the scanner keep adding strikes while the first was open,
-                // so the same underlying ended up long two strikes (one green, one
-                // red). Ladder mode (count > 1) still allows multiple strikes.
-                if Self::requested_strike_legs(&settings, &settings.strike_mode) <= 1 {
-                    let under = underlying_of(&leg.trading_symbol, &leg.exchange_segment);
-                    let running = self.same_underlying_positions(&under);
-                    if let Some((_, sym)) = running.first() {
-                        self.note_blocker(
-                            "info",
-                            "same-underlying",
-                            &strat.name,
-                            &format!(
-                                "{} -> {} - {} already running on {under}",
-                                strat.name, leg.trading_symbol, sym
-                            ),
-                        );
-                        self.log_throttled(
-                            &format!("sameunder:{}", strat.id),
-                            10_000,
-                            "info",
-                            &format!(
-                                "skip entry {} -> {} ({} already running on {under})",
-                                strat.name, leg.trading_symbol, sym
-                            ),
-                        );
-                        continue;
-                    }
-                }
                 // Paper execution is fully REST-free, so make sure the leg it will
                 // trade is streaming on the live websocket before the fill is booked.
                 if self.paper {
@@ -13153,12 +13092,9 @@ impl RealtimeState {
                 // The margin gate is pure in-memory arithmetic (microseconds), so when
                 // the leg's required margin already exceeds the free budget the signal
                 // is consumed here - it is never queued/retried, so it can never fill
-                // minutes later at a worse price once margin frees. A genuinely new
-                // signal after the pulse ends is still allowed.
-                // Permanent latency step 7: under strict-SLA mode a margin-blocked
-                // signal is consumed up-front too, so it can never sit in a retry
-                // loop and fill late once margin frees.
-                if settings.skip_on_margin_block || settings.strict_entry_sla_on {
+                // minutes later at a worse price once margin frees. This gate
+                // is controlled ONLY by the explicit "Skip if no margin" toggle.
+                if settings.skip_on_margin_block {
                     // Size the margin pre-check on the SAME price the fill will
                     // pay (paper = live best ask for a BUY / best bid for a SELL,
                     // live = LTP) so the early gate and the booked entry agree.
@@ -17140,13 +17076,6 @@ impl RealtimeState {
                 FlipLatch::Inert => {}
             }
         }
-        // Live price already crossed back through the trend bar the side was
-        // read on: the latch is stale, drop the entry and let the next scan arm.
-        if let Some(reason) =
-            self.live_reversal_block(u.security_id, &u.exchange_segment, &tf, want)
-        {
-            return Err(reason);
-        }
         self.anti_fake_entry_ok(
             u.security_id,
             &u.exchange_segment,
@@ -19165,6 +19094,7 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
             }
             self.closed_store.append(&closed);
             sync_closed_doc(&mut d, &self.closed_store);
+            self.snap_cache.lock().map(|mut g| *g = None).ok();
             // Entry-timing episode boundary: once the LAST position of a
             // strategy closes, drop its "condition met" stamp so the next
             // re-entry re-stamps its own fresh `metAt`. Without this the stamp
@@ -21449,35 +21379,6 @@ fn ema_val(n: i64, candles: &[Candle], offset: usize) -> Option<f64> {
         ema1(candles, offset)
     } else {
         ind_at("ema", candles, &[("length", n as f64)], offset)
-    }
-}
-
-/// Knife-edge guard: zero a trend side whose EMA9/EMA21 separation is below
-/// `settings.trend_min_gap_pct` percent of price. Returns the input sign when the
-/// gap clears the threshold, or `0` (neutral) for a razor-thin knife-edge read.
-/// The trend read is a candle-close read (offset 1), matching the caller, so this
-/// only ever judges the last CLOSED bar. A zero threshold disables the guard.
-fn trend_knife_edge(net: i64, candles: &[Candle], offset: usize, s: &Settings) -> i64 {
-    if net == 0 || s.trend_min_gap_pct <= 0.0 {
-        return net;
-    }
-    let (Some(e9), Some(e21), Some(close)) = (
-        ema_val(9, candles, offset),
-        ema_val(21, candles, offset),
-        close_at(candles, offset),
-    ) else {
-        return net;
-    };
-    if close <= 0.0 {
-        return net;
-    }
-    let gap_pct = (e9 - e21) / close * 100.0;
-    if net > 0 && gap_pct >= s.trend_min_gap_pct {
-        net
-    } else if net < 0 && -gap_pct >= s.trend_min_gap_pct {
-        net
-    } else {
-        0
     }
 }
 
@@ -26419,10 +26320,9 @@ pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>
         d.settings.anti_fake_adx_min = d.settings.anti_fake_adx_min.clamp(0.0, 100.0);
         d.settings.anti_fake_chop_max = d.settings.anti_fake_chop_max.clamp(0.0, 100.0);
         d.settings.anti_fake_cooldown_bars = d.settings.anti_fake_cooldown_bars.clamp(0, 50);
-        // Trend-quality guard hygiene: keep the knife-edge and anti-chase
-        // thresholds inside a sane band (0 = disabled) so a hand-edited state
-        // file cannot poison the trend read or block every entry.
-        d.settings.trend_min_gap_pct = d.settings.trend_min_gap_pct.clamp(0.0, 5.0);
+        // Trend-quality guard hygiene: keep the anti-chase threshold inside a
+        // sane band (0 = disabled) so a hand-edited state file cannot poison the
+        // trend read or block every entry.
         d.settings.premium_chase_window_mins = d.settings.premium_chase_window_mins.clamp(0, 1440);
         d.settings.anti_chase_max_pct = d.settings.anti_chase_max_pct.clamp(0.0, 500.0);
         // PRIMARY "Entry indicator filter" hygiene: trim, drop blanks and
@@ -29349,6 +29249,70 @@ mod gate_tests {
             rt.et_pending.lock().unwrap().is_empty(),
             "the origin-id stamp is consumed so it cannot re-count"
         );
+        crate::shared_margin::clear_allot_for_test("paper3");
+        crate::shared_margin::set_total_for_test("paper", 0.0);
+    }
+
+    #[tokio::test]
+    async fn strict_sla_skip_only_runs_when_the_operator_ticked_it() {
+        // Regression: strict entry SLA was silently enforced even though the
+        // tab never exposed its checkbox. With the setting OFF, an old metAt
+        // stamp must NOT drop the entry; ticking it ON (with an exceeded
+        // deadline) must skip just before fill.
+        let market = crate::market::MarketState::new();
+        let dhan = crate::broker::DhanState::new(market);
+        let rt = RealtimeState::new_paper3(dhan);
+        let _allot_guard = crate::shared_margin::TEST_ALLOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::shared_margin::set_total_for_test("paper", 5_000_000.0);
+        crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
+        rt.dhan.market.set_quote(
+            crate::market::quote_key(999_003, "NSE_EQ"),
+            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "change": 1.0, "prev_ltp": 99.0 }),
+        );
+        let strat = Strategy {
+            id: "pick:999003:CE".into(),
+            name: "SLAOPTIN".into(),
+            category: "BULLISH".into(),
+            timeframe: "5m".into(),
+            security_id: 999_003,
+            exchange_segment: "NSE_EQ".into(),
+            instrument: "EQUITY".into(),
+            trading_symbol: "SLAOPTIN".into(),
+            side: "BUY".into(),
+            synthetic: false,
+            lot: 1.0,
+            ..Default::default()
+        };
+        if let Some(mut d) = rt.doc() {
+            d.positions.clear();
+            d.entry_timing.clear();
+            d.settings = Default::default();
+            d.settings.paper_reject_pct = 0.0;
+            d.settings.no_trade_sideways = false;
+            assert!(!d.settings.strict_entry_sla_on, "opt-in default");
+        }
+        let old_met = now_ms() - 5_000;
+        rt.et_pending
+            .lock()
+            .unwrap()
+            .insert("scan:999003:CE".to_string(), (old_met, 0_i64));
+        let off = rt.open_entry(&strat, true, Some("scan:999003:CE")).await;
+        assert!(off.is_ok(), "SLA off must not skip on an old stamp: {off:?}");
+        if let Some(mut d) = rt.doc() {
+            d.positions.clear();
+            d.entry_timing.clear();
+            d.settings.strict_entry_sla_on = true;
+            d.settings.strict_entry_sla_secs = 1.0;
+        }
+        rt.et_pending
+            .lock()
+            .unwrap()
+            .insert("scan:999003:CE".to_string(), (old_met, 0_i64));
+        let on = rt.open_entry(&strat, true, Some("scan:999003:CE")).await;
+        let err = on.expect_err("SLA on must skip an expired entry");
+        assert!(err.starts_with("strict sla:"), "unexpected error: {err}");
         crate::shared_margin::clear_allot_for_test("paper3");
         crate::shared_margin::set_total_for_test("paper", 0.0);
     }
@@ -34618,6 +34582,18 @@ mod gate_tests {
         assert_eq!(scan_bar_close_step_ms(""), 60_000);
         assert_eq!(scan_bar_close_tf("5m"), "5min");
         assert_eq!(scan_bar_close_tf("bogus"), "1min");
+    }
+
+    #[test]
+    fn strict_entry_sla_is_opt_in_and_margin_gate_is_independent() {
+        // Strict entry SLA used to be ON by default (3s) even on tabs that never
+        // exposed the checkbox, silently skipping entries on slow option-resolve
+        // or feed warm-up paths. It must stay OFF unless the operator ticks it,
+        // and the early margin pre-skip must be governed only by its own toggle.
+        let s = Settings::default();
+        assert!(!s.strict_entry_sla_on, "strict entry SLA defaults OFF (opt-in)");
+        assert_eq!(s.strict_entry_sla_secs, 3.0);
+        assert!(!s.skip_on_margin_block, "margin pre-skip defaults OFF too");
     }
 
     #[test]
