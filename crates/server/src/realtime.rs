@@ -1704,12 +1704,18 @@ const LEG_BOOK_TTL_MS: i64 = 15 * 60 * 1000;
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ClosedDayAgg {
+    pub trades: usize,
     pub gross_sum: f64,
     pub net_sum: f64,
     pub gross_pos: f64,
     pub net_pos: f64,
     pub gross_neg: f64,
     pub net_neg: f64,
+    pub gross_wins: usize,
+    pub net_wins: usize,
+    pub gross_losses: usize,
+    pub net_losses: usize,
+    pub charges: f64,
 }
 
 /// Per-strategy closed-trade aggregate for the Strategy Container / Final list /
@@ -1773,6 +1779,33 @@ fn ist_day_start_for_ms(at: i64) -> i64 {
     (days * 86_400 - 19_800) * 1000
 }
 
+/// Close timestamp of a row, falling back to the `rtclosed_<ms>` id tail so
+/// legacy rows without `closedAt` bucket into their real IST day.
+fn closed_at_ms(c: &Value) -> i64 {
+    let at = ji(c, "closedAt");
+    if at > 0 {
+        return at;
+    }
+    let id = js(c, "id");
+    id.rsplit('_')
+        .next()
+        .and_then(|t| t.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(0)
+}
+
+/// Session start for the trading tabs: the newest IST day that has a closed
+/// trade, falling back to today. Keeps the Closed Trades table, the snapshot
+/// slice and the Smart P&L strip on the SAME last-trading-day scope instead of
+/// going empty at calendar midnight while P&L still shows older trades.
+fn display_session_start(agg: &ClosedAgg) -> i64 {
+    agg.days
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or_else(ist_day_start_ms)
+}
+
 impl ClosedAgg {
     pub fn from_rows(rows: &[Value]) -> Self {
         let mut a = Self::default();
@@ -1801,20 +1834,26 @@ impl ClosedAgg {
         }
         self.charges_total += charges;
 
-        let at = ji(c, "closedAt");
+        let at = closed_at_ms(c);
         let ist_day = ist_day_start_for_ms(at);
         let d = self.days.entry(ist_day).or_default();
+        d.trades += 1;
+        d.charges += charges;
         d.gross_sum += gross;
         d.net_sum += net;
         if gross > 0.0 {
             d.gross_pos += gross;
+            d.gross_wins += 1;
         } else if gross < 0.0 {
             d.gross_neg += gross;
+            d.gross_losses += 1;
         }
         if net > 0.0 {
             d.net_pos += net;
+            d.net_wins += 1;
         } else if net < 0.0 {
             d.net_neg += net;
+            d.net_losses += 1;
         }
 
         let sid = js(c, "strategyId");
@@ -1870,22 +1909,28 @@ impl ClosedAgg {
         }
         self.charges_total -= charges;
 
-        let at = ji(c, "closedAt");
+        let at = closed_at_ms(c);
         let ist_day = ist_day_start_for_ms(at);
         if let Some(d) = self.days.get_mut(&ist_day) {
+            d.trades = d.trades.saturating_sub(1);
+            d.charges -= charges;
             d.gross_sum -= gross;
             d.net_sum -= net;
             if gross > 0.0 {
                 d.gross_pos -= gross;
+                d.gross_wins = d.gross_wins.saturating_sub(1);
             } else if gross < 0.0 {
                 d.gross_neg -= gross;
+                d.gross_losses = d.gross_losses.saturating_sub(1);
             }
             if net > 0.0 {
                 d.net_pos -= net;
+                d.net_wins = d.net_wins.saturating_sub(1);
             } else if net < 0.0 {
                 d.net_neg -= net;
+                d.net_losses = d.net_losses.saturating_sub(1);
             }
-            if d.gross_sum.abs() < 1e-9 && d.net_sum.abs() < 1e-9 {
+            if d.trades == 0 {
                 self.days.remove(&ist_day);
             }
         }
@@ -2478,12 +2523,41 @@ fn smart_stats_values(
     })
 }
 
+/// Smart P&L strip for the last-trading-day scope, read from the precomputed
+/// per-day aggregate so the snapshot never rescans the ledger and always stays
+/// in sync with the Closed Trades table slice.
+fn smart_stats_for_day(
+    agg: &ClosedAgg,
+    day_start: i64,
+    positions: &[Value],
+    charges_on: bool,
+) -> Value {
+    let d = agg.days.get(&day_start);
+    let (realized, wins, losses, total, charges) = match d {
+        Some(d) if charges_on => (
+            d.net_sum,
+            d.net_wins,
+            d.net_losses,
+            d.trades,
+            d.charges,
+        ),
+        Some(d) => (
+            d.gross_sum,
+            d.gross_wins,
+            d.gross_losses,
+            d.trades,
+            d.charges,
+        ),
+        None => (0.0, 0, 0, 0, 0.0),
+    };
+    smart_stats_values(realized, wins, losses, total, charges, positions, charges_on)
+}
+
 /// Smart P&L summary strip (old app `renderSummary`): "Smart Live P&L (gross)" is
 /// `realized + unrealized`, "Smart Realized P&L" is the closed book's net,
 /// "Smart Win Rate" and "Smart Trades (W/L)" come from the same closed trades
 /// (L = total - wins, exactly like the old app) and "Smart Charges" sums every
-/// banked charge. Computed from the FULL closed ledger, not the snapshot page,
-/// so the strip never shrinks as trades age out.
+/// banked charge.
 fn smart_stats(closed: &[Value], positions: &[Value], charges_on: bool) -> Value {
     let realized = realized_pnl(closed, charges_on);
     let wins = closed.iter().filter(|c| closed_pnl(c, charges_on) > 0.0).count();
@@ -2797,7 +2871,7 @@ impl ClosedStore {
 
     fn rebuild_derived(g: &mut ClosedStoreInner) {
         g.agg = ClosedAgg::from_rows(&g.rows);
-        let start = ist_day_start_ms();
+        let start = display_session_start(&g.agg);
         g.session_day = start;
         g.session_rows = g
             .rows
@@ -2834,8 +2908,8 @@ impl ClosedStore {
                 }
             }
         }
-        let start = ist_day_start_ms();
         let agg = ClosedAgg::from_rows(&rows);
+        let start = display_session_start(&agg);
         let session_rows = rows
             .iter()
             .filter(|c| closed_in_session(c, start))
@@ -2906,7 +2980,6 @@ impl ClosedStore {
 
     fn append(&self, row: &Value) {
         let key = closed_row_key(row);
-        let start = ist_day_start_ms();
         let mut g = self.lock();
         let mut replaced = false;
         if let Some(&i) = g.index.get(&key) {
@@ -2921,14 +2994,22 @@ impl ClosedStore {
             g.rows.push(row.clone());
             g.agg.record(row);
         }
+        let start = display_session_start(&g.agg);
         if g.session_day != start {
+            if !replaced && closed_in_session(row, start) && start > g.session_day {
+                // First close of a newer trading day: the session slice resets
+                // to just this row, so a close stays O(1) with no ledger scan.
+                g.session_rows.clear();
+                g.session_rows.push(row.clone());
+            } else {
+                g.session_rows = g
+                    .rows
+                    .iter()
+                    .filter(|c| closed_in_session(c, start))
+                    .cloned()
+                    .collect();
+            }
             g.session_day = start;
-            g.session_rows = g
-                .rows
-                .iter()
-                .filter(|c| closed_in_session(c, start))
-                .cloned()
-                .collect();
         } else if replaced {
             g.session_rows = g
                 .rows
@@ -24895,7 +24976,7 @@ fn pnl_match_value(
             "asOf": now_ms(),
         });
     }
-    let session_start = ist_day_start_ms();
+    let session_start = display_session_start(&ClosedAgg::from_rows(closed));
 
     // Engine realised P&L for this session (gross) and an estimated charge total
     // so it can be compared with Dhan's net realised number.
@@ -25105,7 +25186,8 @@ pub async fn pnl_match_get(State(rt): State<RealtimeState>) -> impl IntoResponse
     let broker = rt.dhan.positions_snapshot();
     let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
     let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
-    let session_closed = rt.closed_store.session_rows_newest_first(ist_day_start_ms());
+    let session_start = display_session_start(&rt.closed_store.agg());
+    let session_closed = rt.closed_store.session_rows_newest_first(session_start);
     Json(pnl_match_value(
         rt.paper,
         &d.positions,
@@ -25678,10 +25760,13 @@ fn snap_of(rt: &RealtimeState) -> Value {
             v
         })
         .collect();
-    // Trading tabs show only the CURRENT IST session's closed trades; the full
-    // ledger stays in the append-only archive for the Trade Stats tabs and the
-    // paper wallet, so the 1s snapshot never clones or rescans it.
-    let session_start = ist_day_start_ms();
+    // Trading tabs show the LAST TRADING DAY's closed trades (the newest IST day
+    // with a close, falling back to today); the full ledger stays in the
+    // append-only archive for the Trade Stats tabs and the paper wallet, so the
+    // 1s snapshot never clones or rescans it.
+    let closed_agg = rt.closed_store.agg();
+    let day_start_today = ist_day_start_ms();
+    let session_start = display_session_start(&closed_agg);
     let (closed_total, closed_rows) =
         rt.closed_store.session_count_and_newest(session_start, CLOSED_SNAPSHOT_SLICE);
     let closed: Vec<Value> = closed_rows
@@ -25693,16 +25778,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
         })
         .collect();
     let charges_on = rt.paper && d.settings.broker_charges;
-    let closed_agg = rt.closed_store.agg();
-    let smart = smart_stats_values(
-        closed_agg.realized(charges_on),
-        closed_agg.wins(charges_on),
-        closed_agg.losses(charges_on),
-        closed_agg.count,
-        closed_agg.charges_total,
-        &positions,
-        charges_on,
-    );
+    let smart = smart_stats_for_day(&closed_agg, session_start, &positions, charges_on);
     let funds = rt.funds.lock().map(|f| f.clone()).unwrap_or(json!({}));
     let broker_positions_raw = rt.broker_positions.lock().map(|p| p.clone()).unwrap_or_default();
     let broker_positions = enrich_broker_positions(&broker_positions_raw, &ltp_map);
@@ -26014,7 +26090,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
     let margin_budget = {
         let cap = crate::shared_margin::cap_for(rt.engine_id()).unwrap_or(0.0);
         if rt.paper {
-            (cap + paper_pool_pnl_from_agg(&closed_agg, d.settings.broker_charges, session_start)).max(0.0)
+            (cap + paper_pool_pnl_from_agg(&closed_agg, d.settings.broker_charges, day_start_today)).max(0.0)
         } else {
             cap
         }
@@ -26029,6 +26105,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
         "positions": positions,
         "closed": closed,
         "closedCount": closed_total,
+        "sessionStart": session_start,
         "margin": rt.margin_info_from(&d.positions, margin_available, margin_budget),
         "armed": d.armed,
         "engineOn": d.engine_on,
@@ -26182,7 +26259,9 @@ pub async fn snapshot(State(rt): State<RealtimeState>) -> impl IntoResponse {
 /// Full closed-trade ledger (newest first), fetched on demand by the UI instead
 /// of riding along on every 1s snapshot.
 pub async fn closed_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
-    let session_start = ist_day_start_ms();
+    // Same last-trading-day scope the snapshot slice and Smart P&L use, so the
+    // table and the P&L strip can never disagree after an IST midnight rollover.
+    let session_start = display_session_start(&rt.closed_store.agg());
     let (settings, rows) = {
         let d = rt.doc();
         let settings = d.as_ref().map(|d| d.settings.clone());
@@ -36455,5 +36534,42 @@ mod closed_store_tests {
         assert_eq!(snap["closedCount"], json!(45));
         assert_eq!(snap["closed"].as_array().unwrap().len(), 40);
         assert_eq!(snap["stats"]["total"], json!(45));
+    }
+
+    #[test]
+    fn smart_stats_uses_last_trading_day_slice_after_midnight_rollover() {
+        let path = temp_archive("lastday");
+        let store = ClosedStore::open(path);
+        let yesterday = day_start(1);
+        let yesterday_day = ist_day_start_for_ms(yesterday);
+        // Two closes on the last trading day, another earlier day.
+        store.append(&row("y1", yesterday, 120.0, 110.0, "S1", "NET_TP"));
+        store.append(&row("y2", yesterday + 60_000, -50.0, -60.0, "S1", "STOP_LOSS"));
+        store.append(&row("old", day_start(4), 999.0, 990.0, "S2", "MANUAL"));
+        let agg = store.agg();
+        let session = display_session_start(&agg);
+        assert_eq!(session, yesterday_day, "last trading day, not calendar today");
+        let positions = vec![json!({ "pnl": 40.0 })];
+        // Charges ON: last-day realized = 110 - 60 = 50, wins/losses = 1/1.
+        let v = smart_stats_for_day(&agg, session, &positions, true);
+        assert_eq!(v["total"], json!(2));
+        assert_eq!(v["wins"], json!(1));
+        assert_eq!(v["losses"], json!(1));
+        assert_eq!(v["realized"], json!(50.0));
+        assert_eq!(v["unrealized"], json!(40.0));
+        assert_eq!(v["net"], json!(90.0));
+        // The session slice matches the same 2 rows (newest first).
+        let (count, newest) = store.session_count_and_newest(session, 40);
+        assert_eq!(count, 2);
+        assert_eq!(newest.len(), 2);
+        assert_eq!(js(&newest[0], "id"), "y2");
+        // Replacing a row on that day re-books the per-day counters in O(1).
+        store.append(&row("y2", yesterday + 60_000, -50.0, -20.0, "S1", "MANUAL"));
+        let agg2 = store.agg();
+        let v2 = smart_stats_for_day(&agg2, session, &positions, true);
+        assert_eq!(v2["total"], json!(2));
+        assert_eq!(v2["realized"], json!(90.0)); // 110 - 20
+        assert_eq!(v2["wins"], json!(1));
+        assert_eq!(v2["losses"], json!(1));
     }
 }
