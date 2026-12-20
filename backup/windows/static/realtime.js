@@ -1199,6 +1199,7 @@ function shell() {
         <label class="rtom-f" style="color:#ffb74d"><input type="checkbox" id="rtEngTrailSl"> Trail SL <input type="number" id="rtEngTrailSlPct" step="0.5" min="0" style="width:56px" placeholder="%"> %</label>
         <label class="rtom-f" style="color:#66ccff" title="Net Take-Profit: charges aur slippage ke baad ka NET profit track hota hai. Jab net profit is minimum rupee amount ko cross karega tab feature arm hoga; uske baad peak net se 'Giveback %' (default 25%) neeche aate hi exit. Paper aur real dono engines par kaam karta hai."><input type="checkbox" id="rtEngNetTp"> Net TP <input type="number" id="rtEngNetTpMin" step="50" min="0" style="width:72px" placeholder="min ₹"> ₹</label>
         <label class="rtom-f" style="color:#66ccff" title="Peak net profit ka kitna % giveback hone par exit karna hai. Blank ya 0 = auto 25%. Example: peak ₹4000, giveback 25% -> exit ₹3000.">Giveback <input type="number" id="rtEngNetTpGiveback" step="1" min="0" max="99" style="width:56px" placeholder="25 auto"> %</label>
+        <label class="rtom-f" style="color:#66ccff" title="Charge-based Net TP: ON hone par har executed trade ka Net TP target khud = (multiplier) x us trade ke total round-trip charges (entry+exit) par set ho jayega - per tab, per symbol, per lot. Arm hone ke baad Giveback % waisa hi lagega. Blank/0 multiplier = default 5x. OFF = normal Net TP jaisa."><input type="checkbox" id="rtEngNetTpCharges"> Net TP = Charges × <input type="number" id="rtEngNetTpChargesMult" step="1" min="0" style="width:48px" placeholder="5 auto"> x</label>
         <label class="rtom-f" title="Lot size (per-lot qty). Khaali chhodne par engine har contract ka actual lot size Dhan scrip-master se auto fetch karta hai.">Lot size <input type="number" id="rtEngLot" step="1" min="0" style="width:64px" placeholder="auto"></label>
         <label class="rtom-f">Lots <input type="number" id="rtEngLots" step="1" min="1" style="width:56px"></label>
         <label class="rtom-f" style="color:#ffd700"><input type="checkbox" id="rtEngAutoLots"> Auto-Lot qty (OI + volume + margin)</label>
@@ -1502,7 +1503,6 @@ function shell() {
           <label class="rtom-f">AI Brain
             <select data-set="brainMode" style="width:170px"><option value="off">OFF</option><option value="auto">Auto (score)</option></select></label>
           <label class="rtom-f">threshold <input type="number" data-set="brainThreshold" min="5" max="100" step="1" style="width:56px"> %</label>
-          <label class="rtom-f" style="color:#26a69a;font-weight:bold" title="Spot candle colour gate: ON karne par spot chart par chalne wali trade (strategy mode ya Indicator-filters mode) sirf tab execute hogi jab spot chart ki live FORMING candle trade ki direction me ho - Top Gainer (bullish / CE) ke liye GREEN candle, Top Loser (bearish / PE) ke liye RED candle. Galat colour par signal skip / held rehta hai (consume nahi hota), aur candle colour badalne par condition meet hone par trade execute ho jati hai. Doji (close = open) par bhi rukta hai. Execution ke exact waqt bhi dobara check hota hai. Manual orders par lagu nahi. Default OFF."><input type="checkbox" data-set="spotCandleGate" style="accent-color:#26a69a"> Spot candle gate (Gainer = green, Loser = red)</label>
           <label class="rtom-f" style="color:#ffab40;font-weight:bold" title="Premium chart double confirmation: ON karne par option trade (jiska signal spot chart par bana) execution ke exact waqt traded option ke PREMIUM chart par bhi confirm hota hai - premium ki live FORMING candle GREEN (close > open) aur pichhli candle ke close se UPAR honi chahiye. Spot upar ja raha ho par premium flat/minus ho to entry SKIP/held rehti hai (signal consume nahi hota) aur premium upar aate hi enter ho jata hai. Forming bar use hoti hai taaki premium lag ho to jaldi confirm ho, ek candle late nahi. Premium candles warm/available na ho to fail-open (trade block nahi). Manual orders aur premium-run legs par lagu nahi. Default OFF."><input type="checkbox" data-set="premiumConfirmOn" style="accent-color:#ffab40"> Premium chart double confirmation (spot + premium rising)</label>
           <label class="rtom-f" style="color:#4fc3f7;font-weight:bold" title="Formed candle only (Closed Bar Compute): ON karne par indicator filters live FORMING candle ki jagah aakhri CLOSED (band ho chuki) candle par padhe jaate hain. Isse forming candle ke andar filter value badalne se aane wala repaint khatam ho jata hai - yani jo filter abhi pass ho raha tha wo next tick par gayab ho kar trade ko galat entry nahi dega. Har chart type (Candles / Heikin Ashi / Line / Renko) par lagu. OFF (default) par pehle jaisa hi live forming bar padha jata hai. Execution ke exact waqt bhi wahi closed/forming read dobara check hota hai. Chart tab me iska display counterpart 'Formed candle only' checkbox hai."><input type="checkbox" data-set="closedBarCompute" style="accent-color:#4fc3f7"> Formed candle only (closed bar)</label>
           <label class="rtom-f" style="color:#ffd54f;font-weight:bold" title="Flip Trigger: ON karne par normal indicator-filter gate (All together strict AND / AI Brain / majority) band ho jata hai aur entry SIRF isi vote se hoti hai. Vote saari straight-line lines (Straight Line Indicators + Visible Straight Line Filter) ke saath OI Trend aur Trend Core ki direction par hota hai - jitni lines is leg ki direction me ho rahi hain (bullish => CE leg, bearish => PE leg) unka % jab diye threshold tak pahunche to entry. Flat ya abhi warm-up line vote me count nahi hoti (na numerator na denominator). Forming candle aur 'Formed candle only' dono mode, aur har chart type (Candles / Heikin Ashi / Line / Renko) par chalta hai. Execution ke exact waqt bhi dobara check hota hai. Default OFF."><input type="checkbox" data-set="flipTriggerOn" style="accent-color:#ffd54f"> Flip Trigger (line flip vote)</label>
@@ -1919,6 +1919,8 @@ function syncEngineRisk() {
   setNum("rtEngTrailSlPct", u.manualTrailSlPct);
   setCb("rtEngNetTp", u.netTpOn);
   setNum("rtEngNetTpMin", u.netTpMin);
+  setCb("rtEngNetTpCharges", u.netTpChargesOn);
+  setNum("rtEngNetTpChargesMult", u.netTpChargesMult);
   setNum("rtEngNetTpGiveback", u.netTpGivebackPct);
   setCb("rtEngPointTrailSl", u.manualPointTrailSl);
   setNum("rtEngPointTrailSlPts", u.manualPointTrailSlPoints);
@@ -2450,6 +2452,10 @@ function wire() {
   }
   if (netTpMin) netTpMin.oninput = () => pushSetting({ netTpOn: true, netTpMin: num(netTpMin.value) });
   if (netTpGb) netTpGb.oninput = () => pushSetting({ netTpGivebackPct: num(netTpGb.value) });
+  const netTpChCb = $("rtEngNetTpCharges");
+  const netTpChMult = $("rtEngNetTpChargesMult");
+  if (netTpChCb) netTpChCb.onchange = () => pushSetting({ netTpChargesOn: netTpChCb.checked });
+  if (netTpChMult) netTpChMult.oninput = () => pushSetting({ netTpChargesMult: num(netTpChMult.value) || 0 });
   const ptrCb = $("rtEngPointTrailSl");
   if (ptrCb) {
     ptrCb.onchange = () => {
@@ -6806,10 +6812,16 @@ function deriveLink(d) {
   if (d.link) return d.link;
   if (!d.connected) return "offline";
   if (!istMarketOpen()) return "closed";
-  // Any frame (trade tick OR heartbeat) within 15s counts as live, so a quiet
-  // market with no trade ticks is not misread as a disconnect.
-  const age = d.last_activity_age_sec != null ? d.last_activity_age_sec : d.last_tick_age_sec;
-  if (age != null && age < 15) return "live";
+  // A live socket is proven by the broker feed actually streaming
+  // (feed_up/ws_running) with heartbeats still landing - NOT by trade ticks,
+  // which legitimately dry up for 10-30s on quiet option strikes. A tight
+  // tick-age threshold here made the pill flap to "disconnected" on every
+  // quiet spell (and during brief CPU stalls) even though the feed was fine.
+  const actAge = d.last_activity_age_sec != null ? d.last_activity_age_sec : d.last_tick_age_sec;
+  const pongAge = d.last_pong_age_sec;
+  const heartOk = pongAge == null || pongAge < 40;
+  const actOk = actAge == null || actAge < 40;
+  if (d.feed_up && d.ws_running && d.pong_received !== false && heartOk && actOk) return "live";
   if (!d.feed_up && d.ws_running && d.feed_started_age_sec != null && d.feed_started_age_sec < 30) {
     return "connecting";
   }
@@ -6908,6 +6920,12 @@ export function bootRealtime() {
   }, 1000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && active()) refresh();
+  });
+  window.addEventListener("paneshown", () => {
+    if (active()) {
+      refresh();
+      refreshNiftyBbPctPane();
+    }
   });
   document.addEventListener("click", (e) => {
     const t = e.target;

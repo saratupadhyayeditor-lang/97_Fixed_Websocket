@@ -124,16 +124,27 @@ const AI_TRADER = (() => {
   try { return !!window.__AITRADER__; } catch (_) { return false; }
 })();
 
+// fetch() with a hard timeout. Without this a single stalled request (flaky
+// tunnel / dropped socket) never settles, so the single-flight `refresh()` latch
+// stays stuck and the whole pane freezes with stale P&L - the classic "kuch der
+// baad live data ruk jata hai". Aborting on timeout makes the fetch reject so
+// `refresh()`'s finally can reset the latch and the next poll recovers.
+function fetchT(url, opts, ms) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, ms || 15000);
+  const o = Object.assign({}, opts || {}, { signal: ctrl.signal });
+  return fetch(url, o).finally(() => clearTimeout(t));
+}
 async function get(url) {
-  const r = await fetch(url);
+  const r = await fetchT(url, { cache: "no-store" }, 15000);
   return r.json();
 }
 async function post(url, body) {
-  const r = await fetch(url, {
+  const r = await fetchT(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {}),
-  });
+  }, 20000);
   return r.json();
 }
 
@@ -188,6 +199,7 @@ let refreshSeq = 0;
 // run immediately after, so a button-driven refresh never gets lost.
 let refreshInFlight = false;
 let refreshQueued = false;
+let refreshStartedAt = 0;
 let filtersBusy = false;
 // Operator edits stay authoritative for a short window after they are saved.
 // The snapshot poll is single-flight + coalesced: a snapshot requested BEFORE a
@@ -930,6 +942,25 @@ function num(v) {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
 }
+// Per-second snapshot repaints used to rebuild large panels even when their
+// markup had not changed, which saturates the main thread (layout/paint) and
+// makes buttons and tables laggy/frozen. `setHTML` only touches the DOM when
+// the HTML actually differs from the last render of that element.
+function setHTML(el, html) {
+  if (!el) return false;
+  if (el.__lastHTML === html) return false;
+  el.__lastHTML = html;
+  el.innerHTML = html;
+  return true;
+}
+// The indicator-filter list can hold hundreds of armed keys. Dumping every
+// name into each row's title= blew a single panel up to ~90 KB of attributes
+// rebuilt every second; a short preview keeps the tooltip useful and the DOM
+// tiny.
+function filtTitle(filt) {
+  const head = filt.slice(0, 12).join(", ");
+  return filt.length > 12 ? head + " +" + (filt.length - 12) + " more" : head;
+}
 function fmtMoney(n) {
   if (n == null || isNaN(n)) return "--";
   return "\u20b9" + Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1305,7 +1336,7 @@ function shell() {
 
     <h3 id="rtAccountSection" style="font-size:11px;color:#888;text-transform:uppercase;margin:6px 0 4px">Running Trades <span style="text-transform:none;color:#666;font-weight:normal">(open positions)</span></h3>
     <div class="rt-scroll"><table class="account-table" id="rtPos"><thead><tr>
-      <th>Option</th><th>Qty</th><th>Entry</th><th>LTP</th><th>LTP chg</th><th>P&amp;L (gross)</th><th>SL (pts / %)</th><th>Guard</th><th></th>
+      <th>Option</th><th>Qty</th><th>Entry</th><th>LTP</th><th>LTP chg</th><th>P&amp;L (gross)</th><th>Target Lab</th><th>SL (pts / %)</th><th>Guard</th><th></th>
     </tr></thead><tbody></tbody></table></div>
 
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0 4px">
@@ -1313,7 +1344,7 @@ function shell() {
       <button class="btn-action" id="rtClosedExpand" style="width:auto;padding:3px 10px;margin:0;font-size:10px" title="Closed Trades ki poori list ek saath dikhao (scroll box ki 230px limit hatao)">Show all</button>
     </div>
     <div class="rt-scroll" id="rtClosedWrap"><table class="account-table" id="rtClosed"><thead><tr>
-      <th>Option</th><th>Qty</th><th>Entry → Exit</th><th>SL (pts / %)</th><th>LTP chg (entry)</th><th>P&amp;L (net)</th><th>Charges</th><th>Reason</th><th>Entry → Exit time</th>
+      <th>Option</th><th>Qty</th><th>Entry → Exit</th><th>SL (pts / %)</th><th>LTP chg (entry)</th><th>P&amp;L (net)</th><th>Charges</th><th>Reason</th><th>Target Lab</th><th>Entry → Exit time</th>
     </tr></thead><tbody></tbody></table></div>
 
     <div class="account-section" style="border-top:1px solid #1e1e40;margin-top:6px">
@@ -1405,8 +1436,11 @@ function shell() {
         <label class="rtom-f" style="color:#ffb74d"><input type="checkbox" id="rtEngPointTrailSl"> Trail SL Pts <input type="number" id="rtEngPointTrailSlPts" step="0.05" min="0" style="width:56px" placeholder="pts"></label>
         <label class="rtom-f" id="rtEngPtsFromPctWrap" style="color:#80cbc4;display:none" title="ON: Point Trail 'Pts' ko Manual Trail SL % se har strike ke premium par auto calculate kiya jayega (points = entry premium x % / 100, minimum 1 tick). Isse % hi single source ban jata hai."><input type="checkbox" id="rtEngPtsFromPct"> Pts = % (auto)</label>
         <label class="rtom-f" style="color:#ffb74d" title="Trail SL give-back (Net TP jaisa, par koi rupee floor nahi): trade net profit me aate hi arm hota hai, phir peak net-profit se itna % neeche aate hi position book ho jayegi. Loss me kabhi nahi chalta (peak profit positive hona zaroori hai). Example: peak net ₹600, Trail SL 20% -> exit ₹480. Khaali/0 = off."><input type="checkbox" id="rtEngTrailSl"> Trail SL <input type="number" id="rtEngTrailSlPct" step="0.5" min="0" style="width:56px" placeholder="%"> %</label>
-        <label class="rtom-f" style="color:#66ccff" title="Net Take-Profit (activation floor): charges aur slippage ke baad ka NET profit jab is rupee level ko cross karega, tab NET TP arm hoga. Uske baad peak net-profit se Giveback % girawat par position book ho jayegi. Example: floor ₹500, peak ₹600, Giveback 20% -> exit ₹480. Paper aur real dono engines par kaam karta hai."><input type="checkbox" id="rtEngNetTp"> Net TP target <input type="number" id="rtEngNetTpMin" step="50" min="0" style="width:72px" placeholder="target ₹"> ₹</label>
-        <label class="rtom-f" style="color:#66ccff" title="Net TP give-back: net-profit peak jab Net TP target (₹) cross karega, tab peak se itna % neeche aate hi position book ho jayegi. Example: target ₹500, peak ₹600, Giveback 20% -> exit ₹480. Khaali/0 = auto 25%.">Giveback <input type="number" id="rtEngNetTpGiveback" step="1" min="0" max="99" style="width:56px" placeholder="25 auto"> %</label>
+        <label class="rtom-f" style="color:#66ccff" title="Net Take-Profit (activation + guaranteed-min floor): charges aur slippage ke baad ka NET profit jab is rupee level ko cross karega, tab NET TP arm hoga. Uske baad peak net-profit se Giveback % girawat par position book ho jayegi, LEKIN exit kabhi is ₹ floor se neeche nahi book hoga (min guaranteed). Example: floor ₹500, peak ₹600, Giveback 20% (give-back line 480) -> floor ki wajah se exit ₹500 par, 480 par nahi. Peak bahut zyada ho (e.g. ₹1200) to 25% give-back (₹900) hi lagega. Paper aur real dono engines."><input type="checkbox" id="rtEngNetTp"> Net TP target <input type="number" id="rtEngNetTpMin" step="50" min="0" style="width:72px" placeholder="target ₹"> ₹</label>
+        <label class="rtom-f" style="color:#66ccff" title="Net TP give-back: net-profit peak jab Net TP target (₹) cross karega, tab peak se itna % neeche aate hi position book ho jayegi. SE NEECHE NAHI jaata: give-back line Net TP ₹ floor se neeche ho to exit floor par hi book hoga (min guaranteed). Example: target ₹500, peak ₹600, 20% (line 480) -> exit ₹500. Khaali/0 = auto 25%.">Giveback <input type="number" id="rtEngNetTpGiveback" step="1" min="0" max="99" style="width:56px" placeholder="25 auto"> %</label>
+        <label class="rtom-f" style="color:#66ccff" title="Charge-based Net TP: ON hone par har executed trade ka Net TP target khud = (multiplier) x us trade ke total round-trip charges (entry+exit) par set ho jayega - per tab, per symbol, per lot. Global Net TP target bhi ON ho to jo chhota (pehle cross hone wala) target hai wahi floor banega. Blank/0 multiplier = default 5x. OFF = normal Net TP jaisa."><input type="checkbox" id="rtEngNetTpCharges"> Net TP = Charges × <input type="number" id="rtEngNetTpChargesMult" step="1" min="0" style="width:48px" placeholder="5 auto"> x</label>
+        <label class="rtom-f" style="color:#ff5252" title="Premium-chase guard (STRICT, default OFF). ON: agar usi contract par pichhli entry se is window ke andar premium ZYADA (mehenga) ho, to nayi entry block ho jayegi - extended top par 'green-chase' loss rukega. OFF (default): guard poori tarah band, purana behaviour. Window 0 = koi time limit nahi."><input type="checkbox" id="rtEngChaseGuard"> Premium-chase guard (no re-entry at a higher premium) · Window <input type="number" id="rtEngChaseGuardWin" step="1" min="0" style="width:56px" placeholder="30"> min</label>
+        <label class="rtom-f" style="color:#ff5252" title="Anti-chase guard (STRICT, default OFF). ON: nayi entry block ho jayegi agar RESOLVED OPTION contract ka premium aaj already itna % upar chala gaya ho (day-change %). Option premium 10-20x leveraged hota hai, isliye underlying EMA9 band ke andar hote hue bhi CE/PE +40-100% ho sakta hai - us extended top ko kharidna hi 'green-chase' loss hai. EMA9 extension guard sirf UNDERLYING dekhta hai, premium move nahi. OFF (default) = guard poori tarah band, purana behaviour. Cap 0 = cap off."><input type="checkbox" id="rtEngAntiChase"> Anti-chase guard (no entry on an extended premium) · Max <input type="number" id="rtEngAntiChaseMax" step="1" min="0" style="width:56px" placeholder="25"> %</label>
         <label class="rtom-f" title="Lot size (per-lot qty). Khaali chhodne par engine har contract ka actual lot size Dhan scrip-master se auto fetch karta hai.">Lot size <input type="number" id="rtEngLot" step="1" min="0" style="width:64px" placeholder="auto"></label>
         <label class="rtom-f">Lots <input type="number" id="rtEngLots" step="1" min="1" style="width:56px"></label>
         <label class="rtom-f" style="color:#ffd700"><input type="checkbox" id="rtEngAutoLots"> Auto-Lot qty (OI + volume + margin)</label>
@@ -1445,6 +1479,7 @@ function shell() {
       <div class="rt-engine-row">
         <b class="rt-cap">AI risk management:</b>
         <label class="rtom-f"><input type="checkbox" data-set="rrEnabled"> Set TP by Risk:Reward <input type="number" data-set="rrValue" step="0.1" style="width:56px"></label>
+        <label class="rtom-f" style="color:#4fc3f7" title="Net TP from SL: ON karne par engine har executed trade ka Net TP target uske apne SL ki doori x Target RR (rupees) se automatically set karega - matlab net target har trade ke risk ke hisaab se scale hoga. Agar global Net TP target bhi ON hai to jo target chhota (pehle cross hone wala) hai wahi floor banega - global fixed Net TP min override nahi hoga. RR off ho to 1:1 (SL ke barabar reward) leta hai. Gate hua target trade par stamp hota hai."><input type="checkbox" data-set="netTpFromSl" style="accent-color:#4fc3f7"> Net TP from SL (auto)</label>
         <span id="rtRrStatus" style="font-size:9px;color:#00d4aa;font-weight:700"></span>
         <span style="font-size:9px;color:#666">Overall SL / Trail SL "Risk &amp; Quantity" row me hain (upar), AI Stop-Loss / AI TP% "Engine controls" me. Take Profit ya to Risk:Reward ya AI TP% se lagta hai.</span>
       </div>
@@ -1636,6 +1671,9 @@ function shell() {
           </label>
           <button class="btn-action" id="rtStockTrendConfIndAdd" style="width:auto;padding:3px 10px;margin:0">Add</button>
           <span id="rtStockTrendConfIndList" style="font-size:9px;color:#ccc;display:flex;flex-wrap:wrap;gap:4px;align-items:center"></span>
+          <label class="rtom-f" style="color:#ffd700;font-weight:bold" title="STRICT multi-timeframe trend check. ON: har Top Gainer / Top Loser / Liquid F&amp;O stock apna trend DONO 1 min aur 5 min chart par unhi confirmation indicators se padhega, aur dono frames ka side agree hone par hi entry side commit hoga. OFF: sirf engine ke set timeframe par (purana behaviour)."><input type="checkbox" data-set="trendMtfCheck" id="rtStockTrendMtfCb" style="accent-color:#ffd700"> Multi-timeframe trend check (1min + 5min, same indicators)</label>
+          <label class="rtom-f" style="color:#ff8a65;font-weight:bold" title="STRICT forming-candle trend switch (dono trend following ke liye ek hi). ON: sab trend read LIVE FORMING candle par (readout + order gate + MTF both). OFF: sab strictly last CLOSED candle par (purana behaviour)."><input type="checkbox" data-set="trendFormingCandle" id="rtStockTrendFormingCb" style="accent-color:#ff8a65"> Trend check on forming candle (OFF = closed candle)</label>
+          <label class="rtom-f" style="color:#00e5ff;font-weight:bold" title="STRICT one-time flip confirm (dono trend following ke liye ek hi). ON: confirmation sirf trend flip par ek bar; uske baad condition-meet par bina dobara confirm kiye execute. Trend favour se hatte hi nayi trades block + leg switch. Running trades nahi band. OFF: purana per-entry confirmation."><input type="checkbox" data-set="trendFlipLatch" id="rtStockTrendFlipLatchCb" style="accent-color:#00e5ff"> One-time flip confirm (block when not in favour)</label>
           <input type="hidden" data-list="stockTrendConfInds">
         </span>
         <label class="rtom-f">Top gainers <input type="number" data-set="moversGainers" min="0" step="1" style="width:56px"></label>
@@ -1727,6 +1765,15 @@ function shell() {
         <button class="btn-action" id="rtNiftyTrendConfIndAdd" style="width:auto;padding:3px 10px;margin:0">Add</button>
         <span id="rtNiftyTrendConfIndList" style="font-size:9px;color:#ccc;display:flex;flex-wrap:wrap;gap:4px;align-items:center"></span>
         <input type="hidden" data-list="niftyTrendConfInds">
+        <label class="rtom-f" style="color:#ffd700;font-weight:bold" title="STRICT multi-timeframe trend check. ON: har trend-following engine (NIFTY / Indices / Commodities / Stock) apna trend DONO 1 min aur 5 min chart par unhi confirmation indicators se padhega, aur dono frames ka side agree hone par hi entry side commit hoga - engine ke set timeframe checkboxes se independent. OFF: trend following purane tarike se sirf engine ke set timeframe par chalta hai (koi badlav nahi). Ye switch strict hai - ise koi timeframe checkbox ya sub-read override nahi kar sakta.">
+          <input type="checkbox" data-set="trendMtfCheck" id="rtTrendMtfCb" style="accent-color:#ffd700"> Multi-timeframe trend check (1min + 5min, same indicators)
+        </label>
+        <label class="rtom-f" style="color:#ff8a65;font-weight:bold" title="STRICT forming-candle trend switch (dono trend following ke liye ek hi). ON: NIFTY aur per-stock / index / commodity - sab apna trend LIVE FORMING candle par check karenge (readout + order gate + MTF both, sab forming bar). OFF: sab strictly last CLOSED candle par (purana behaviour, intrabar repaint nahi). Ye switch forming mode me by-design repaint karta hai (zyada flips/noise) - fixed spec, prediction guarantee nahi.">
+          <input type="checkbox" data-set="trendFormingCandle" id="rtTrendFormingCb" style="accent-color:#ff8a65"> Trend check on forming candle (OFF = closed candle)
+        </label>
+        <label class="rtom-f" style="color:#00e5ff;font-weight:bold" title="STRICT one-time flip confirm (dono trend following ke liye ek hi). ON: trend ko lagatar monitor kiya jayega, par confirmation SIRF trend flip hone par ek bar liya jayega. Uske baad condition-meet hone par trade us latched side par bina dobara trend confirm kiye execute hoga. Jaise hi trend flip hokar favour se hat jaaye (neutral ya opposite) to us leg / Top Gainer / Top Loser me nayi trades turant block, aur leg flip par switch (PT2/3 CE<>PE, PT1 Gainer<>Loser). Running trades kabhi band nahi hongi. OFF: purana behaviour (har entry par live confirmation).">
+          <input type="checkbox" data-set="trendFlipLatch" id="rtTrendFlipLatchCb" style="accent-color:#00e5ff"> One-time flip confirm (block when not in favour)
+        </label>
         <label class="rtom-f" title="ON: NIFTY ka bullish/bearish side in confirmation indicators ke LINE COLOUR se decide hoga (green = rising = bullish, red = falling = bearish), last closed candle par (forming bar ignore), aur algo har 1 second me indicators ko scan karega. OFF: har confirmation indicator ki VISIBLE drawn straight line ki latest segment direction se (newest plotted point vs pichhla) - wahi line jo chart par dikh rahi hai.">
           <input type="checkbox" data-set="niftyTrendColor" id="rtNiftyTrendColorCb" style="accent-color:#00d4aa"> Color based trend detection (green/red, 5s scan)
         </label>
@@ -1755,6 +1802,9 @@ function shell() {
         <button class="btn-action" id="rtIndexTrendConfIndAdd" style="width:auto;padding:3px 10px;margin:0">Add</button>
         <span id="rtIndexTrendConfIndList" style="font-size:9px;color:#ccc;display:flex;flex-wrap:wrap;gap:4px;align-items:center"></span>
         <input type="hidden" data-list="indexTrendConfInds">
+        <label class="rtom-f" style="color:#ffd700;font-weight:bold" title="STRICT multi-timeframe trend check. ON: har added index apna trend DONO 1 min aur 5 min chart par unhi confirmation indicators se padhega, aur dono frames ka side agree hone par hi entry side commit hoga. OFF: sirf engine ke set timeframe par (purana behaviour)."><input type="checkbox" data-set="trendMtfCheck" id="rtIndexTrendMtfCb" style="accent-color:#ffd700"> Multi-timeframe trend check (1min + 5min, same indicators)</label>
+        <label class="rtom-f" style="color:#ff8a65;font-weight:bold" title="STRICT forming-candle trend switch (dono trend following ke liye ek hi). ON: sab trend read LIVE FORMING candle par. OFF: sab strictly last CLOSED candle par (purana behaviour)."><input type="checkbox" data-set="trendFormingCandle" id="rtIndexTrendFormingCb" style="accent-color:#ff8a65"> Trend check on forming candle (OFF = closed candle)</label>
+        <label class="rtom-f" style="color:#00e5ff;font-weight:bold" title="STRICT one-time flip confirm (dono trend following ke liye ek hi). ON: confirmation sirf trend flip par ek bar; uske baad condition-meet par bina dobara confirm kiye execute. Index bullish -> CE leg, bearish -> PE leg. Trend favour se hatte hi nayi trades block + leg switch. Running trades nahi band. OFF: purana per-entry confirmation."><input type="checkbox" data-set="trendFlipLatch" id="rtIndexTrendFlipLatchCb" style="accent-color:#00e5ff"> One-time flip confirm (block when not in favour)</label>
         <span style="font-size:8px;color:#666;flex-basis:100%">Har added index apne chart ke in confirmation indicators se trend tay karega: bullish = us index ka CE call leg, bearish = PE put leg.</span>
         <label class="rtom-f" style="color:#4fc3f7;font-weight:bold" title="ON: chhote fake breakout / fake reversal / temporary flip ko ignore karke sirf actual trend par nayi entry legi. Entry se pehle underlying candles check hoti hain - persistent same-side closes, structure, ATR se bada move, volume, ADX/chop aur rejection wick. Running trades par koi asar nahi - sirf nayi entries rukti hain. OFF = purana behaviour.">
           <input type="checkbox" data-set="antiFakeOn" id="rtIndexAntiFakeCb" class="rt-antifake-cb" style="accent-color:#4fc3f7"> Ignore fake breakouts/reversals (real trend only)
@@ -1774,6 +1824,9 @@ function shell() {
         <button class="btn-action" id="rtCommTrendConfIndAdd" style="width:auto;padding:3px 10px;margin:0">Add</button>
         <span id="rtCommTrendConfIndList" style="font-size:9px;color:#ccc;display:flex;flex-wrap:wrap;gap:4px;align-items:center"></span>
         <input type="hidden" data-list="commTrendConfInds">
+        <label class="rtom-f" style="color:#ffd700;font-weight:bold" title="STRICT multi-timeframe trend check. ON: har added commodity apna trend DONO 1 min aur 5 min chart par unhi confirmation indicators se padhega, aur dono frames ka side agree hone par hi entry side commit hoga. OFF: sirf engine ke set timeframe par (purana behaviour)."><input type="checkbox" data-set="trendMtfCheck" id="rtCommTrendMtfCb" style="accent-color:#ffd700"> Multi-timeframe trend check (1min + 5min, same indicators)</label>
+        <label class="rtom-f" style="color:#ff8a65;font-weight:bold" title="STRICT forming-candle trend switch (dono trend following ke liye ek hi). ON: sab trend read LIVE FORMING candle par. OFF: sab strictly last CLOSED candle par (purana behaviour)."><input type="checkbox" data-set="trendFormingCandle" id="rtCommTrendFormingCb" style="accent-color:#ff8a65"> Trend check on forming candle (OFF = closed candle)</label>
+        <label class="rtom-f" style="color:#00e5ff;font-weight:bold" title="STRICT one-time flip confirm (dono trend following ke liye ek hi). ON: confirmation sirf trend flip par ek bar; uske baad condition-meet par bina dobara confirm kiye execute. Commodity bullish -> CE leg, bearish -> PE leg. Trend favour se hatte hi nayi trades block + leg switch. Running trades nahi band. OFF: purana per-entry confirmation."><input type="checkbox" data-set="trendFlipLatch" id="rtCommTrendFlipLatchCb" style="accent-color:#00e5ff"> One-time flip confirm (block when not in favour)</label>
         <span style="font-size:8px;color:#666;flex-basis:100%">Har added commodity apne chart ke in confirmation indicators se trend tay karega: bullish = CE call leg, bearish = PE put leg.</span>
         <label class="rtom-f" style="color:#4fc3f7;font-weight:bold" title="ON: chhote fake breakout / fake reversal / temporary flip ko ignore karke sirf actual trend par nayi entry legi. Entry se pehle underlying candles check hoti hain - persistent same-side closes, structure, ATR se bada move, volume, ADX/chop aur rejection wick. Running trades par koi asar nahi - sirf nayi entries rukti hain. OFF = purana behaviour.">
           <input type="checkbox" data-set="antiFakeOn" id="rtCommAntiFakeCb" class="rt-antifake-cb" style="accent-color:#4fc3f7"> Ignore fake breakouts/reversals (real trend only)
@@ -1852,7 +1905,6 @@ function shell() {
           <label class="rtom-f">AI Brain
             <select data-set="brainMode" style="width:170px"><option value="off">OFF</option><option value="auto">Auto (score)</option></select></label>
           <label class="rtom-f">threshold <input type="number" data-set="brainThreshold" min="5" max="100" step="1" style="width:56px"> %</label>
-           <label class="rtom-f" style="color:#26a69a;font-weight:bold" title="Spot candle colour gate: ON karne par spot chart par chalne wali trade (strategy mode ya Indicator-filters mode) sirf tab execute hogi jab spot chart ki live FORMING candle trade ki direction me ho - Top Gainer (bullish / CE) ke liye GREEN candle, Top Loser (bearish / PE) ke liye RED candle. Galat colour par signal skip / held rehta hai (consume nahi hota), aur candle colour badalne par condition meet hone par trade execute ho jati hai. Doji (close = open) par bhi rukta hai. Execution ke exact waqt bhi dobara check hota hai. Manual orders par lagu nahi. Default OFF."><input type="checkbox" data-set="spotCandleGate" style="accent-color:#26a69a"> Spot candle gate (Gainer = green, Loser = red)</label>
            <label class="rtom-f" style="color:#ffab40;font-weight:bold" title="Premium chart double confirmation: ON karne par option trade (jiska signal spot chart par bana) execution ke exact waqt traded option ke PREMIUM chart par bhi confirm hota hai - premium ki live FORMING candle GREEN (close > open) aur pichhli candle ke close se UPAR honi chahiye. Spot upar ja raha ho par premium flat/minus ho to entry SKIP/held rehti hai (signal consume nahi hota) aur premium upar aate hi enter ho jata hai. Forming bar use hoti hai taaki premium lag ho to jaldi confirm ho, ek candle late nahi. Premium candles warm/available na ho to fail-open (trade block nahi). Manual orders aur premium-run legs par lagu nahi. Default OFF."><input type="checkbox" data-set="premiumConfirmOn" style="accent-color:#ffab40"> Premium chart double confirmation (spot + premium rising)</label>
            <label class="rtom-f" style="color:#ce93d8;font-weight:bold" title="Trend check before entry: ON karne par indicator-filter condition meet hone ke BAAD, trade place karne se pehle underlying (spot) chart ka CURRENT trend check hota hai. CE leg ke liye bullish trend, PE leg ke liye bearish trend zaroori hai - trend opposite ya sideways ho to entry SKIP (signal held rehta hai, consume nahi hota). Trend read teen independent votes ka composite hai (aapke chune hue trend confirmation indicators ka net + EMA20 slope + price vs EMA20) aur range-regime veto (ADX / choppiness / squeeze) ke saath - yani flat market me koi side enter nahi hoti. Trend-following master switch ON ho ya OFF, yeh pure pre-order filter hamesha chalta hai. Execution ke exact waqt bhi dobara check hota hai. Manual orders par lagu nahi. Default OFF."><input type="checkbox" data-set="entryTrendCheckOn" style="accent-color:#ce93d8"> Trend check before entry (opposite/sideways = skip)</label>
           <label class="rtom-f" style="color:#4fc3f7;font-weight:bold" title="Formed candle only (Closed Bar Compute): ON karne par indicator filters live FORMING candle ki jagah aakhri CLOSED (band ho chuki) candle par padhe jaate hain. Isse forming candle ke andar filter value badalne se aane wala repaint khatam ho jata hai - yani jo filter abhi pass ho raha tha wo next tick par gayab ho kar trade ko galat entry nahi dega. Har chart type (Candles / Heikin Ashi / Line / Renko) par lagu. OFF (default) par pehle jaisa hi live forming bar padha jata hai. Execution ke exact waqt bhi wahi closed/forming read dobara check hota hai. Chart tab me iska display counterpart 'Formed candle only' checkbox hai."><input type="checkbox" data-set="closedBarCompute" style="accent-color:#4fc3f7"> Formed candle only (closed bar)</label>
@@ -2375,14 +2427,14 @@ function renderBrokerRow() {
   const b = (STATE && STATE.brokers) || {};
   const catalog = (b.catalog && b.catalog.brokers) || [];
   if (!catalog.length) {
-    chipsEl.innerHTML = `<span style="font-size:11px;color:#888">Broker list load ho rahi hai...</span>`;
+    setHTML(chipsEl, `<span style="font-size:11px;color:#888">Broker list load ho rahi hai...</span>`);
     noteEl.textContent = "";
     return;
   }
   const usable = new Set((b.usable || []).map((x) => String(x).toLowerCase()));
   const map = b.map || {};
   const touched = !!b.settingsTouched;
-  chipsEl.innerHTML = catalog.map((br) => {
+  const chipsHTML = catalog.map((br) => {
     const acct = br.account || {};
     const on = usable.has(br.id);
     // An untouched settings store means Dhan keeps its legacy route even though
@@ -2411,14 +2463,16 @@ function renderBrokerRow() {
         ${br.nativeTrail ? "native trail" : "engine trail"}</span>
     </label>`;
   }).join("");
-  chipsEl.querySelectorAll(".rtom-broker").forEach((cb) => {
-    cb.addEventListener("change", async () => {
-      const id = cb.getAttribute("data-broker");
-      if (!id) return;
-      await API.brokersSet({ id, enabled: !!cb.checked });
-      refresh();
+  if (setHTML(chipsEl, chipsHTML)) {
+    chipsEl.querySelectorAll(".rtom-broker").forEach((cb) => {
+      cb.addEventListener("change", async () => {
+        const id = cb.getAttribute("data-broker");
+        if (!id) return;
+        await API.brokersSet({ id, enabled: !!cb.checked });
+        refresh();
+      });
     });
-  });
+  }
   // State the trail owner for the CURRENT method so the operator can see which
   // side will ratchet the stop.
   const resolved = (b.resolved || []).map((x) => String(x).toLowerCase());
@@ -2441,13 +2495,13 @@ function renderBrokerRow() {
     });
   if (labelEl) labelEl.textContent = "Send orders to:";
   if (!resolved.length) {
-    noteEl.innerHTML = touched || map && Object.keys(map).length
+    setHTML(noteEl, touched || map && Object.keys(map).length
       ? `<span style="color:#ffb0b0">Koi broker deliverable nahi - upar tick karo ya Broker Settings me keys bharo.</span>`
-      : `<span style="color:#888">Dhan (default route)</span>`;
+      : `<span style="color:#888">Dhan (default route)</span>`);
   } else {
-    noteEl.innerHTML = brokerOwns
+    setHTML(noteEl, brokerOwns
       ? `<span style="color:#00d4aa">Trail: broker-side (${esc(methodNative.name || activeMethod)})</span>`
-      : `<span style="color:#ffb74d">Trail: engine-side (${esc(methodNative.name || activeMethod)})</span>`;
+      : `<span style="color:#ffb74d">Trail: engine-side (${esc(methodNative.name || activeMethod)})</span>`);
   }
 }
 
@@ -2545,6 +2599,12 @@ function syncEngineRisk() {
   setNum("rtEngTrailSlPct", u.manualTrailSlPct);
   setCb("rtEngNetTp", u.netTpOn);
   setNum("rtEngNetTpMin", u.netTpMin);
+  setCb("rtEngNetTpCharges", u.netTpChargesOn);
+  setNum("rtEngNetTpChargesMult", u.netTpChargesMult);
+  setCb("rtEngChaseGuard", u.premiumChaseGuardOn);
+  setNum("rtEngChaseGuardWin", u.premiumChaseWindowMins);
+  setCb("rtEngAntiChase", u.antiChaseOn);
+  setNum("rtEngAntiChaseMax", u.antiChaseMaxPct);
   setNum("rtEngNetTpGiveback", u.netTpGivebackPct);
   setCb("rtEngPointTrailSl", u.manualPointTrailSl);
   setNum("rtEngPointTrailSlPts", u.manualPointTrailSlPoints);
@@ -2973,10 +3033,11 @@ function syncBrainUi(s) {
 
   const box = document.getElementById("rtBrainSummary");
   if (box) {
+    let boxHTML = "";
     if (!autoOn) {
-      box.innerHTML = '<span style="color:#666">Brain idle - Auto Trading OFF. ON karte hi brain khud regime padh kar filters, chart, SL, trail aur target chunega (har choice ka reason yahan dikhega).</span>';
+      boxHTML = '<span style="color:#666">Brain idle - Auto Trading OFF. ON karte hi brain khud regime padh kar filters, chart, SL, trail aur target chunega (har choice ka reason yahan dikhega).</span>';
     } else if (!note) {
-      box.innerHTML = '<span style="color:#ffd54f">Brain ON - pehla decision agle engine tick par aayega (market feed chahiye).</span>';
+      boxHTML = '<span style="color:#ffd54f">Brain ON - pehla decision agle engine tick par aayega (market feed chahiye).</span>';
     } else {
       // A decision older than ~3 minutes cannot be trusted as "current": the
       // brain needs a live candle series and the feed may be cold. Show it as
@@ -2990,7 +3051,7 @@ function syncBrainUi(s) {
       const chip = (label, val, color) =>
         '<span style="display:inline-block;background:#1a1030;border:1px solid ' + color + ';border-radius:4px;padding:1px 7px;margin-right:6px;color:' + color + ';font-weight:700">' +
         label + ": " + val + "</span>";
-      box.innerHTML =
+      boxHTML =
         chip("Regime", regime.toUpperCase() || "-", regime === "trend" ? "#00e676" : "#ffb74d") +
         chip("SL", (Number.isFinite(bl) ? bl.toFixed(1) : "-") + "x ATR", "#ef5350") +
         chip("Trail", (Number.isFinite(tr) ? tr.toFixed(1) : "-") + "x ATR", "#4fc3f7") +
@@ -3008,6 +3069,7 @@ function syncBrainUi(s) {
           : '<span style="color:#7a7a9a;font-size:9px">' + esc(ageTxt) + "</span>") +
         '<div style="margin-top:4px;color:' + (stale ? "#8a7f5a" : "#b39ddb") + ';line-height:1.5">' + esc(note) + "</div>";
     }
+    setHTML(box, boxHTML);
   }
 
   // Read-only contract: the brain writes these fields, so a manual edit would
@@ -3452,6 +3514,18 @@ function wire() {
   }
   if (netTpMin) netTpMin.oninput = () => pushSetting({ netTpOn: true, netTpMin: num(netTpMin.value) });
   if (netTpGb) netTpGb.oninput = () => pushSetting({ netTpGivebackPct: num(netTpGb.value) });
+  const netTpChCb = $("rtEngNetTpCharges");
+  const netTpChMult = $("rtEngNetTpChargesMult");
+  if (netTpChCb) netTpChCb.onchange = () => pushSetting({ netTpChargesOn: netTpChCb.checked });
+  if (netTpChMult) netTpChMult.oninput = () => pushSetting({ netTpChargesMult: num(netTpChMult.value) || 0 });
+  const chaseCb = $("rtEngChaseGuard");
+  const chaseWin = $("rtEngChaseGuardWin");
+  if (chaseCb) chaseCb.onchange = () => pushSetting({ premiumChaseGuardOn: chaseCb.checked });
+  if (chaseWin) chaseWin.oninput = () => pushSetting({ premiumChaseWindowMins: num(chaseWin.value) || 0 });
+  const antiCb = $("rtEngAntiChase");
+  const antiMax = $("rtEngAntiChaseMax");
+  if (antiCb) antiCb.onchange = () => pushSetting({ antiChaseOn: antiCb.checked });
+  if (antiMax) antiMax.oninput = () => pushSetting({ antiChaseMaxPct: num(antiMax.value) || 0 });
   const ptrCb = $("rtEngPointTrailSl");
   if (ptrCb) {
     ptrCb.onchange = () => {
@@ -3501,6 +3575,11 @@ function wire() {
       }
       if (k === "antiFakeOn") {
         document.querySelectorAll('#tab-realtime [data-set="antiFakeOn"]').forEach((c) => {
+          c.checked = inp.checked;
+        });
+      }
+      if (k === "trendMtfCheck" || k === "trendFormingCandle" || k === "trendFlipLatch") {
+        document.querySelectorAll('#tab-realtime [data-set="' + k + '"]').forEach((c) => {
           c.checked = inp.checked;
         });
       }
@@ -4798,7 +4877,7 @@ function renderSnapshot(s) {
       `<div style="flex:1;min-width:130px;border:1px solid #1e1e40;border-radius:4px;background:#12122a;padding:5px 9px">` +
       `<div style="font-size:9px;color:#888;white-space:nowrap">${label}</div>` +
       `<div style="font-size:14px;font-weight:700;color:${color};white-space:nowrap">${val}</div></div>`;
-    sum.innerHTML = [
+    const sumHTML = [
       card("Smart Live P&L (Last day)", (live >= 0 ? "+" : "-") + fmtMoney(Math.abs(live)), live >= 0 ? "#00d4aa" : "#ef5350"),
       card("Smart Realized P&L (Last day)", (realized >= 0 ? "+" : "-") + fmtMoney(Math.abs(realized)), realized >= 0 ? "#00d4aa" : "#ef5350"),
       card("Last-day Win Rate", wr.toFixed(2) + "%", wr >= 50 ? "#00d4aa" : "#ff9800"),
@@ -4808,15 +4887,17 @@ function renderSnapshot(s) {
         `<button class="btn-action warn" data-smartreset="1" style="width:auto;padding:7px 14px;margin:0;font-size:10px" ` +
         `title="Sab Smart P&L zero karo: closed trades + logs${PAPER ? " + open paper positions" : ""} clear ho jayenge. Undo nahi hoga.">Reset</button></div>`,
     ].join("");
-    const rb = sum.querySelector("[data-smartreset]");
-    if (rb) {
-      rb.onclick = async () => {
-        const msg = "Reset all Smart P&L?\n\nYe closed trades aur logs" + (PAPER ? " aur open paper positions" : "") + " clear kar dega. Undo nahi hoga.";
-        if (!(await uiConfirm(msg, { danger: true }))) return;
-        await API.reset({ what: "smart" });
-        resetBookCaches();
-        refresh();
-      };
+    if (setHTML(sum, sumHTML)) {
+      const rb = sum.querySelector("[data-smartreset]");
+      if (rb) {
+        rb.onclick = async () => {
+          const msg = "Reset all Smart P&L?\n\nYe closed trades aur logs" + (PAPER ? " aur open paper positions" : "") + " clear kar dega. Undo nahi hoga.";
+          if (!(await uiConfirm(msg, { danger: true }))) return;
+          await API.reset({ what: "smart" });
+          resetBookCaches();
+          refresh();
+        };
+      }
     }
   }
 
@@ -4889,17 +4970,19 @@ async function loadScanners() {
         `<span>${esc(symName(r.securityId))} (${num(r.changePct).toFixed(2)}%)</span>` +
         `<button data-sc-remove="${num(r.securityId)}" data-sc-name="${esc(symName(r.securityId))}" title="Remove - engine will not pick/trade this" style="background:none;border:none;color:#ef5350;cursor:pointer;font-size:11px;padding:0 2px;line-height:1">\u00d7</button></span>`;
       const fmt = (rows) => (rows || []).map(chip).join(" ") || "--";
-      ml.innerHTML =
+      const mlHTML =
         `<b style="color:#00d4aa">Gainers</b> ${fmt(m && m.gainers)}<br>` +
         `<b style="color:#ef5350">Losers</b> ${fmt(m && m.losers)}<br>` +
         `<span style="color:#888">Bias: ${m && m.bias > 0 ? "gainers lead -> CE" : m && m.bias < 0 ? "losers lead -> PE" : "balanced"}` +
         ` (up ${(m && m.up) || 0} / down ${(m && m.down) || 0})</span>`;
-      ml.querySelectorAll("[data-sc-remove]").forEach((b) => {
-        b.onclick = (e) => {
-          e.preventDefault();
-          removeScannerPick(num(b.getAttribute("data-sc-remove")), b.getAttribute("data-sc-name"));
-        };
-      });
+      if (setHTML(ml, mlHTML)) {
+        ml.querySelectorAll("[data-sc-remove]").forEach((b) => {
+          b.onclick = (e) => {
+            e.preventDefault();
+            removeScannerPick(num(b.getAttribute("data-sc-remove")), b.getAttribute("data-sc-name"));
+          };
+        });
+      }
     } else if (ml) {
       ml.style.display = "none";
     }
@@ -4920,15 +5003,17 @@ async function loadScanners() {
             `<button data-sc-remove="${num(p.securityId)}" data-sc-name="${esc(symName(p.securityId))}" title="Remove - engine will not pick/trade this" style="background:none;border:none;color:#ef5350;cursor:pointer;font-size:11px;padding:0 2px;line-height:1">\u00d7</button></span>`
         )
         .join(" ");
-      tl.innerHTML =
+      const tlHTML =
         `Direction: ${dirTxt}<br>` +
         `<span style="color:#888">Picks (${picks.length}):</span> ${pfmt || "(none qualify yet)"}`;
-      tl.querySelectorAll("[data-sc-remove]").forEach((b) => {
-        b.onclick = (e) => {
-          e.preventDefault();
-          removeScannerPick(num(b.getAttribute("data-sc-remove")), b.getAttribute("data-sc-name"));
-        };
-      });
+      if (setHTML(tl, tlHTML)) {
+        tl.querySelectorAll("[data-sc-remove]").forEach((b) => {
+          b.onclick = (e) => {
+            e.preventDefault();
+            removeScannerPick(num(b.getAttribute("data-sc-remove")), b.getAttribute("data-sc-name"));
+          };
+        });
+      }
     } else if (tl) {
       tl.style.display = "none";
     }
@@ -5057,7 +5142,7 @@ function renderLiquidChips() {
   const box = document.getElementById("rtLiquidChips");
   if (!box) return;
   const ids = liquidIds("liquidList");
-  box.innerHTML = ids.length
+  const html = ids.length
     ? ids
         .map(
           (id) =>
@@ -5066,6 +5151,7 @@ function renderLiquidChips() {
         )
         .join("")
     : `<span style="color:#666">None added.</span>`;
+  if (!setHTML(box, html)) return;
   box.querySelectorAll("[data-liquid-remove]").forEach((b) => {
     b.onclick = (e) => {
       e.preventDefault();
@@ -5122,19 +5208,21 @@ function renderLiquidReadout(m) {
     const sched = !rows.length && m && m.scheduled
       ? `<span style="color:#888">Daily scan scheduled at ${esc(m.scheduled)} IST - click "Scan now" to run it immediately.</span>`
       : "";
-    box.innerHTML =
+    const boxHTML =
       wait + sched +
       `<b style="color:#4fc3f7">Top ${cap} most-liquid NSE equity (traded):</b> ${rows.slice(0, Math.max(cap, 1)).map(chip).join(" ") || "--"}<br>` +
       `<span style="color:#888">${rows.length ? `Ranked ${num(m.scanned) || rows.length} stocks by turnover × growth, scanned ${m.day ? "today" : ""}. Green % = turnover growth vs previous session.` : ""}</span>`;
-    box.querySelectorAll("[data-liquid-pick-remove]").forEach((b) => {
-      b.onclick = (e) => {
-        e.preventDefault();
-        removeLiquidPick(
-          num(b.getAttribute("data-liquid-pick-remove")),
-          b.getAttribute("data-liquid-pick-name")
-        );
-      };
-    });
+    if (setHTML(box, boxHTML)) {
+      box.querySelectorAll("[data-liquid-pick-remove]").forEach((b) => {
+        b.onclick = (e) => {
+          e.preventDefault();
+          removeLiquidPick(
+            num(b.getAttribute("data-liquid-pick-remove")),
+            b.getAttribute("data-liquid-pick-name")
+          );
+        };
+      });
+    }
     return;
   }
   const chip = (r) =>
@@ -5145,21 +5233,23 @@ function renderLiquidReadout(m) {
   const wait = m && m.waiting
     ? `<span style="color:#ffb74d">Waiting for Dhan feed... scanner armed, ranking starts once the live feed is up.</span><br>`
     : "";
-  box.innerHTML =
+  const boxHTML =
     wait +
     `<b style="color:#00d4aa">Gainers (CE)</b> ${fmt(m && m.gainers)}<br>` +
     `<b style="color:#ef5350">Losers (PE)</b> ${fmt(m && m.losers)}<br>` +
     `<b style="color:#4fc3f7">Added</b> ${fmt(m && m.added)}<br>` +
     `<span style="color:#888">Bias: ${m && m.bias > 0 ? "gainers lead -> CE" : m && m.bias < 0 ? "losers lead -> PE" : "balanced"}</span>`;
-  box.querySelectorAll("[data-liquid-pick-remove]").forEach((b) => {
-    b.onclick = (e) => {
-      e.preventDefault();
-      removeLiquidPick(
-        num(b.getAttribute("data-liquid-pick-remove")),
-        b.getAttribute("data-liquid-pick-name")
-      );
-    };
-  });
+  if (setHTML(box, boxHTML)) {
+    box.querySelectorAll("[data-liquid-pick-remove]").forEach((b) => {
+      b.onclick = (e) => {
+        e.preventDefault();
+        removeLiquidPick(
+          num(b.getAttribute("data-liquid-pick-remove")),
+          b.getAttribute("data-liquid-pick-name")
+        );
+      };
+    });
+  }
 }
 function wireLiquidControls() {
   // Equity Indicator Based Trade: "Scan now" forces the daily full-universe
@@ -5360,9 +5450,10 @@ function renderChips(key, containerId, kind) {
   const box = document.getElementById(containerId);
   if (!box) return;
   const vals = listValues(key);
-  box.innerHTML = vals.length
+  const html = vals.length
     ? vals.map((v) => chipHTML(key, v, kind)).join("")
     : `<span style="color:#666">None added.</span>`;
+  if (!setHTML(box, html)) return;
   box.querySelectorAll("[data-chip-id]").forEach((b) => {
     b.onclick = (e) => {
       e.preventDefault();
@@ -5686,10 +5777,10 @@ function renderManualStrikes() {
   if (!host) return;
   const rows = manualStrikeList();
   if (!rows.length) {
-    host.innerHTML = '<span style="color:#666">No manual strikes added yet.</span>';
+    setHTML(host, '<span style="color:#666">No manual strikes added yet.</span>');
     return;
   }
-  host.innerHTML = rows
+  const html = rows
     .map((m, i) => {
       const col = String(m.optionType).toUpperCase() === "CE" ? "#00d4aa" : "#ef5350";
       return (
@@ -5700,6 +5791,7 @@ function renderManualStrikes() {
       );
     })
     .join("");
+  if (!setHTML(host, html)) return;
   host.querySelectorAll("[data-ms-remove]").forEach((b) => {
     b.onclick = (e) => {
       e.preventDefault();
@@ -5791,19 +5883,22 @@ function sourceLabel(src) {
   }
   host.style.display = "block";
   if (!rows.length) {
-    host.innerHTML = manualOn
-      ? `<span style="color:#666">Manual Strike Select ON - add strikes in the Manual Strike list above; only these will run/trade.</span>`
-      : INDICES_ONLY
-      ? `<span style="color:#666">No option strikes resolved yet - waiting for live Dhan quotes on the Indices picks.</span>`
-      : COMMODITIES_ONLY
-      ? `<span style="color:#666">No option strikes resolved yet - waiting for live Dhan quotes on the Commodities picks.</span>`
-      : PAPER2
-      ? `<span style="color:#666">No option strikes resolved yet - waiting for live Dhan quotes on the Indices &amp; Commodities picks.</span>`
-      : `<span style="color:#666">No option strikes resolved yet - waiting for live Dhan quotes on the Top Movers / NIFTY Trend picks.</span>`;
+    setHTML(
+      host,
+      manualOn
+        ? `<span style="color:#666">Manual Strike Select ON - add strikes in the Manual Strike list above; only these will run/trade.</span>`
+        : INDICES_ONLY
+        ? `<span style="color:#666">No option strikes resolved yet - waiting for live Dhan quotes on the Indices picks.</span>`
+        : COMMODITIES_ONLY
+        ? `<span style="color:#666">No option strikes resolved yet - waiting for live Dhan quotes on the Commodities picks.</span>`
+        : PAPER2
+        ? `<span style="color:#666">No option strikes resolved yet - waiting for live Dhan quotes on the Indices &amp; Commodities picks.</span>`
+        : `<span style="color:#666">No option strikes resolved yet - waiting for live Dhan quotes on the Top Movers / NIFTY Trend picks.</span>`
+    );
     renderScannerRemoved();
     return;
   }
-  host.innerHTML = rows
+  const rowsHTML = rows
     .map((r) => {
       const bull = String(r.side || "").toUpperCase() === "CE";
       const col = bull ? "#00d4aa" : "#ef5350";
@@ -5832,12 +5927,14 @@ function sourceLabel(src) {
       );
     })
     .join("");
-  host.querySelectorAll("[data-sc-remove]").forEach((b) => {
-    b.onclick = (e) => {
-      e.preventDefault();
-      removeScannerPick(num(b.getAttribute("data-sc-remove")), b.getAttribute("data-sc-name"));
-    };
-  });
+  if (setHTML(host, rowsHTML)) {
+    host.querySelectorAll("[data-sc-remove]").forEach((b) => {
+      b.onclick = (e) => {
+        e.preventDefault();
+        removeScannerPick(num(b.getAttribute("data-sc-remove")), b.getAttribute("data-sc-name"));
+      };
+    });
+  }
   renderScannerRemoved();
 }
 
@@ -5859,17 +5956,18 @@ function renderScannerRemoved() {
   if (inp) inp.value = ids.join(", ");
   if (!ids.length) {
     row.style.display = "none";
-    box.innerHTML = "";
+    setHTML(box, "");
     return;
   }
   row.style.display = "block";
-  box.innerHTML = ids
+  const html = ids
     .map(
       (id) =>
         `<span style="display:inline-flex;align-items:center;gap:4px;background:#2a1414;border:1px solid #5a2222;border-radius:8px;padding:1px 4px;margin:1px">${esc(indexName(id))}` +
         `<button data-sc-restore="${id}" title="Restore - engine will pick it again" style="background:none;border:none;color:#00d4aa;cursor:pointer;font-size:11px;padding:0 2px;line-height:1">\u21ba</button></span>`
     )
     .join("");
+  if (!setHTML(box, html)) return;
   box.querySelectorAll("[data-sc-restore]").forEach((b) => {
     b.onclick = (e) => {
       e.preventDefault();
@@ -6185,7 +6283,7 @@ function renderTradeSessions(force) {
     const a = tsParseTime(s.start), b = tsParseTime(s.end);
     return s.enabled && a != null && b != null && a < b;
   };
-  host.innerHTML = list.length
+  const html = list.length
     ? list
         .map((s, i) => {
           const a = tsParseTime(s.start), b = tsParseTime(s.end);
@@ -6204,6 +6302,7 @@ function renderTradeSessions(force) {
         })
         .join("")
     : `<span style="color:#666">No session added - entries run any time (subject to Start/No-trade gate).</span>`;
+  const sessionsChanged = setHTML(host, html);
   const box = document.getElementById("rtSessionStatus");
   if (box) {
     const valid = list.filter(validOf);
@@ -6224,6 +6323,7 @@ function renderTradeSessions(force) {
     l[i][field] = tsFmtHHMM(m);
     persistTradeSessions(l);
   };
+  if (!sessionsChanged) return;
   host.querySelectorAll("[data-ts-start]").forEach((el) => {
     el.onchange = () => applyEdit(+el.getAttribute("data-ts-start"), "start", el.value);
     el.onkeydown = (e) => { if (e.key === "Enter") el.blur(); };
@@ -6437,7 +6537,7 @@ function renderInstTrendStatus() {
         (voteText ? '<span style="color:#888;font-size:10px">(' + esc(voteText) + ")</span>" : "") +
         "</div>";
     }
-    box.innerHTML = html;
+    setHTML(box, html);
   };
   paint(
     "rtIndexTrendStatus",
@@ -6479,7 +6579,7 @@ function renderStockTrendStatus() {
     " - indicators: " + esc((indLabel || "engine preset") + indSrc) + "</div>";
   if (!Array.isArray(rows) || !rows.length) {
     html += '<div style="color:#666">No stocks in play / trend read pending (needs Dhan connection + candles).</div>';
-    box.innerHTML = html;
+    setHTML(box, html);
     return;
   }
   for (const r of rows) {
@@ -6509,7 +6609,7 @@ function renderStockTrendStatus() {
       tag +
       "</div>";
   }
-  box.innerHTML = html;
+  setHTML(box, html);
 }
 
 function renderRoutingStatus() {
@@ -6989,13 +7089,15 @@ function renderMarginBar(m) {
   bar.style.display = "flex";
   const availCol = avail > 0 ? "#00d4aa" : "#ef5350";
   const allotted = !!(m && m.allotted);
-  bar.innerHTML =
+  setHTML(
+    bar,
     '<b style="color:#00d4aa;white-space:nowrap">Tab margin allotment:</b>' +
     '<b style="color:' + (allotted ? "#ffd700" : "#ef5350") + ';font-size:11px;white-space:nowrap">' +
     (allotted ? fmtMoney(budget) : "₹0 - no allotment, entries blocked") + "</b>" +
     '<span style="color:#888;white-space:nowrap">Locked by ' + count + " running trade" + (count === 1 ? "" : "s") + ': <b style="color:#ffd700">' + fmtMoney(locked) + "</b></span>" +
     '<span style="color:#888;white-space:nowrap">Available now: <b style="color:' + availCol + '">' + fmtMoney(avail) + "</b></span>" +
-    '<span style="color:#666;font-size:8px">set the allotment in the Margin allotment panel above; the family pool total is in the app header</span>';
+    '<span style="color:#666;font-size:8px">set the allotment in the Margin allotment panel above; the family pool total is in the app header</span>'
+  );
 }
 
 // Old-app "Open Chart": focus the main chart on this trade's contract and let
@@ -7319,7 +7421,7 @@ function renderRunning(s) {
       const tail = pos.length
         ? `<span style="color:${num(pnl) >= 0 ? "#00d4aa" : "#ef5350"}">${pos.length} trade · ${num(pnl).toFixed(2)}</span>`
         : filt.length
-        ? `<span style="color:#ffd700" title="${esc(filt.join(", "))}">waiting · ${filt.length} filter${names ? " (" + esc(names) + ")" : ""}</span>`
+        ? `<span style="color:#ffd700" title="${esc(filtTitle(filt))}">waiting · ${filt.length} filter${names ? " (" + esc(names) + ")" : ""}</span>`
         : `<span style="color:#666">waiting</span>`;
       // The Run chart follows the operator's "Strategy should be run in"
       // routing: spot mode opens the underlying spot chart, premium mode opens
@@ -7334,7 +7436,7 @@ function renderRunning(s) {
         <div style="display:flex;gap:12px;flex-wrap:wrap;padding:2px 0 0 2px;font-size:8px">
           ${chartBadgeHTML("Run chart", runChart)}
         </div>
-              <div style="font-size:8px;color:#8aa0c0;padding:2px 0 0 2px">${esc(pos.length ? posDetail(pos[0]) : plannedDetail())}</div>${pos.length && filt.length ? `<div style="font-size:8px;color:#ffd700;padding:2px 0 0 2px" title="${esc(filt.join(", "))}">Indicator filters (${filt.length}): ${esc(filt.slice(0, 4).join(", "))}${filt.length > 4 ? ` +${filt.length - 4}` : ""}</div>` : ""}</div>`;
+              <div style="font-size:8px;color:#8aa0c0;padding:2px 0 0 2px">${esc(pos.length ? posDetail(pos[0]) : plannedDetail())}</div>${pos.length && filt.length ? `<div style="font-size:8px;color:#ffd700;padding:2px 0 0 2px" title="${esc(filtTitle(filt))}">Indicator filters (${filt.length}): ${esc(filt.slice(0, 4).join(", "))}${filt.length > 4 ? ` +${filt.length - 4}` : ""}</div>` : ""}</div>`;
     };
     if (allRunning.length) {
       const bucket = { spot: [], premium: [], other: [] };
@@ -7351,15 +7453,17 @@ function renderRunning(s) {
         if (!bucket[k].length) continue;
         html += groupLabel(k, bucket[k].length) + bucket[k].map(stratRow).join("");
       }
-      runStrat.innerHTML = html;
+      setHTML(runStrat, html);
     } else {
       const needFilters = !!settings.filterMode && armedFilters.length === 0;
       const emptyMsg = needFilters
         ? 'Indicator filter mode ON hai, par koi bullish/bearish filter tick nahi. Filter tick karo, phir scanner strategies yahan dikhengi.'
         : 'Koi strategy running nahi. "Run Paper Trading" dabao, phir engine ON karo.';
-      runStrat.innerHTML =
+      setHTML(
+        runStrat,
         head +
-        `<div style="font-size:10px;color:#666;padding:2px 2px">${emptyMsg}</div>`;
+          `<div style="font-size:10px;color:#666;padding:2px 2px">${emptyMsg}</div>`
+      );
     }
   }
 
@@ -7371,7 +7475,8 @@ function renderRunning(s) {
       `<span>${s.engineOn ? '<span style="color:#00d4aa">Engine RUNNING</span>' : '<span style="color:#ffd700">Engine OFF</span>'}</span>` +
       `</div>`;
     if (scannerOn && strikes.length) {
-      runStrikes.innerHTML =
+      setHTML(
+        runStrikes,
         head +
         strikes
           .map((r) => {
@@ -7384,7 +7489,7 @@ function renderRunning(s) {
             const tail = pos.length
               ? `<span style="color:${num(pnl) >= 0 ? "#00d4aa" : "#ef5350"}">${pos.length} trade · ${num(pnl).toFixed(2)}</span>`
               : filt.length
-              ? `<span style="color:#ffd700" title="${esc(filt.join(", "))}">waiting · ${filt.length} filter${names ? " (" + esc(names) + ")" : ""}</span>`
+              ? `<span style="color:#ffd700" title="${esc(filtTitle(filt))}">waiting · ${filt.length} filter${names ? " (" + esc(names) + ")" : ""}</span>`
               : isManualRow
               ? `<span style="color:#888">manual strike · waiting</span>`
               : `<span style="color:#666">waiting</span>`;
@@ -7402,13 +7507,16 @@ function renderRunning(s) {
                 <span>${tail}</span>
               </div>
               <div style="display:flex;gap:12px;flex-wrap:wrap;padding:2px 0 0 2px;font-size:8px">${tradeChip}</div>
-        <div style="font-size:8px;color:#8aa0c0;padding:2px 0 0 2px">${esc(pos.length ? posDetail(pos[0]) : plannedDetail())}</div>${pos.length && filt.length ? `<div style="font-size:8px;color:#ffd700;padding:2px 0 0 2px" title="${esc(filt.join(", "))}">Indicator filters (${filt.length}): ${esc(filt.slice(0, 4).join(", "))}${filt.length > 4 ? ` +${filt.length - 4}` : ""}</div>` : ""}</div>`;
+        <div style="font-size:8px;color:#8aa0c0;padding:2px 0 0 2px">${esc(pos.length ? posDetail(pos[0]) : plannedDetail())}</div>${pos.length && filt.length ? `<div style="font-size:8px;color:#ffd700;padding:2px 0 0 2px" title="${esc(filtTitle(filt))}">Indicator filters (${filt.length}): ${esc(filt.slice(0, 4).join(", "))}${filt.length > 4 ? ` +${filt.length - 4}` : ""}</div>` : ""}</div>`;
           })
-          .join("");
+          .join("")
+      );
     } else {
-      runStrikes.innerHTML =
+      setHTML(
+        runStrikes,
         head +
-        `<div style="font-size:10px;color:#666;padding:2px 2px">Koi picked strike nahi. Scanner (Top Movers / NIFTY trend / Commodity / Manual) ON hone par selected strikes yahan dikhenge.</div>`;
+          `<div style="font-size:10px;color:#666;padding:2px 2px">Koi picked strike nahi. Scanner (Top Movers / NIFTY trend / Commodity / Manual) ON hone par selected strikes yahan dikhenge.</div>`
+      );
     }
   }
 
@@ -7459,25 +7567,34 @@ function renderRunning(s) {
       )
       .join("");
     if (!rows) {
-      runTrades.innerHTML = `<div style="font-size:10px;color:#666;padding:6px">Dhan me koi open position nahi hai.</div>`;
+      setHTML(runTrades, `<div style="font-size:10px;color:#666;padding:6px">Dhan me koi open position nahi hai.</div>`);
     } else {
       const totCol = total >= 0 ? "#00d4aa" : "#ef5350";
-      runTrades.innerHTML =
+      const changedRows = setHTML(
+        runTrades,
         `<table class="account-table"><thead><tr><th>Option</th><th>Qty</th><th>Entry</th><th>LTP</th><th>LTP chg</th><th>P&amp;L</th><th></th></tr></thead><tbody>${rows}</tbody></table>` +
-        `<div style="font-size:9px;color:#888;padding:3px 2px">Total gross P&amp;L: <b style="color:${totCol}">${total >= 0 ? "+" : "-"}${fmtMoney(Math.abs(total))}</b> · updated ${istTime(Date.now())}</div>`;
-      runTrades.querySelectorAll("[data-runclose]").forEach((b) => {
-        b.onclick = async () => {
-          if (!(await uiConfirm("Close this position at market?", { danger: true }))) return;
-          await API.close({ id: b.getAttribute("data-runclose") });
-          refresh();
-        };
-      });
+        `<div style="font-size:9px;color:#888;padding:3px 2px">Total gross P&amp;L: <b style="color:${totCol}">${total >= 0 ? "+" : "-"}${fmtMoney(Math.abs(total))}</b> · updated ${istTime(Date.now())}</div>`
+      );
+      if (changedRows) {
+        runTrades.querySelectorAll("[data-runclose]").forEach((b) => {
+          b.onclick = async () => {
+            if (!(await uiConfirm("Close this position at market?", { danger: true }))) return;
+            await API.close({ id: b.getAttribute("data-runclose") });
+            refresh();
+          };
+        });
+      }
+      // Keep the "updated" stamp fresh without repainting the whole table.
+      const stamp = runTrades.lastElementChild;
+      if (stamp && /\bupdated\b/.test(stamp.textContent || "")) {
+        stamp.textContent = stamp.textContent.replace(/updated .*$/, "updated " + istTime(Date.now()));
+      }
     }
   }
 
   const body = document.querySelector("#rtPos tbody");
   if (body) {
-    body.innerHTML = positions
+    const posHTML = positions
       .map((p) => {
         const pnlCls = num(p.pnl) >= 0 ? "rt-pos" : "rt-neg";
         const entryForSl = num(p.fillPrice) > 0 ? num(p.fillPrice) : num(p.entry);
@@ -7505,13 +7622,15 @@ function renderRunning(s) {
         </tr>`;
       })
       .join("");
-    body.querySelectorAll("[data-close]").forEach((b) => {
-      b.onclick = async () => {
-        if (!(await uiConfirm("Close this position at market?", { danger: true }))) return;
-        await API.close({ id: b.getAttribute("data-close") });
-        refresh();
-      };
-    });
+    if (setHTML(body, posHTML)) {
+      body.querySelectorAll("[data-close]").forEach((b) => {
+        b.onclick = async () => {
+          if (!(await uiConfirm("Close this position at market?", { danger: true }))) return;
+          await API.close({ id: b.getAttribute("data-close") });
+          refresh();
+        };
+      });
+    }
   }
 
   wireOpenChartButtons();
@@ -7801,10 +7920,12 @@ function renderHoldings(s) {
   if (!body) return;
   const rows = s.holdings || [];
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="5" style="color:#666;padding:6px">Dhan demat me koi holding nahi hai.</td></tr>`;
+    setHTML(body, `<tr><td colspan="5" style="color:#666;padding:6px">Dhan demat me koi holding nahi hai.</td></tr>`);
     return;
   }
-  body.innerHTML = rows
+  setHTML(
+    body,
+    rows
     .map((h) => {
       const ltp = num(h.ltp);
       const avg = num(h.avgCostPrice);
@@ -7820,7 +7941,8 @@ function renderHoldings(s) {
         <td class="${hasLtp ? cls : ""}">${hasLtp ? (pnl >= 0 ? "+" : "-") + fmtMoney(Math.abs(pnl)) : "--"}</td>
       </tr>`;
     })
-    .join("");
+    .join("")
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -8135,9 +8257,11 @@ function renderBlockers(src) {
       if (b.connected && drt.scannerAgeSec != null && Number(drt.scannerAgeSec) > 20)
         stateBits.push("SCANNER STALE");
     }
-    head.innerHTML =
+    setHTML(
+      head,
       `<b style="color:#ffd54f">${esc(b.headline || "No blocking reason recorded yet")}</b>` +
-      `<span style="color:#777;margin-left:8px">${esc(stateBits.join(" · "))}</span>`;
+        `<span style="color:#777;margin-left:8px">${esc(stateBits.join(" · "))}</span>`
+    );
   }
   // Re-render when the set/count changes, and (coarsely) as ages advance, so a
   // stale row's "Xm ago" still ticks over without repainting every second.
@@ -8158,7 +8282,6 @@ function renderBlockers(src) {
       case "trade-limit": return "Max trades reached";
       case "session": return "Outside trade window";
       case "fno-expiry": return "F&O expiry guard";
-      case "spot-candle": return "Spot candle colour";
       case "mtf": return "Higher-TF confirm";
       case "already-running": return "Position already open";
       case "feed": return "Feed / connection";
@@ -8172,7 +8295,9 @@ function renderBlockers(src) {
       default: return code ? String(code) : "Other";
     }
   };
-  body.innerHTML = rows.length
+  setHTML(
+    body,
+    rows.length
     ? rows
         .map((r) => {
           const age = Math.round(num(r.ageMs) / 1000);
@@ -8190,7 +8315,8 @@ function renderBlockers(src) {
           </div>`;
         })
         .join("")
-    : `<div style="color:#666">No blocking reason recorded in the last 30 minutes - either the engine is placing trades, or no signal has reached a gate yet.</div>`;
+    : `<div style="color:#666">No blocking reason recorded in the last 30 minutes - either the engine is placing trades, or no signal has reached a gate yet.</div>`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -8641,6 +8767,7 @@ async function refresh() {
     return;
   }
   refreshInFlight = true;
+  refreshStartedAt = Date.now();
   const seq = ++refreshSeq;
   try {
     const s = await API.snapshot();
@@ -8976,10 +9103,16 @@ function deriveLink(d) {
   if (d.link) return d.link;
   if (!d.connected) return "offline";
   if (!istMarketOpen()) return "closed";
-  // Any frame (trade tick OR heartbeat) within 15s counts as live, so a quiet
-  // market with no trade ticks is not misread as a disconnect.
-  const age = d.last_activity_age_sec != null ? d.last_activity_age_sec : d.last_tick_age_sec;
-  if (age != null && age < 15) return "live";
+  // A live socket is proven by the broker feed actually streaming
+  // (feed_up/ws_running) with heartbeats still landing - NOT by trade ticks,
+  // which legitimately dry up for 10-30s on quiet option strikes. A tight
+  // tick-age threshold here made the pill flap to "disconnected" on every
+  // quiet spell (and during brief CPU stalls) even though the feed was fine.
+  const actAge = d.last_activity_age_sec != null ? d.last_activity_age_sec : d.last_tick_age_sec;
+  const pongAge = d.last_pong_age_sec;
+  const heartOk = pongAge == null || pongAge < 40;
+  const actOk = actAge == null || actAge < 40;
+  if (d.feed_up && d.ws_running && d.pong_received !== false && heartOk && actOk) return "live";
   if (!d.feed_up && d.ws_running && d.feed_started_age_sec != null && d.feed_started_age_sec < 30) {
     return "connecting";
   }
@@ -9024,6 +9157,7 @@ function bootLinkMonitor() {
   ensureLinkUi();
   const kick = () => {
     if (!PAPER && document.hidden) return; // parent paused; iframe keeps its own
+    if (window.frameElement && !active()) return; // hidden behind another parent tab
     linkPoll();
   };
   kick();
@@ -9074,10 +9208,26 @@ export function bootRealtime() {
   loadCatalog();
   refresh();
   timer = setInterval(() => {
+    // Self-heal a wedged single-flight poll: if a snapshot request has been
+    // "in flight" far longer than any legitimate response (abort should already
+    // have fired at 15s, but a hung socket can ignore it), drop the latch so the
+    // pane keeps refreshing instead of freezing on stale data.
+    if (refreshInFlight && Date.now() - refreshStartedAt > 20000) {
+      refreshInFlight = false;
+      refreshQueued = false;
+    }
     if (active()) refresh();
   }, 1000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && active()) refresh();
+  });
+  // Parent tab became visible again (wrapper re-synced `active`): coalesce one
+  // fresh snapshot instead of replaying the backlog.
+  window.addEventListener("paneshown", () => {
+    if (active()) {
+      refresh();
+      refreshNiftyBbPctPane();
+    }
   });
   document.addEventListener("click", (e) => {
     const t = e.target;

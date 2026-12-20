@@ -1,35 +1,43 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : 74b4526 (fix/subscribe: bound +green strike walk to search window)
+Source commit : 36ec25e (feat(realtime): opt-in strict SLA, remove hidden entry guards; on-demand Trade Stats button)
 Version       : 0.1.32
-Created       : 2026-12-09
-Archive       : algodhan-rust-source-74b4526.zip
+Created       : 2026-12-20
+Archive       : algodhan-rust-source-36ec25e.zip
 
-What this snapshot adds (on top of 039dbef)
+What this snapshot adds (on top of 8f073ab)
 -------------------------------------------
-- Bounded +green strike walk (fix for data "ruk-ruk"/stutter + reconnect churn):
-  * exec_walk_bound: "Green walk limit" is now the SEARCH WINDOW, decoupled from
-    "Number of Strikes" (search 10, trade 1). Removed the min(limit, legs) clamp
-    that limited the +green scan to the leg count and deadlocked entries when the
-    ATM strike was red or cold.
-  * resolve_option_strategy / resolve_option_strategies: the Leg Book builder now
-    uses the same bounded window (was max_steps/slots = 0 = the full 85-198 strike
-    ladder). It no longer walks/subscribes the entire ladder.
-  * rising_strike_list: scans only the ATM +/- green_walk_limit window instead of
-    the full option chain on every movers pass.
-  * broker: MAX_INITIAL_EXTRA 600 -> 250 so a reconnect does not replay hundreds
-    of stale option strikes.
-  * test: exec_walk_bound_is_the_search_window.
+- Closed ledger pool (ClosedStore/ClosedAgg/NDJSON archive restored at HEAD):
+  * ClosedAgg::unrecord is the inverse of record, so a replaced row is
+    re-booked in O(1) without rescanning the whole archived ledger.
+  * After a close the snapshot cache is invalidated, so closed/closedCount
+    refresh on the next poll; full-ledger scans stay off the close path.
+  * Trade Stats is pool-only (closed trades); running/unrealized P&L stays in
+    the Smart P&L section of the trading tab.
+- Trade Stats tab (frontend):
+  * New "Get Trade Stats Data" button; /api/rt/stats is fetched only on button
+    press or filter change - never on the poll loop.
+  * Closed-trades panel keeps its 3s refresh; stats panel renders on demand.
+  * rtstats.js.gz regenerated.
+- Entry gates:
+  * strict_entry_sla_on defaults OFF (opt-in via the checkbox) and the margin
+    gate now uses skip_on_margin_block only.
+  * Removed trend_min_gap_pct / trend_knife_edge(), same_underlying_positions()
+    and live_reversal_block() plus their call sites.
+  * Tests: strict_entry_sla_is_opt_in_and_margin_gate_is_independent,
+    strict_sla_skip_only_runs_when_the_operator_ticked_it.
+- Verified: cargo check --workspace, cargo test --workspace (all pass, 0
+  failed), cargo build --release (Linux + x86_64-pc-windows-gnu for
+  algo-server, algo-desktop, algo-client, algo-client-generator: 0 errors).
 
-Net effect: option subscriptions drop sharply, the websocket read task stops
-bursting (smooth ticks), and the +green scan still skips minus strikes to the
-next one within the bounded window.
-
-Carried from 039dbef
---------------------
-- Auto square-off safe default (never auto-flatten unless explicitly configured).
-- Bid/Ask + Slippage gated behind paper_bid_ask_on.
-- Real bid/ask paper fills + stock-leg trend lock fix.
-- mallopt allocator tuning + sync main so a long session never hangs.
-- Windows build 0.1.32 (server, desktop, NSIS installer, bundles).
+Carried from earlier snapshots
+------------------------------
+- perf(server): move full closed-trades ledger to NDJSON archive (aca60f7).
+- feat(paper): real-market execution fills, stale-book guard (70d4eca).
+- feat(entry): remove hidden spot-candle gate, EMA9 extension guard and option
+  intrinsic sanity check (605b618).
+- feat(entry): remove hidden one-side-per-underlying guard (f5bd60a).
+- Auto square-off safe default, paper bid/ask gating, bounded +green strike walk,
+  mallopt allocator tuning, Windows build 0.1.32 (server, desktop, NSIS
+  installer, bundles, client, client generator).

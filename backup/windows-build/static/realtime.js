@@ -1503,7 +1503,6 @@ function shell() {
           <label class="rtom-f">AI Brain
             <select data-set="brainMode" style="width:170px"><option value="off">OFF</option><option value="auto">Auto (score)</option></select></label>
           <label class="rtom-f">threshold <input type="number" data-set="brainThreshold" min="5" max="100" step="1" style="width:56px"> %</label>
-          <label class="rtom-f" style="color:#26a69a;font-weight:bold" title="Spot candle colour gate: ON karne par spot chart par chalne wali trade (strategy mode ya Indicator-filters mode) sirf tab execute hogi jab spot chart ki live FORMING candle trade ki direction me ho - Top Gainer (bullish / CE) ke liye GREEN candle, Top Loser (bearish / PE) ke liye RED candle. Galat colour par signal skip / held rehta hai (consume nahi hota), aur candle colour badalne par condition meet hone par trade execute ho jati hai. Doji (close = open) par bhi rukta hai. Execution ke exact waqt bhi dobara check hota hai. Manual orders par lagu nahi. Default OFF."><input type="checkbox" data-set="spotCandleGate" style="accent-color:#26a69a"> Spot candle gate (Gainer = green, Loser = red)</label>
           <label class="rtom-f" style="color:#ffab40;font-weight:bold" title="Premium chart double confirmation: ON karne par option trade (jiska signal spot chart par bana) execution ke exact waqt traded option ke PREMIUM chart par bhi confirm hota hai - premium ki live FORMING candle GREEN (close > open) aur pichhli candle ke close se UPAR honi chahiye. Spot upar ja raha ho par premium flat/minus ho to entry SKIP/held rehti hai (signal consume nahi hota) aur premium upar aate hi enter ho jata hai. Forming bar use hoti hai taaki premium lag ho to jaldi confirm ho, ek candle late nahi. Premium candles warm/available na ho to fail-open (trade block nahi). Manual orders aur premium-run legs par lagu nahi. Default OFF."><input type="checkbox" data-set="premiumConfirmOn" style="accent-color:#ffab40"> Premium chart double confirmation (spot + premium rising)</label>
           <label class="rtom-f" style="color:#4fc3f7;font-weight:bold" title="Formed candle only (Closed Bar Compute): ON karne par indicator filters live FORMING candle ki jagah aakhri CLOSED (band ho chuki) candle par padhe jaate hain. Isse forming candle ke andar filter value badalne se aane wala repaint khatam ho jata hai - yani jo filter abhi pass ho raha tha wo next tick par gayab ho kar trade ko galat entry nahi dega. Har chart type (Candles / Heikin Ashi / Line / Renko) par lagu. OFF (default) par pehle jaisa hi live forming bar padha jata hai. Execution ke exact waqt bhi wahi closed/forming read dobara check hota hai. Chart tab me iska display counterpart 'Formed candle only' checkbox hai."><input type="checkbox" data-set="closedBarCompute" style="accent-color:#4fc3f7"> Formed candle only (closed bar)</label>
           <label class="rtom-f" style="color:#ffd54f;font-weight:bold" title="Flip Trigger: ON karne par normal indicator-filter gate (All together strict AND / AI Brain / majority) band ho jata hai aur entry SIRF isi vote se hoti hai. Vote saari straight-line lines (Straight Line Indicators + Visible Straight Line Filter) ke saath OI Trend aur Trend Core ki direction par hota hai - jitni lines is leg ki direction me ho rahi hain (bullish => CE leg, bearish => PE leg) unka % jab diye threshold tak pahunche to entry. Flat ya abhi warm-up line vote me count nahi hoti (na numerator na denominator). Forming candle aur 'Formed candle only' dono mode, aur har chart type (Candles / Heikin Ashi / Line / Renko) par chalta hai. Execution ke exact waqt bhi dobara check hota hai. Default OFF."><input type="checkbox" data-set="flipTriggerOn" style="accent-color:#ffd54f"> Flip Trigger (line flip vote)</label>
@@ -6921,6 +6920,12 @@ export function bootRealtime() {
   }, 1000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && active()) refresh();
+  });
+  window.addEventListener("paneshown", () => {
+    if (active()) {
+      refresh();
+      refreshNiftyBbPctPane();
+    }
   });
   document.addEventListener("click", (e) => {
     const t = e.target;

@@ -1,5 +1,22 @@
 # Windows build (v0.1.32)
 
+Refresh (2026-12-20, v0.1.32, source 36ec25e) — cross-compiled from Linux
+(`x86_64-pc-windows-gnu`, mingw-w64) + NSIS, 0 errors:
+
+- **Closed ledger pool**: `ClosedAgg::unrecord` for O(1) row replace + snapshot
+  cache invalidation on close; Trade Stats reads closed trades only.
+- **Trade Stats tab**: "Get Trade Stats Data" button — `/api/rt/stats` fetched
+  only on button/filter change, never on the poll loop.
+- **Entry gates**: `strict_entry_sla_on` default OFF (checkbox opt-in); removed
+  `trend_min_gap_pct`/`trend_knife_edge`, `same_underlying_positions`,
+  `live_reversal_block`; margin gate uses `skip_on_margin_block` only.
+- Fresh binaries from 36ec25e: `algo-server.exe`, `algo-desktop.exe`,
+  `WebView2Loader.dll`, `AlgoTradingSetup.exe`, `algo-desktop-windows-x86_64.zip`,
+  `algo-desktop-windows-x86_64-portable.exe`,
+  `algo-server-windows-x86_64-36ec25e.zip`, `algo-client.exe`,
+  `algo-client-generator.exe`, and `static/` (all `.gz` refreshed).
+- `cargo test --workspace`: all pass (0 failed).
+
 Pre-built Windows x86_64 binaries for this repo, built from the exact source in
 this commit. Everything needed to install and run on Windows is here.
 

@@ -13,6 +13,8 @@ let booted = false;
 const UI = { range: "all", mode: "", scope: "all" };
 let LAST = null;
 let lastRenderSig = "";
+let statsLoading = false;
+let statsVersion = 0;
 const CHARTS = {};
 
 function el(id) {
@@ -538,6 +540,7 @@ function shell() {
           <option value="strategy">Strategy mode</option>
         </select>
       </label>
+      <button class="btn-action" id="rsGetStats" style="width:auto;padding:3px 12px;margin:0;font-size:10px;background:#0f3d33;border-color:#00d4aa;color:#00e0b0;font-weight:700">Get Trade Stats Data</button>
       <button class="btn-action" id="rsRefresh" style="width:auto;padding:3px 12px;margin:0;font-size:10px">Refresh</button>
       <span id="rsStatus" style="font-size:9px;color:#888"></span>
     </div>
@@ -678,22 +681,43 @@ function reportSig(d) {
   return [d.engine, d.armed, d.mode, d.scope, d.range, d.rangeLabel, n(s.n), n(s.net), n(s.winRate), tr.length, b, e, n(d.strategyCount), n(d.strategyTotalNet)].join("|");
 }
 
-async function refresh() {
+// Trade Stats are computed from the closed-trade pool ONLY on demand: no
+// polling here. The operator presses "Get Trade Stats Data" (or changes a
+// filter) and only then is `/stats` called for this engine.
+function statsHint() {
+  const s = el("rsStatus");
+  if (s && !statsLoading && !LAST) s.textContent = "Press Get Trade Stats Data to load";
+}
+
+async function refresh(opts) {
+  const force = !opts || opts.force !== false;
+  if (!force) return;
+  if (statsLoading) return;
+  statsLoading = true;
+  const tag = ++statsVersion;
+  const status = el("rsStatus");
+  const btn = el("rsGetStats");
+  if (status) status.textContent = "loading stats...";
+  if (btn) btn.disabled = true;
   const q = `range=${encodeURIComponent(UI.range)}&mode=${encodeURIComponent(UI.mode)}&scope=${encodeURIComponent(UI.scope)}`;
   try {
     // Report endpoint for this host's engine (rt / paper / paper2 / paper3).
     const url = API_BASE + "/stats?" + q;
-    const r = await fetch(url);
+    const r = await fetch(url, { cache: "no-store" });
     const next = await r.json();
+    if (tag !== statsVersion) return;
     LAST = next;
+    if (status) status.textContent = "loaded " + new Date().toLocaleTimeString();
     checkTurnoverAlert(next);
     const sig = reportSig(next);
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
     render();
   } catch (e) {
-    const s = el("rsStatus");
-    if (s) s.textContent = "load failed";
+    if (status) status.textContent = "load failed";
+  } finally {
+    statsLoading = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -709,6 +733,8 @@ function wire() {
   if (range) range.onchange = () => { UI.range = range.value; refresh(); };
   const scope = el("rsInsightScope");
   if (scope) scope.onchange = () => { UI.scope = scope.value; refresh(); };
+  const gs = el("rsGetStats");
+  if (gs) gs.onclick = () => refresh();
   const rf = el("rsRefresh");
   if (rf) rf.onclick = () => refresh();
   const ex = el("rsExportCsv");
@@ -742,9 +768,12 @@ export function bootRtStats() {
   shell();
   wire();
   loadTurnoverPrefs();
-  refresh();
+  statsHint();
   renderClosedToday();
   setInterval(() => {
-    if (active()) { refresh(); renderClosedToday(); }
+    if (active()) renderClosedToday();
   }, 3000);
+  window.addEventListener("paneshown", () => {
+    if (active()) renderClosedToday();
+  });
 }
