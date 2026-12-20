@@ -1,5 +1,11 @@
 # Windows build (v0.1.32)
 
+Refresh (2026-12-20, v0.1.32, source 3067ad9) — cross-compiled from Linux:
+- Closed Trades table and Smart P&L now share the last-trading-day scope;
+  per-day closed aggregates update in O(1) and feed the snapshot Smart P&L.
+- Fresh Windows binaries, installer, portable launcher and zips from 3067ad9.
+
+
 Refresh (2026-12-20, v0.1.32, source 36ec25e) — cross-compiled from Linux
 (`x86_64-pc-windows-gnu`, mingw-w64) + NSIS, 0 errors:
 

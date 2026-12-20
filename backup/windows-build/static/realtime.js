@@ -157,6 +157,7 @@ let strikeBaseNormalized = false;
 // The per-second snapshot only carries the newest slice of the closed ledger;
 // the full (uncapped) ledger is paged in on demand via `/closed` and cached here.
 let CLOSED_CACHE = null;
+let closedSessionSig = "";
 let closedLoading = false;
 let closedLoadedAt = 0;
 // "Show all": the Closed Trades wrapper clips the (already fully rendered) ledger
@@ -183,13 +184,6 @@ let closedRenderedSource = "";
 let closedRenderedCharges = null;
 let closedTailId = "";
 let logRenderSig = "";
-// Day-scoped P&L summary for the engine panes: the summary strip shows TODAY
-// only, while the full history lives in the Trade Stats tabs. Loaded on a
-// throttle (and whenever a trade closes), never on the 1s poll.
-let DAY_STATS = null;
-let dayStatsAt = 0;
-let dayStatsSig = "";
-let dayStatsLoading = false;
 let scannerPollAt = 0;
 const CLOSED_SNAPSHOT_SLICE = 100;
 let CATALOG = { indicators: [], timeframes: [], symbols: [] };
@@ -3689,22 +3683,20 @@ function renderSnapshot(s) {
 
   // Smart P&L summary: the engine panes show the LAST TRADING DAY (the newest IST
   // day that has a closed trade) - the full history lives in the Trade Stats tabs.
-  // `st` is the all-time closed book used only as a fallback until the
-  // `range=today` (now "last trading day") stats land; once DAY_STATS is available
-  // it drives realized / win-rate / trade counts / charges. Live gross P&L stays
-  // the last trading day's realized plus the currently open (unrealized) book.
+  // The snapshot's `s.stats` is precomputed from the same per-day aggregate and
+  // exposed closed-trade slice, so the strip never needs a separate stats fetch
+  // and always stays in sync with the Closed Trades table.
   const st = s.stats || {};
-  const day = DAY_STATS;
   const sum = document.getElementById("rtSummary");
   if (sum) {
-    const total = day && day.n != null ? num(day.n) : num(st.total);
-    const wins = day && day.wins != null ? num(day.wins) : num(st.wins);
-    const losses = day && day.losses != null ? num(day.losses) : Math.max(0, total - wins);
-    const realized = day && day.net != null ? num(day.net) : num(st.realized);
+    const total = num(st.total);
+    const wins = num(st.wins);
+    const losses = num(st.losses);
+    const realized = num(st.realized);
     const unrealized = num(st.unrealized);
     const live = realized + unrealized;
     const wr = total ? (wins / total) * 100 : 0;
-    const charges = day && day.charges != null ? num(day.charges) : num(st.charges);
+    const charges = num(st.charges);
     const chOn = !!st.chargesOn;
     const card = (label, val, color) =>
       `<div style="flex:1;min-width:130px;border:1px solid #1e1e40;border-radius:4px;background:#12122a;padding:5px 9px">` +
@@ -3739,15 +3731,10 @@ function renderSnapshot(s) {
   // Pull the full ledger once whenever the closed count changes (first load or a
   // fresh close); the 1s poll itself only ever ships the newest slice.
   const closedTotal = s.closedCount != null ? num(s.closedCount) : null;
+  const sessionStart = s.sessionStart != null ? num(s.sessionStart) : 0;
+  const sessionSig = closedTotal + "|" + sessionStart;
   if (closedTotal == null && CLOSED_CACHE == null) loadClosed();
-  // The on-demand ledger is authoritative and never behind the snapshot, so only
-  // re-pull when it is actually missing rows (cache shorter than the count). The
-  // old `!==` test re-fetched the whole multi-MB ledger every second whenever the
-  // two briefly disagreed, which alone could freeze the pane.
-  else if (closedTotal != null && (!CLOSED_CACHE || CLOSED_CACHE.length < closedTotal)) loadClosed();
-  // Keep the TODAY-only summary fresh: reload day stats whenever the closed
-  // count moves (or on the slow throttle inside loadDayStats).
-  loadDayStats(closedTotal);
+  else if (closedTotal != null && (!CLOSED_CACHE || CLOSED_CACHE.length !== closedTotal || closedSessionSig !== sessionSig)) loadClosed(sessionSig);
   renderHoldings(s);
   loadPool();
   loadScanners();
@@ -5962,14 +5949,12 @@ function renderClosed(s) {
 // caches and force a repaint - otherwise the old rows keep showing.
 function resetBookCaches() {
   CLOSED_CACHE = null;
+  closedSessionSig = "";
   closedLoadedAt = 0;
   closedRenderedCount = 0;
   closedRenderedSource = "";
   closedRenderedCharges = null;
   closedTailId = "";
-  DAY_STATS = null;
-  dayStatsAt = 0;
-  dayStatsSig = "";
 }
 
 // "Deduct Dhan charges" toggle state. Real trades settle charges broker-side
@@ -6515,46 +6500,24 @@ async function refresh() {
 // carries only the newest slice plus the total count; when the count changes we
 // re-pull the full ledger once, so every trade still shows without paying the
 // payload cost every second.
-async function loadClosed() {
+async function loadClosed(sessionSig) {
   if (closedLoading) return;
-  // Coalesce: a burst of closes must not kick off a multi-MB fetch on every
-  // poll. One refresh per few seconds is plenty for a read-only ledger.
-  if (Date.now() - closedLoadedAt < 3000) return;
+  const dayChanged = sessionSig != null && sessionSig !== closedSessionSig;
+  if (!dayChanged && Date.now() - closedLoadedAt < 3000) return;
+  closedSessionSig = sessionSig != null ? sessionSig : closedSessionSig;
   closedLoading = true;
   closedLoadedAt = Date.now();
   try {
     const r = await API.closed();
     if (r && Array.isArray(r.closed)) {
       CLOSED_CACHE = r.closed;
+      if (r.sessionStart != null) closedSessionSig = num(s.closedCount) + "|" + num(r.sessionStart);
       renderClosed(STATE);
     }
   } catch (e) {
     console.warn("closed ledger load failed", e);
   } finally {
     closedLoading = false;
-  }
-}
-
-// Last-trading-day stats (`range=today`, anchored to the newest IST day that has
-// a closed trade) feeding the engine summary strip. Re-pulled when the
-// closed-trade count moves and at most every 15s otherwise, so the summary stays
-// "last trading day" without hammering the stats endpoint each second.
-async function loadDayStats(closedCount) {
-  const sig = String(num(closedCount));
-  if (dayStatsLoading) return;
-  if (DAY_STATS && sig === dayStatsSig && Date.now() - dayStatsAt < 15000) return;
-  dayStatsLoading = true;
-  dayStatsAt = Date.now();
-  try {
-    const r = await API.stats("today");
-    if (r && r.stats) {
-      DAY_STATS = r.stats;
-      dayStatsSig = sig;
-    }
-  } catch (e) {
-    console.warn("day stats load failed", e);
-  } finally {
-    dayStatsLoading = false;
   }
 }
 

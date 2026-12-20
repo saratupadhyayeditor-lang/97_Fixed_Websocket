@@ -21,7 +21,25 @@ in this repository (commit `36ec25e`). Both build steps finished with **0 errors
 | `start-desktop.bat` | Double-click: starts the native desktop window app |
 | `SHA256SUMS` | SHA-256 checksums for every file in this folder |
 
-## What changed in this build (source 36ec25e)
+## What changed in this build (source 3067ad9)
+- **Closed Trades + Smart P&L sync**: both now use the same last-trading-day scope
+  (the newest IST day with a closed trade, not calendar midnight). Per-day closed
+  aggregates carry trades/wins/losses/charges and update in O(1) on close or row
+  replace; the snapshot Smart P&L reads that aggregate, so the table and P&L can
+  never disagree after midnight.
+- **O(1) new-day reset**: the first close of a new trading day resets the session
+  slice without scanning the archived ledger.
+- **Frontend**: trading panes read snapshot stats directly (no separate day-stats
+  fetch) and reload the closed ledger when the scope (`closedCount` or
+  `sessionStart`) changes.
+- Fresh Windows binaries from 3067ad9 (Linux cross-build, 0 errors):
+  `algo-server.exe`, `algo-desktop.exe`, `WebView2Loader.dll`, `AlgoTradingSetup.exe`,
+  `algo-desktop-windows-x86_64.zip`, `algo-desktop-windows-x86_64-portable.exe`,
+  `algo-server-windows-x86_64-3067ad9.zip`, `algo-client.exe`,
+  `algo-client-generator.exe`, and `static/` (all `.gz` refreshed).
+- `cargo test --workspace`: all pass (0 failed).
+
+## What changed in the previous build (source 36ec25e)
 - **Closed ledger**: `ClosedAgg::unrecord` for O(1) row replace, snapshot cache
   invalidation on close; closed-trades stats stay pool-only (closed trades).
 - **Trade Stats tab**: new **"Get Trade Stats Data"** button; `/api/rt/stats` is

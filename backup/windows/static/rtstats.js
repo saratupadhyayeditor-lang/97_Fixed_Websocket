@@ -410,10 +410,9 @@ function render() {
 // Closed Trades - last trading day
 // ---------------------------------------------------------------------------
 // The trading tabs' own "Closed Trades" panel keeps only the last handful. The
-// full ledger for the CURRENT trading day lives here. It is fetched from the
-// engine's `/closed` endpoint (already filtered to the IST day start) and is
-// rebuilt from scratch each poll, so when a new trading day starts the previous
-// day's rows vanish automatically and only the new day's closes appear.
+// full last-trading-day ledger lives here. It is fetched from the engine's
+// `/closed` endpoint (already filtered to the last IST trading day that has a
+// close) and is rebuilt when the rows change, matching the Smart P&L strip.
 let CLOSED_DAY_LAST = "";
 
 function closedUID(c) {
@@ -458,7 +457,7 @@ async function renderClosedToday() {
     dayEl.textContent = ss ? "since " + fmtDT(ss) : "";
   }
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="7" style="color:#666;font-size:10px;padding:8px">No closed trades for the current trading day yet.</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" style="color:#666;font-size:10px;padding:8px">No closed trades for the last trading day yet.</td></tr>`;
     CLOSED_DAY_LAST = "";
     return;
   }
