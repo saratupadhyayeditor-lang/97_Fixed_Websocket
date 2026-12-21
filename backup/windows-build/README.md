@@ -1,8 +1,8 @@
-# Windows build — complete algo (v0.1.32, source 36ec25e)
+# Windows build — complete algo (v0.1.32, source a7f6243)
 
 Pre-built **Windows x86_64** binaries, cross-compiled from Linux
 (`x86_64-pc-windows-gnu`, mingw-w64) from the exact same source that is backed up
-in this repository (commit `36ec25e`). Both build steps finished with **0 errors**.
+in this repository (commit `a7f6243`). All build steps finished with **0 errors**.
 
 ## Contents
 | File | What it is |
@@ -15,43 +15,36 @@ in this repository (commit `36ec25e`). Both build steps finished with **0 errors
 | `AlgoTradingSetup.exe` | Per-user NSIS installer (no admin/UAC) — installs the desktop app |
 | `algo-desktop-windows-x86_64-portable.exe` | Single-file launcher (self-extracts server + UI) |
 | `algo-desktop-windows-x86_64.zip` | Portable folder bundle (`algo-desktop.exe` + `algo-server.exe` + DLL + `static/`) |
-| `algo-server-windows-x86_64-36ec25e.zip` | Server-only bundle (`algo-server.exe` + `static/`) |
+| `algo-server-windows-x86_64-a7f6243.zip` | Server-only bundle (`algo-server.exe` + `static/`) |
 | `static/` | The complete frontend (HTML/JS + `.gz`) that `algo-server.exe` serves |
 | `start-server.bat` | Double-click: starts the backend + opens the browser at localhost:8080 |
 | `start-desktop.bat` | Double-click: starts the native desktop window app |
 | `SHA256SUMS` | SHA-256 checksums for every file in this folder |
 
-## What changed in this build (source 3067ad9)
-- **Closed Trades + Smart P&L sync**: both now use the same last-trading-day scope
-  (the newest IST day with a closed trade, not calendar midnight). Per-day closed
-  aggregates carry trades/wins/losses/charges and update in O(1) on close or row
-  replace; the snapshot Smart P&L reads that aggregate, so the table and P&L can
-  never disagree after midnight.
-- **O(1) new-day reset**: the first close of a new trading day resets the session
-  slice without scanning the archived ledger.
-- **Frontend**: trading panes read snapshot stats directly (no separate day-stats
-  fetch) and reload the closed ledger when the scope (`closedCount` or
-  `sessionStart`) changes.
-- Fresh Windows binaries from 3067ad9 (Linux cross-build, 0 errors):
-  `algo-server.exe`, `algo-desktop.exe`, `WebView2Loader.dll`, `AlgoTradingSetup.exe`,
-  `algo-desktop-windows-x86_64.zip`, `algo-desktop-windows-x86_64-portable.exe`,
-  `algo-server-windows-x86_64-3067ad9.zip`, `algo-client.exe`,
-  `algo-client-generator.exe`, and `static/` (all `.gz` refreshed).
-- `cargo test --workspace`: all pass (0 failed).
+## What changed in this build (source a7f6243)
+- Complete Rust application source archive (server, client, client-generator,
+  desktop, core, web, dhan + static frontend): `algodhan-rust-source-a7f6243.zip`.
+- Rebuilt Windows x86_64 release binaries from this exact source:
+  `algo-server.exe`, `algo-desktop.exe`, `WebView2Loader.dll`,
+  `AlgoTradingSetup.exe`, `algo-desktop-windows-x86_64.zip`,
+  `algo-desktop-windows-x86_64-portable.exe`,
+  `algo-server-windows-x86_64-a7f6243.zip`, `algo-client.exe`,
+  `algo-client-generator.exe` (embedded `algo-client.exe` refreshed).
+- `cargo test --workspace`: 520 server tests + core/web/dhan tests pass
+  (0 failed; 3 ignored).
 
-## What changed in the previous build (source 36ec25e)
-- **Closed ledger**: `ClosedAgg::unrecord` for O(1) row replace, snapshot cache
-  invalidation on close; closed-trades stats stay pool-only (closed trades).
-- **Trade Stats tab**: new **"Get Trade Stats Data"** button; `/api/rt/stats` is
-  fetched only on button press or filter change — never on the poll loop.
-- **Entry gates**: `strict_entry_sla_on` defaults OFF (opt-in via the checkbox);
-  removed `trend_min_gap_pct` / `trend_knife_edge`, `same_underlying_positions`,
+## Carried from previous builds (source 3067ad9 / 36ec25e)
+- **Closed Trades + Smart P&L sync**: both use the same last-trading-day scope;
+  per-day closed aggregates update in O(1) on close or row replace.
+- **Closed ledger pool**: `ClosedAgg::unrecord` for O(1) row replace + snapshot
+  cache invalidation on close; Trade Stats reads closed trades only.
+- **Trade Stats tab**: "Get Trade Stats Data" button — `/api/rt/stats` fetched
+  only on button press or filter change, never on the poll loop.
+- **Entry gates**: `strict_entry_sla_on` defaults OFF (opt-in via checkbox);
+  removed `trend_min_gap_pct`/`trend_knife_edge`, `same_underlying_positions`,
   `live_reversal_block`; margin gate uses `skip_on_margin_block` only.
-- Tests: `strict_entry_sla_is_opt_in_and_margin_gate_is_independent`,
-  `strict_sla_skip_only_runs_when_the_operator_ticked_it`.
-- `cargo test --workspace`: all tests pass (0 failed); `cargo build --release
-  --target x86_64-pc-windows-gnu` for `algo-server`, `algo-desktop`,
-  `algo-client`, `algo-client-generator`: 0 errors.
+- Earlier history: NDJSON closed-trades archive, real bid/ask paper fills, hidden
+  entry guards removed, auto square-off safe defaults, bounded +green strike walk.
 
 ## How to run
 
@@ -88,4 +81,4 @@ in this repository (commit `36ec25e`). Both build steps finished with **0 errors
   `http://<this-PC-IP>:8080`.
 - These binaries are **unsigned**. Windows SmartScreen may warn on first launch;
   choose "More info → Run anyway" (only do this because you trust this source).
-- Built from the same commit as the source backup in this repository (`36ec25e`).
+- Built from the same commit as the source backup in this repository (`a7f6243`).

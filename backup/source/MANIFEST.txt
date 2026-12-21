@@ -1,43 +1,19 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : 36ec25e (feat(realtime): opt-in strict SLA, remove hidden entry guards; on-demand Trade Stats button)
+Source commit : a7f6243 (backup: Windows build + source zip for session/PnL sync fix)
 Version       : 0.1.32
-Created       : 2026-12-20
-Archive       : algodhan-rust-source-36ec25e.zip
+Created       : 2026-12-21
+Archive       : algodhan-rust-source-a7f6243.zip
 
-What this snapshot adds (on top of 8f073ab)
+What this snapshot adds (on top of 3067ad9)
 -------------------------------------------
-- Closed ledger pool (ClosedStore/ClosedAgg/NDJSON archive restored at HEAD):
-  * ClosedAgg::unrecord is the inverse of record, so a replaced row is
-    re-booked in O(1) without rescanning the whole archived ledger.
-  * After a close the snapshot cache is invalidated, so closed/closedCount
-    refresh on the next poll; full-ledger scans stay off the close path.
-  * Trade Stats is pool-only (closed trades); running/unrealized P&L stays in
-    the Smart P&L section of the trading tab.
-- Trade Stats tab (frontend):
-  * New "Get Trade Stats Data" button; /api/rt/stats is fetched only on button
-    press or filter change - never on the poll loop.
-  * Closed-trades panel keeps its 3s refresh; stats panel renders on demand.
-  * rtstats.js.gz regenerated.
-- Entry gates:
-  * strict_entry_sla_on defaults OFF (opt-in via the checkbox) and the margin
-    gate now uses skip_on_margin_block only.
-  * Removed trend_min_gap_pct / trend_knife_edge(), same_underlying_positions()
-    and live_reversal_block() plus their call sites.
-  * Tests: strict_entry_sla_is_opt_in_and_margin_gate_is_independent,
-    strict_sla_skip_only_runs_when_the_operator_ticked_it.
-- Verified: cargo check --workspace, cargo test --workspace (all pass, 0
-  failed), cargo build --release (Linux + x86_64-pc-windows-gnu for
-  algo-server, algo-desktop, algo-client, algo-client-generator: 0 errors).
-
-Carried from earlier snapshots
-------------------------------
-- perf(server): move full closed-trades ledger to NDJSON archive (aca60f7).
-- feat(paper): real-market execution fills, stale-book guard (70d4eca).
-- feat(entry): remove hidden spot-candle gate, EMA9 extension guard and option
-  intrinsic sanity check (605b618).
-- feat(entry): remove hidden one-side-per-underlying guard (f5bd60a).
-- Auto square-off safe default, paper bid/ask gating, bounded +green strike walk,
-  mallopt allocator tuning, Windows build 0.1.32 (server, desktop, NSIS
-  installer, bundles, client, client generator).
+- Fresh source archive of the complete repository at commit a7f6243.
+- Rebuilt Windows x86_64 release binaries from this exact source
+  (x86_64-pc-windows-gnu): algo-server.exe, algo-desktop.exe,
+  algo-client.exe, algo-client-generator.exe (embedded client refreshed),
+  WebView2Loader.dll, NSIS installer, portable launcher and bundles.
+- Full workspace test suite: 520 server tests + core/web/dhan tests pass
+  (0 failed; 3 ignored).
+- Backup includes complete Rust app (server, client, client-generator,
+  desktop, core, web, dhan) and static frontend.

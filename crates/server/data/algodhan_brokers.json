@@ -3,7 +3,7 @@
     "dhan": {
       "enabled": false,
       "fields": {
-        "accessToken": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJ1c2VyUmVnaW9uIjoiUjEiLCJpc3MiOiJkaGFuIiwicGFydG5lcklkIjoiIiwiZXhwIjoxNzk3MDUyMzIxLCJpYXQiOjE3OTY5NjU5MjEsInRva2VuQ29uc3VtZXJUeXBlIjoiU0VMRiIsIndlYmhvb2tVcmwiOiIiLCJkaGFuQ2xpZW50SWQiOiIxMTA5Mjk0NDUzIn0.NlF0v26l6GfEzOjvuojFMBy7QN8dEp9_v7dcLhZZysnroaMiJZlbyrx_EnKZlNoG8BIcWTYGPY4iybeG3h-yDQ",
+        "accessToken": "",
         "clientId": "1109294453"
       }
     }
