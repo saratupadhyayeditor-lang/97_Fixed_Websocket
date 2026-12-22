@@ -155,6 +155,91 @@ fn expiry_key(sid: i64, exch: &str) -> String {
     format!("{}|{}", sid, exch.to_uppercase())
 }
 
+/// Normalize a requested expiry to the `YYYY-MM-DD` key form.
+fn norm_expiry(expiry: &str) -> String {
+    expiry.trim().chars().take(10).collect()
+}
+
+/// Canonical derivative underlying for Dhan option-chain calls and expiry
+/// caching: the scrip-master resolved `(fno_security_id, fno_segment)` so the
+/// option-chain tab, the engines and the target scanner all key the same
+/// underlying's expiry ladder regardless of the cash segment passed in.
+fn canonical_underlying(sid: i64, exch: &str, name: &str) -> (i64, String) {
+    scrip::get()
+        .map(|sc| sc.resolve_underlying(name, sid, exch, ""))
+        .unwrap_or_else(|| (sid, exch.to_string()))
+}
+
+fn canonical_expiry_key(sid: i64, exch: &str, name: &str) -> String {
+    let (fno_sid, fno_seg) = canonical_underlying(sid, exch, name);
+    expiry_key(fno_sid, &fno_seg)
+}
+
+/// Same-exchange local scrip-master expiry ladder, already filtered to
+/// not-yet-expired series. `None` when the master has no ladder for this
+/// prefix/exchange (so callers know the expiry is unverifiable, not absent).
+fn local_expiry_ladder(_sid: i64, exch: &str, name: &str) -> Option<Vec<String>> {
+    let sc = scrip::get()?;
+    let prefix = scrip::fno_underlying(name);
+    if prefix.is_empty() {
+        return None;
+    }
+    let e = sc.fno_exch(exch, &prefix);
+    let today = (market::now_secs() + 19_800) / 86_400;
+    let list: Vec<String> = sc
+        .expiries_for(&prefix, e)?
+        .into_iter()
+        .filter(|x| bs::parse_ymd(x).map(|d| d >= today).unwrap_or(true))
+        .collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some(list)
+    }
+}
+
+/// Authoritative (Dhan) expiry ladder for the canonical underlying when one
+/// has been cached. The broker's own list always wins over the local master.
+fn authoritative_expiries(sid: i64, exch: &str, name: &str) -> Option<Vec<String>> {
+    let key = canonical_expiry_key(sid, exch, name);
+    let (_, list, auth) = cache_get_expiries(&key)?;
+    if auth && !list.is_empty() {
+        Some(list)
+    } else {
+        None
+    }
+}
+
+/// The single ladder every caller validates an expiry against: authoritative
+/// Dhan cache first, then the exact-exchange local scrip master.
+fn expiry_ladder(sid: i64, exch: &str, name: &str) -> Option<Vec<String>> {
+    authoritative_expiries(sid, exch, name).or_else(|| local_expiry_ladder(sid, exch, name))
+}
+
+/// True when `expiry` is listed. `None` when no ladder is loaded yet (cannot
+/// verify), `Some(false)` when the ladder is known and does not list it.
+fn expiry_is_listed(sid: i64, exch: &str, name: &str, expiry: &str) -> Option<bool> {
+    let want = norm_expiry(expiry);
+    let ladder = expiry_ladder(sid, exch, name)?;
+    Some(ladder.iter().any(|e| norm_expiry(e) == want))
+}
+
+fn expiry_not_listed_response(name: &str, expiry: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "status": "error",
+            "message": format!(
+                "Expiry {} is not listed for {} on this exchange",
+                norm_expiry(expiry),
+                name
+            ),
+            "expiry": norm_expiry(expiry),
+        })),
+    )
+        .into_response()
+}
+
 /// `(fresh, list, authoritative)`. An expired non-authoritative entry still
 /// returns its list so the dropdown never blanks while the refresh runs.
 fn cache_get_expiries(key: &str) -> Option<(bool, Vec<String>, bool)> {
@@ -601,23 +686,10 @@ pub const OPTION_CHAIN_WINDOW: usize = 10;
 /// expiry with exactly the chain the operator sees instead of the raw local
 /// master's nearest series (which can be a different, unlisted expiry).
 pub fn chain_expiries(security_id: i64, exch: &str, name: &str) -> Vec<String> {
-    let key = expiry_key(security_id, exch);
-    if let Some((true, list, auth)) = cache_get_expiries(&key) {
-        if auth && !list.is_empty() {
-            return list;
-        }
+    if let Some(list) = authoritative_expiries(security_id, exch, name) {
+        return list;
     }
-    let Some(sc) = scrip::get() else {
-        return Vec::new();
-    };
-    let prefix = scrip::fno_underlying(name);
-    let e = sc.fno_exch(exch, &prefix);
-    let today = (market::now_secs() + 19800) / 86400;
-    sc.expiries_for(&prefix, e)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|x| bs::parse_ymd(x).map(|d| d >= today).unwrap_or(true))
-        .collect()
+    local_expiry_ladder(security_id, exch, name).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -684,7 +756,7 @@ pub async fn expiries(State(st): State<DhanState>, Json(req): Json<OcReq>) -> im
     st.mark_user_activity();
     let name = underlying_name(req.security_id, &req.symbol_name);
     let (lot, tsym) = resolve_lot(&name, req.security_id, &req.exchange_segment);
-    let key = expiry_key(req.security_id, &req.exchange_segment);
+    let key = canonical_expiry_key(req.security_id, &req.exchange_segment, &name);
 
     // Fresh cache hit (authoritative Dhan list once the background fill ran,
     // otherwise the scrip ladder) is served without touching the network.
@@ -700,24 +772,17 @@ pub async fn expiries(State(st): State<DhanState>, Json(req): Json<OcReq>) -> im
     if let Some(sc) = scrip::get() {
         let prefix = scrip::fno_underlying(&name);
         let exch = sc.fno_exch(&req.exchange_segment, &prefix);
-        if let Some(list) = sc.expiries_for(&prefix, exch) {
-            let today = (market::now_secs() + 19800) / 86400;
-            let list: Vec<String> = list
-                .into_iter()
-                .filter(|e| bs::parse_ymd(e).map(|d| d >= today).unwrap_or(true))
-                .collect();
-            if !list.is_empty() {
-                cache_put_expiries(&key, list.clone(), false);
-                spawn_expiry_refresh(
-                    st.clone(),
-                    key.clone(),
-                    req.security_id,
-                    req.exchange_segment.clone(),
-                    name.clone(),
-                );
-                return Json(json!({ "status": "success", "data": list, "stale": true }))
-                    .into_response();
-            }
+        if let Some(list) = local_expiry_ladder(req.security_id, &req.exchange_segment, &name) {
+            cache_put_expiries(&key, list.clone(), false);
+            spawn_expiry_refresh(
+                st.clone(),
+                key.clone(),
+                req.security_id,
+                req.exchange_segment.clone(),
+                name.clone(),
+            );
+            return Json(json!({ "status": "success", "data": list, "stale": true }))
+                .into_response();
         }
         if matches!(exch, "MCX" | "NCDEX") && sc.has_options(&prefix, exch) == Some(false) {
             return (
@@ -761,9 +826,7 @@ pub async fn expiries(State(st): State<DhanState>, Json(req): Json<OcReq>) -> im
             .into_response();
     }
     if !cooldown_active() {
-        let (fno_sid, fno_seg) = scrip::get()
-            .map(|sc| sc.resolve_underlying(&name, req.security_id, &req.exchange_segment, ""))
-            .unwrap_or_else(|| (req.security_id, req.exchange_segment.clone()));
+        let (fno_sid, fno_seg) = canonical_underlying(req.security_id, &req.exchange_segment, &name);
         match st.fetch_option_expiries(fno_sid, &fno_seg).await {
             Ok(list) if !list.is_empty() => {
                 cache_put_expiries(&key, list.clone(), true);
@@ -863,7 +926,8 @@ pub async fn option_chain(
         )
             .into_response();
     }
-    if bs::parse_ymd(&req.expiry).is_none() {
+    let expiry = norm_expiry(&req.expiry);
+    if bs::parse_ymd(&expiry).is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "status": "error", "message": "Invalid expiry for this symbol" })),
@@ -874,8 +938,14 @@ pub async fn option_chain(
     if market::commodity_has_options(req.security_id) == Some(false) {
         return no_options_response(&name).into_response();
     }
+    // Validate the requested expiry against the same-exchange ladder (Dhan's
+    // authoritative list when cached, else the local scrip master). A wrong or
+    // foreign-exchange expiry is a clear error, never an empty chain.
+    if expiry_is_listed(req.security_id, &req.exchange_segment, &name, &expiry) == Some(false) {
+        return expiry_not_listed_response(&name, &expiry);
+    }
 
-    let key = cache_key(req.security_id, &req.exchange_segment, &req.expiry);
+    let key = cache_key(req.security_id, &req.exchange_segment, &expiry);
 
     // Fresh cache hit: serve instantly.
     if let Some((true, v)) = cache_get(&key) {
@@ -902,7 +972,7 @@ pub async fn option_chain(
             &sc,
             &prefix,
             exch,
-            &req.expiry,
+            &expiry,
             spot_in,
             option_seg(exch),
             &st.market,
@@ -913,7 +983,7 @@ pub async fn option_chain(
                 &req.exchange_segment,
                 option_seg(exch),
                 req.security_id,
-                &req.expiry,
+                &expiry,
                 spot_in,
                 lot,
             )
@@ -941,14 +1011,19 @@ pub async fn option_chain(
             .into_response();
     }
 
-    // No connected session produced a chain: return an empty response rather
-    // than any synthetic chain.
+    // The expiry is listed (or unverifiable) but no same-exchange chain could
+    // be built: report it clearly instead of an empty `partial` success.
     Json(with_cooldown(json!({
-        "status": "success",
+        "status": "error",
         "data": [],
+        "message": format!(
+            "No option chain available for {} expiry {} on this exchange",
+            name, expiry
+        ),
+        "expiry": expiry,
         "spot_price": req.spot,
         "count": 0,
-        "partial": true,
+        "partial": false,
         "instrument": instrument_json(&name, lot, &tsym),
     })))
     .into_response()
@@ -983,10 +1058,17 @@ pub async fn manual_strike_chain(
     };
     let prefix = scrip::fno_underlying(&name);
     let exch = sc.fno_exch(&req.exchange_segment, &prefix);
-    let expiries: Vec<String> = sc.expiries_for(&prefix, exch).unwrap_or_default();
+    let expiries: Vec<String> = expiry_ladder(req.security_id, &req.exchange_segment, &name)
+        .unwrap_or_default();
     // Honour an explicit, still-listed expiry; otherwise take the nearest one.
-    let expiry = if !req.expiry.trim().is_empty() && expiries.iter().any(|e| e == req.expiry.trim()) {
-        req.expiry.trim().to_string()
+    // An expiry that is not listed on the same exchange is a clear error, not a
+    // silent fallback to a different series.
+    let expiry = if !req.expiry.trim().is_empty() {
+        let want = norm_expiry(&req.expiry);
+        if !expiries.is_empty() && !expiries.iter().any(|e| norm_expiry(e) == want) {
+            return expiry_not_listed_response(&name, &want);
+        }
+        want
     } else {
         expiries.first().cloned().unwrap_or_default()
     };
@@ -1069,22 +1151,16 @@ pub async fn option_chain_all(
         let exch = sc.fno_exch(&req.exchange_segment, &prefix).to_string();
         (sc, prefix, exch)
     });
-    let expiries = match scrip_ctx.as_ref().and_then(|(sc, prefix, exch)| {
-        sc.expiries_for(prefix, exch)
-    }) {
-        Some(list) if !list.is_empty() => {
-            let today = (market::now_secs() + 19800) / 86400;
-            list.into_iter()
-                .filter(|e| bs::parse_ymd(e).map(|d| d >= today).unwrap_or(true))
-                .collect::<Vec<String>>()
+    let expiries = match expiry_ladder(req.security_id, &req.exchange_segment, &name) {
+        Some(list) if !list.is_empty() => list,
+        _ => {
+            let (fno_sid, fno_seg) =
+                canonical_underlying(req.security_id, &req.exchange_segment, &name);
+            match st.fetch_option_expiries(fno_sid, &fno_seg).await {
+                Ok(list) if !list.is_empty() => list,
+                _ => Vec::new(),
+            }
         }
-        _ => match st
-            .fetch_option_expiries(req.security_id, &req.exchange_segment)
-            .await
-        {
-            Ok(list) if !list.is_empty() => list,
-            _ => Vec::new(),
-        },
     };
     let mut chains: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
@@ -1180,22 +1256,23 @@ pub async fn auto_strikes(
     let mode = mode_owned.as_str();
     let count = req.count.max(1) as usize;
 
-    let expiry = match st
-        .fetch_option_expiries(req.security_id, &req.exchange_segment)
-        .await
-    {
-        Ok(list) if !list.is_empty() => list[0].clone(),
-        _ => {
-            return Json(json!({
-                "status": "error",
-                "message": "no expiries available (not connected to Dhan)",
-                "data": [],
-            }));
-        }
+    let (fno_sid, fno_seg) = canonical_underlying(req.security_id, &req.exchange_segment, &name);
+    let expiry = match expiry_ladder(req.security_id, &req.exchange_segment, &name) {
+        Some(list) if !list.is_empty() => list[0].clone(),
+        _ => match st.fetch_option_expiries(fno_sid, &fno_seg).await {
+            Ok(list) if !list.is_empty() => list[0].clone(),
+            _ => {
+                return Json(json!({
+                    "status": "error",
+                    "message": "no expiries available (not connected to Dhan)",
+                    "data": [],
+                }));
+            }
+        },
     };
 
     let (rows, spot) = match st
-        .fetch_option_chain(req.security_id, &req.exchange_segment, &expiry)
+        .fetch_option_chain(fno_sid, &fno_seg, &expiry)
         .await
     {
         Ok(data) => {
@@ -1354,18 +1431,23 @@ pub async fn option_security(
     // Fallback: look the contract up in Dhan's option chain when a session is
     // connected; otherwise use the deterministic synthetic id.
     if req.security_id != 0 {
-        let expiries = st
-            .fetch_option_expiries(req.security_id, &req.exchange_segment)
-            .await
-            .unwrap_or_default();
-        let expiry = expiries
-            .iter()
-            .find(|e| e.as_str() == req.expiry.as_str())
-            .cloned()
-            .or_else(|| expiries.first().cloned())
-            .unwrap_or_else(|| req.expiry.clone());
+        let name = underlying_name(req.security_id, &req.symbol_name);
+        let want = norm_expiry(&req.expiry);
+        let (fno_sid, fno_seg) = canonical_underlying(req.security_id, &req.exchange_segment, &name);
+        let expiries = match expiry_ladder(req.security_id, &req.exchange_segment, &name) {
+            Some(list) if !list.is_empty() => list,
+            _ => st
+                .fetch_option_expiries(fno_sid, &fno_seg)
+                .await
+                .unwrap_or_default(),
+        };
+        // The requested expiry must be listed on the same exchange; a missing
+        // expiry is a clear error, never a silent nearest-series substitution.
+        if !expiries.is_empty() && !expiries.iter().any(|e| norm_expiry(e) == want) {
+            return expiry_not_listed_response(&name, &want);
+        }
         if let Ok(data) = st
-            .fetch_option_chain(req.security_id, &req.exchange_segment, &expiry)
+            .fetch_option_chain(fno_sid, &fno_seg, &want)
             .await
         {
             let rows = dhan_rows(&data, market::now_secs());

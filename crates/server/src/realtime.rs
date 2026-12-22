@@ -427,7 +427,10 @@ pub struct Settings {
     pub ai_sl: bool,
     pub ai_trail_tp: bool,
     pub ai_tp_pct: bool,
+    /// Manual Overall Stop-Loss switch. When ON, a trade's stop is a fixed %
+    /// off its entry (`manual_sl_pct`), evaluated on the GROSS running P&L.
     pub manual_sl: bool,
+    /// Manual Overall Stop-Loss percent off entry.
     pub manual_sl_pct: f64,
     pub manual_trail_sl: bool,
     pub manual_trail_sl_pct: f64,
@@ -435,35 +438,25 @@ pub struct Settings {
     /// the best price. Applied broker-side on real orders, simulated in paper.
     pub manual_point_trail_sl: bool,
     pub manual_point_trail_sl_points: f64,
-    /// Net Take-Profit switch. When ON, a trade arms the moment its NET profit
-    /// peak crosses `net_tp_min` rupees, then books the position once the net
-    /// profit gives back `net_tp_giveback_pct` percent of that peak.
+    /// Net Take-Profit switch. When ON, a trade exits the moment its GROSS
+    /// running P&L (pre-charges) reaches `net_tp_min` rupees; charges are
+    /// deducted after the exit. Give-back % is ignored (hard target).
     pub net_tp_on: bool,
-    /// Net-TP activation floor (rupees). The give-back exit only arms after the
-    /// net-profit peak has reached this many rupees. `0` disables the exit.
+    /// Net-TP hard target in rupees (gross running P&L). `0` disables it.
     pub net_tp_min: f64,
-    /// Percent of the net-profit peak to give back before booking. `0` (or a
-    /// blank field) means the automatic 25% default.
+    /// Legacy give-back percentage. Accepted for compatibility but ignored:
+    /// Net TP is a hard target now.
     pub net_tp_giveback_pct: f64,
-    /// Charge-based Net-TP (per trade). When ON, every executed trade gets its
-    /// own Net-TP activation floor = `net_tp_charges_mult` x that trade's OWN
-    /// round-trip charges (entry + exit, computed at entry for its qty). It does
-    /// NOT override an enabled global `net_tp_min`: whichever enabled floor is
-    /// lower arms the trade first. The rest of Net TP (arm at the floor, then
-    /// give back `net_tp_giveback_pct` of the peak, on LIVE net profit) is
-    /// unchanged. OFF keeps the normal Net TP exactly as it is today.
+    /// Charge-based Net-TP (per trade). When ON, every executed trade gets a
+    /// hard target = `net_tp_charges_mult` x that trade's OWN estimated
+    /// round-trip charges (frozen at entry for its qty/symbol). Whichever
+    /// enabled target (global / per-trade) is lower fires first.
     pub net_tp_charges_on: bool,
-    /// Multiplier used by `net_tp_charges_on`. `0` (or a blank field) means the
-    /// automatic 5x default. Target = multiplier x the trade's round-trip
-    /// charges; the charges are NOT added again on top.
+    /// Multiplier for `net_tp_charges_on`. `0` = automatic 5x default.
     pub net_tp_charges_mult: f64,
-    /// "Net TP from SL": when ON, every executed trade's Net-TP activation floor
-    /// is auto-set from its OWN stop distance x Target RR (rupees), so the net
-    /// target scales with the risk of that trade. When an RR target is not
-    /// available it falls back to the stop distance itself (1:1). It arms this
-    /// per-trade target on its own, independent of `net_tp_on`, but it never
-    /// overrides an enabled global `net_tp_min`: whichever enabled floor is
-    /// lower arms first. OFF leaves the normal Net TP exactly as it is today.
+    /// "Net TP from SL": when ON, every executed trade gets a hard target =
+    /// its own stop distance x Target RR (rupees), frozen at entry. Falls back
+    /// to 1:1 when RR is blank/0. Whichever enabled target is lower fires first.
     pub net_tp_from_sl: bool,
     /// Target Lab auto-exit: when ON, a new entry attaches the cached research
     /// target for its underlying (index / commodity) and the position is cut as
@@ -487,6 +480,7 @@ pub struct Settings {
     /// operator sets a single % and the per-strike point jump follows. Forced
     /// OFF on Paper Trade 3.
     pub trail_points_from_pct: bool,
+    /// "Set TP by Risk:Reward": fixed take-profit at SL distance x `rr_value`.
     pub rr_enabled: bool,
     pub rr_value: f64,
     pub trade_limit: bool,
@@ -1151,6 +1145,15 @@ pub struct Settings {
     /// Per-instrument loss cooldown length (seconds), counted from the losing
     /// close. Default 300.
     pub instrument_loss_cooldown_secs: f64,
+    /// "Per-strike SL cooldown": after a STOP-LOSS / TRAIL stop exit on a
+    /// contract, block new engine entries on THAT strike (security id) for
+    /// `strike_sl_cooldown_secs`. Covers the micro-premium tick-grid mismatch
+    /// where the same cheap strike is re-entered and stopped on the next tick
+    /// over and over. Default ON.
+    pub strike_sl_cooldown_on: bool,
+    /// Per-strike SL cooldown length (seconds), counted from the stop exit.
+    /// `0` = no wait. Default 300.
+    pub strike_sl_cooldown_secs: f64,
     pub brain_mode: String,
     pub brain_threshold: i64,
     /// Option side for index/underlying strategies: `both` | `CE` | `PE`.
@@ -1508,6 +1511,8 @@ impl Default for Settings {
             entry_cooldown_secs: 60.0,
             instrument_loss_cooldown_on: false,
             instrument_loss_cooldown_secs: 300.0,
+            strike_sl_cooldown_on: true,
+            strike_sl_cooldown_secs: 300.0,
             brain_mode: "off".into(),
             brain_threshold: 65,
             option_side: "both".into(),
@@ -2304,14 +2309,13 @@ fn compute_charges_for_trade(
     })
 }
 
-/// Charge-based Net-TP target for a freshly executed trade: `mult` times the
-/// trade's OWN round-trip charges (entry+exit, estimated at `entry` for `qty`).
-/// Returns `(target, charges, mult)` when the feature is ON and the charges
-/// resolve, or `None` (feature off / no charges) so the caller leaves the trade
-/// on the normal Net TP. `mult <= 0` means the automatic 5x default. The
-/// charges are NOT added on top of the target - target IS mult x charges. The
-/// floor only sets the rupee arm level; the exit is still judged on the LIVE
-/// running net profit exactly like the normal Net TP.
+/// Charge-based Net-TP hard target for a freshly executed trade: `mult` times
+/// the trade's OWN read-only estimated round-trip charges (entry+exit at
+/// `entry` for `qty`). Returns `(target, charges, mult)` when the feature is ON
+/// and the charges resolve, or `None` (feature off / no charges). `mult <= 0`
+/// means the automatic 5x default. The charges are NOT added on top of the
+/// target - target IS mult x charges. The target is in rupees of GROSS running
+/// P&L; it is frozen at entry and fires the moment gross P&L reaches it.
 fn net_tp_charges_target(
     settings: &Settings,
     entry: f64,
@@ -2335,62 +2339,41 @@ fn net_tp_charges_target(
     Some((round2(mult * total), round2(total), mult))
 }
 
-/// Effective Net-TP arm/floor. Each ENABLED floor is an independent arming
-/// candidate: the earliest (lowest) one arms the trade and sets its guaranteed
-/// minimum exit floor. A per-trade target (Charge-based / From-SL) must not
-/// swallow the operator's global Net TP floor (`net_tp_min`), and the global
-/// switch being off must not disable a per-trade target. Returns
-/// `(armed, floor)`; `(false, 0.0)` means Net TP is off.
+/// Effective Net-TP hard target (rupees of gross running P&L). Each ENABLED
+/// target is an independent candidate: the earliest (lowest) one fires first.
+/// A per-trade target (Charge-based / From-SL) does not swallow an enabled
+/// global target (`net_tp_min`), and the global switch being off does not
+/// disable a per-trade target. Returns `(armed, target)`; `(false, 0.0)` means
+/// Net TP is off.
 pub(crate) fn resolve_net_tp_floor(
     per_trade_on: bool,
     per_trade_target: f64,
     global_on: bool,
     global_min: f64,
 ) -> (bool, f64) {
-    let mut floor = f64::INFINITY;
+    let mut target = f64::INFINITY;
     if per_trade_on && per_trade_target > 0.0 {
-        floor = floor.min(per_trade_target);
+        target = target.min(per_trade_target);
     }
     if global_on && global_min > 0.0 {
-        floor = floor.min(global_min);
+        target = target.min(global_min);
     }
-    if floor.is_finite() {
-        (true, floor)
+    if target.is_finite() {
+        (true, target)
     } else {
         (false, 0.0)
     }
 }
 
-/// Net Take-Profit give-back exit. The trade arms once its NET-profit peak has
-/// reached `floor` rupees, then books the moment the live net profit gives back
-/// `giveback_pct` percent of that peak (e.g. floor 500, peak 600, 20% -> exit at
-/// 480). A non-positive or out-of-range percent falls back to the 25% default.
-fn net_tp_giveback_hit(net_now: f64, net_peak: f64, floor: f64, giveback_pct: f64) -> bool {
-    if floor <= 0.0 || net_peak < floor {
-        return false;
-    }
-    let pct = if giveback_pct > 0.0 && giveback_pct < 100.0 {
-        giveback_pct
-    } else {
-        25.0
-    };
-    // The give-back level is a trailing line BELOW the peak, but it must never
-    // fall under the operator's activation floor: once the net peak reached the
-    // rupee floor the trade is "armed", and from then on Net TP locks AT LEAST
-    // that floor. Floored this way a peak barely above the floor exits at the
-    // floor (not 25% below it), which is the whole point of the minimum. Only a
-    // peak well above the floor trails at peak*(1-pct). Without this a min of
-    // ₹70 armed at ₹70 then booked ~₹48 on the 25% give-back - the "Net TP fired
-    // below my target" bug.
-    let give = net_peak * (1.0 - pct / 100.0);
-    let target = give.max(floor);
-    net_now <= target
+/// Hard Net-TP hit: the GROSS running P&L (rupees, pre-charges - the number the
+/// executed-trade row shows) has touched the frozen rupee target. There is no
+/// give-back: the trade books the moment the target is reached; actual charges
+/// are deducted after the exit fills.
+pub(crate) fn net_tp_target_hit(gross_now: f64, target: f64) -> bool {
+    target > 0.0 && gross_now >= target
 }
 
-/// True when `reason` names an ENGINE-TRIGGERED level (stop / trail / target /
-/// net-TP give-back). Kept as a classifier for the closed ledger / logs; the
-/// paper exit now fills against the live best bid (short: best ask) at the
-/// moment the close executes, never at a stale trigger price.
+/// True when `reason` names an ENGINE-TRIGGERED level (stop / trail / target).
 fn exit_price_is_trigger_level(reason: &str) -> bool {
     matches!(
         reason,
@@ -2405,15 +2388,70 @@ fn exit_price_is_trigger_level(reason: &str) -> bool {
     )
 }
 
-/// Percentage Trail SL give-back (net-profit based, like Net TP but with no
-/// rupee floor): arms the moment the trade is in net profit, then books once the
-/// live net gives back `pct` percent of its peak. Never acts in a loss because
-/// the peak must be positive first.
-fn trail_sl_giveback_hit(net_now: f64, net_peak: f64, pct: f64) -> bool {
-    if net_peak <= 0.0 || pct <= 0.0 || pct >= 100.0 {
+/// True when `reason` names a STOP-LOSS / TRAIL stop exit. Used to arm the
+/// per-strike SL cooldown: a stopped strike is benched for the operator-set
+/// window so the next scan cannot immediately re-enter the same contract and
+/// take the same tick-grid loss again.
+fn is_sl_exit_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "STOP_LOSS" | "TRAIL_SL" | "TRAIL_SL_PCT" | "TRAIL_SL_PTS" | "TRAIL_SL_BOTH" | "SL_LEG_FILLED"
+    )
+}
+
+/// Entry-grid reject reason for ONE contract at its live touch. Returns `Some`
+/// when the percentage stop loss cannot be honoured on this venue tick grid or
+/// the live spread eats the stop:
+///   * `sl_pct * premium / 100 < tick`  - the SL distance is smaller than one
+///     tick, so the stop sits off-grid and a single tick jump realises a much
+///     larger loss than configured;
+///   * `spread / premium * 100 > sl_pct` - the entry->exit spread alone is wider
+///     than the whole stop, so even a flat premium books a full stop loss.
+/// `None` when the contract is tradable on this grid (or `sl_pct <= 0`, i.e.
+/// no percentage stop configured).
+fn entry_grid_reject(
+    is_buy: bool,
+    bid: f64,
+    ask: f64,
+    tick: f64,
+    sl_pct: f64,
+) -> Option<String> {
+    if !(sl_pct > 0.0) || !(tick > 0.0) || !(bid > 0.0 && ask > 0.0 && ask >= bid) {
+        return None;
+    }
+    // The entry lifts the ASK (buy) / hits the BID (sell); the percentage stop
+    // is measured off that fill premium.
+    let premium = if is_buy { ask } else { bid };
+    if !(premium > 0.0) {
+        return None;
+    }
+    let sl_points = premium * sl_pct / 100.0;
+    if sl_points + 1e-9 < tick {
+        return Some(format!(
+            "SL {:.2}% of premium {:.2} = {:.4} pts < tick {:.4} (grid mismatch)",
+            sl_pct, premium, sl_points, tick
+        ));
+    }
+    let spread = ask - bid;
+    let spread_pct = spread / premium * 100.0;
+    if spread_pct > sl_pct + 1e-9 {
+        return Some(format!(
+            "spread {:.4} ({:.2}% of premium {:.2}) > SL {:.2}%",
+            spread, spread_pct, premium, sl_pct
+        ));
+    }
+    None
+}
+
+/// Percentage Trail SL give-back (gross-profit based): arms the moment the
+/// trade is in gross profit, then books once the live gross gives back `pct`
+/// percent of its peak. Never acts in a loss because the peak must be positive
+/// first.
+fn trail_sl_giveback_hit(gross_now: f64, gross_peak: f64, pct: f64) -> bool {
+    if gross_peak <= 0.0 || pct <= 0.0 || pct >= 100.0 {
         return false;
     }
-    net_now <= net_peak * (1.0 - pct / 100.0)
+    gross_now <= gross_peak * (1.0 - pct / 100.0)
 }
 
 /// Deterministic-per-seed PRNG (xorshift64*) for simulated paper outcomes, so a
@@ -2433,8 +2471,12 @@ fn paper_seed(extra: i64) -> u64 {
 
 /// Maximum age of a two-sided quote (bid AND ask) that execution is willing to
 /// price off. Mirrors `EXIT_FEED_STALE_MS`: beyond this the book is treated as
-/// missing and NO entry / exit / mark is allowed to use it.
-const BOOK_FRESH_MS: i64 = 15_000;
+/// missing and NO entry / exit / mark is allowed to use it. Sized just above
+/// one shared Dhan data-gate cycle (`DATA_GATE_MS` = 2.2s): a leg that relies
+/// on REST refreshes is allowed to miss one cycle before it is refused, while a
+/// frozen touch is still rejected within seconds instead of marking/filling on
+/// a 15s-old price.
+const BOOK_FRESH_MS: i64 = 5_000;
 
 /// Applied adverse slippage on top of the touch price: a BUY pays up, a SELL
 /// receives down, by `bps` basis points of the touch. Used by paper execution
@@ -2452,7 +2494,7 @@ fn slipped_price(touch: f64, is_buy: bool, bps: f64) -> f64 {
 /// ASK, a SELL hits the best BID, then adverse slippage is applied and the
 /// price is snapped to the venue tick. `None` when the book is missing/stale
 /// or garbage, so callers can refuse to fill instead of inventing a price.
-fn book_fill(
+fn execute_at_book(
     bid: f64,
     ask: f64,
     is_buy: bool,
@@ -3653,6 +3695,9 @@ pub struct RealtimeState {
     /// which new entries on that instrument (all strikes) are refused after a
     /// losing close.
     instrument_cooldown_until: Arc<Mutex<HashMap<String, i64>>>,
+    /// "Per-strike SL cooldown": security id -> epoch ms until which new engine
+    /// entries on that exact contract are refused after a stop-loss exit.
+    strike_sl_cooldown_until: Arc<Mutex<HashMap<i64, i64>>>,
     /// Reversal detector cache: `security:timeframe` -> `(last_candle_time,
     /// read)`. The structure read only uses CLOSED bars, so it is reused until a
     /// new bar closes instead of re-walking the same series for every scan.
@@ -5271,6 +5316,7 @@ impl RealtimeState {
             entry_latch_off_since: Arc::new(Mutex::new(HashMap::new())),
             entry_cooldown_until: Arc::new(Mutex::new(HashMap::new())),
             instrument_cooldown_until: Arc::new(Mutex::new(HashMap::new())),
+            strike_sl_cooldown_until: Arc::new(Mutex::new(HashMap::new())),
             reversal_cache: Arc::new(Mutex::new(HashMap::new())),
             reversal_side_memory: Arc::new(Mutex::new(HashMap::new())),
             atr_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -5973,14 +6019,16 @@ impl RealtimeState {
         if let Ok(q) = self.dhan.market.quotes.lock() {
             if let Some(v) = q.get(&key) {
                 let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
-                // Use the PUBLISHED change / change_pct exactly as the option
-                // chain shows them. Never substitute the tick-to-tick direction
-                // when change is 0: that made the executed-trade row show a
-                // minus sign on a strike the chain shows as plus (or "--"),
-                // because the last tick happened to print down.
-                let chg = f("change");
-                let pct = f("change_pct");
-                return (round2(chg), round2(pct));
+                // change is always `ltp - authoritative close`; derive it here
+                // from the record's ltp/close so a stale stored field can never
+                // disagree with the option chain.
+                let ltp = f("ltp");
+                let close = f("close");
+                if ltp > 0.0 && close > 0.0 {
+                    let chg = ltp - close;
+                    return (round2(chg), round2(chg / close * 100.0));
+                }
+                return (0.0, 0.0);
             }
         }
         (0.0, 0.0)
@@ -6715,6 +6763,44 @@ impl RealtimeState {
                 m.clear();
             }
             let e = m.entry(key).or_insert(until);
+            if *e < until {
+                *e = until;
+            }
+        }
+        until
+    }
+
+    /// "Per-strike SL cooldown": seconds still left on this contract's block
+    /// (0 = free). Keyed by the security id, so it applies to the exact strike
+    /// that was stopped, not its siblings or the underlying.
+    fn strike_sl_cooldown_remaining_secs(&self, sec_id: i64) -> f64 {
+        if sec_id <= 0 {
+            return 0.0;
+        }
+        let now = now_ms();
+        self.strike_sl_cooldown_until
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&sec_id).copied())
+            .map(|until| ((until - now) as f64 / 1000.0).max(0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Arm/extend the per-strike SL cooldown for one contract and return the
+    /// epoch ms until which it stays blocked. A later stop on the same strike
+    /// only extends the window (never shortens it).
+    fn arm_strike_sl_cooldown(&self, sec_id: i64, secs: f64) -> i64 {
+        let until = now_ms() + (secs.max(0.0) * 1000.0) as i64;
+        if sec_id <= 0 || secs <= 0.0 {
+            return until;
+        }
+        if let Ok(mut m) = self.strike_sl_cooldown_until.lock() {
+            let now = now_ms();
+            m.retain(|_, v| *v > now);
+            if m.len() > 5000 {
+                m.clear();
+            }
+            let e = m.entry(sec_id).or_insert(until);
             if *e < until {
                 *e = until;
             }
@@ -7574,7 +7660,11 @@ impl RealtimeState {
                     let dhan = self.dhan.clone();
                     let legs = open.clone();
                     tokio::spawn(async move {
-                        if let Some(real) = dhan.fetch_rest_quotes(&legs).await {
+                        // Require a live two-sided book: a depthless REST row
+                        // must never overwrite the cache's fresh touch (and must
+                        // drop any fossil carried-forward book), so the mark is
+                        // always priced off real executable depth.
+                        if let Some(real) = dhan.fetch_rest_quotes_ex(&legs, true).await {
                             for (k, v) in real {
                                 dhan.market.set_quote(k, v);
                             }
@@ -13056,6 +13146,39 @@ impl RealtimeState {
                 );
                 continue;
             }
+            // "Per-strike SL cooldown": do not let the scan queue an entry on a
+            // contract that was just stopped; the edge stays unconsumed so the
+            // signal can re-fire on the same strike once the cooldown expires.
+            if settings.strike_sl_cooldown_on {
+                let leg_sid = passing_strikes
+                    .first()
+                    .map(|l| l.security_id)
+                    .unwrap_or(strat.security_id);
+                let left = self.strike_sl_cooldown_remaining_secs(leg_sid);
+                if left > 0.0 {
+                    self.note_blocker(
+                        "info",
+                        "strike-sl-cooldown",
+                        &strat.name,
+                        &format!(
+                            "{} - per-strike SL cooldown active ({:.0}s left) on the stopped contract",
+                            strat.name,
+                            left.ceil()
+                        ),
+                    );
+                    self.log_throttled(
+                        &format!("strike-sl-cd-scan-{}", leg_sid),
+                        10_000,
+                        "info",
+                        &format!(
+                            "skip entry {} (per-strike SL cooldown active, {:.0}s left)",
+                            strat.name,
+                            left.ceil()
+                        ),
+                    );
+                    continue;
+                }
+            }
             // Consume this bar's fresh signal the moment an entry is allowed, so a
             // still-true gate cannot stack a second position inside the same bar and
             // any later failure (no premium / duplicate / margin / trade-limit / fill)
@@ -13625,9 +13748,10 @@ impl RealtimeState {
     /// An open position whose last live LTP is older than this is treated as a
     /// dead/stale exit feed: the engine can no longer trust its own SL/target
     /// numbers, so it alerts instead of cutting silently on an unknown price.
-    /// Sized so a genuinely dead websocket is caught within seconds while an
-    /// illiquid commodity/option strike's normal no-trade gap does not flap.
-    const EXIT_FEED_STALE_MS: i64 = 15_000;
+    /// Sized to cover two shared data-gate cycles (~4.4s) so a REST-refreshed
+    /// leg does not flap stale between refreshes, while a genuinely frozen
+    /// premium is still caught within seconds instead of after 15s.
+    const EXIT_FEED_STALE_MS: i64 = 6_000;
 
     /// Batch-refresh the mark for every open position leg from REST, throttled
     /// and coalesced. The websocket is primary, but Dhan does not reliably
@@ -13789,7 +13913,6 @@ impl RealtimeState {
                 target_min_confidence,
                 net_tp_on,
                 net_tp_min,
-                net_tp_giveback_pct,
                 net_tp_charges_on,
                 net_tp_from_sl,
                 slip_bps,
@@ -13822,25 +13945,11 @@ impl RealtimeState {
                 if pos_sec > 0 && !pos_exch.is_empty() {
                     self.dhan.watch_options_now(&[(pos_sec, pos_exch)]);
                 }
-                let pos_is_buy = js(p, "side") == "BUY";
-                let pos_mark = if self.paper {
-                    // Paper marks/triggers on the live exit-side touch (best BID
-                    // for a long, best ASK for a short). `None` when the book is
-                    // missing/stale - handled by the guard below (no trigger on a
-                    // stale quote).
-                    self.paper_mark(
-                        ji(p, "securityId"),
-                        &js(p, "exchangeSegment"),
-                        pos_is_buy,
-                    )
-                    .unwrap_or(0.0)
-                } else {
-                    self.mark_price(
-                        ji(p, "securityId"),
-                        &js(p, "exchangeSegment"),
-                        pos_is_buy,
-                    )
-                };
+                // One canonical mark for both the exit trigger and the
+                // displayed row: paper uses the fresh exit-side touch, live the
+                // traded LTP. `None` (stale/missing book) becomes 0 here and the
+                // feed-health guard below holds the exit.
+                let pos_mark = self.position_mark(p).map(|(m, _)| m).unwrap_or(0.0);
                 (
                     js(p, "side"),
                     jf(p, "fillPrice").max(jf(p, "entry")),
@@ -13867,7 +13976,6 @@ impl RealtimeState {
                     d.settings.target_min_confidence,
                     d.settings.net_tp_on,
                     d.settings.net_tp_min,
-                    d.settings.net_tp_giveback_pct,
                     d.settings.net_tp_charges_on,
                     d.settings.net_tp_from_sl,
                     d.settings.paper_slippage_bps,
@@ -14311,99 +14419,73 @@ impl RealtimeState {
             } else {
                 entry - peak_profit.max(0.0)
             };
-            // Net Take-Profit: the same peak idea, but on the NET rupee P&L
-            // (Dhan charges + expected exit slippage already deducted) instead
-            // of the per-unit price move. It only arms once the net peak crosses
-            // the operator's rupee floor; after that it gives back a fixed
-            // percentage of that peak (25% by default) before exiting.
+            // Every exit rule below (SL / Trail SL / Net TP variants / fixed TP)
+            // evaluates against the trade's DISPLAYED running P&L: the GROSS
+            // rupee P&L (pre-charges) of the executed-trade row. Charges are
+            // only deducted once the exit actually fills and is booked in the
+            // closed ledger. `netPeak` therefore persists the peak of that same
+            // gross running P&L.
             let paper = self.paper;
             let paper_tick = crate::scrip::tick_size_for(security_id);
-            let net_at = |px: f64| -> f64 {
+            let exit_px_at = |px: f64| -> f64 {
                 // Paper's `px` is already the exit-side touch (best bid for a
                 // long / best ask for a short). A real exit leaves with adverse
                 // slippage from that touch, tick-snapped. Live keeps its
                 // broker-actual fill (no paper-only estimate).
-                let exit_px = if paper {
+                if paper {
                     round_to_tick_size(slipped_price(px, !is_buy, slip_bps), paper_tick)
                 } else {
                     px
-                };
-                let gross = if is_buy {
+                }
+            };
+            let gross_at = |px: f64| -> f64 {
+                let exit_px = exit_px_at(px);
+                if is_buy {
                     (exit_px - entry) * qty
                 } else {
                     (entry - exit_px) * qty
-                };
-                if net_deduct_charges {
-                    compute_charges_for_trade(
-                        entry,
-                        exit_px,
-                        qty,
-                        &side,
-                        &instrument,
-                        &trading_symbol,
-                        gross,
-                    )
-                    .map(|c| c.net)
-                    .unwrap_or(gross)
-                } else {
-                    gross
                 }
             };
-            let net_now = net_at(ltp);
-            let net_best = net_at(best);
-            if net_best > net_peak {
-                net_peak = net_best;
+            let gross_now = gross_at(ltp);
+            let gross_best = gross_at(best);
+            if gross_best > net_peak {
+                net_peak = gross_best;
             }
-            // Risk-coherence safeguard: once a trade has been meaningfully in
-            // profit (its net peak reached the operator's rupee arm floor), ratchet
-            // the hard stop to at least breakeven. Without this a green trade
-            // could give the whole move back and hand back a full-size stop (the
-            // book's -10% SL vs a small net-TP win is what inverted its risk:
-            // reward). It never widens the stop and only fires after real profit,
-            // so it cannot turn a winner into a loser.
-            // Built-in per-trade floors (Charge-based / From-SL) arm even when
-            // the global switch is off, BUT they never swallow an enabled global
-            // Net TP floor: whichever enabled floor is lower arms first.
+            // Display-only net figure (kept for the position JSON); the exits
+            // below never use it.
+            let net_now = if net_deduct_charges {
+                let exit_px = exit_px_at(ltp);
+                compute_charges_for_trade(
+                    entry,
+                    exit_px,
+                    qty,
+                    &side,
+                    &instrument,
+                    &trading_symbol,
+                    gross_now,
+                )
+                .map(|c| c.net)
+                .unwrap_or(gross_now)
+            } else {
+                gross_now
+            };
+            // Percentage Trail SL give-back: arms once the trade is in gross
+            // profit, then books when the live gross gives back the stored % of
+            // its peak.
+            let hit_trail_sl = trail_switch_on
+                && trail_sl_giveback_hit(gross_now, net_peak, trail);
+            // Net Take-Profit (hard target): every enabled Net-TP target
+            // (global `net_tp_min`, per-trade charge-based, from-SL) is a rupee
+            // target on GROSS running P&L; the lowest enabled target fires
+            // first and the trade exits the moment gross P&L touches it. There
+            // is no give-back; charges are deducted after the exit fills.
             let (net_tp_armed, net_tp_floor) = resolve_net_tp_floor(
                 (net_tp_charges_on || net_tp_from_sl) && net_tp_target > 0.0,
                 net_tp_target,
                 net_tp_on,
                 net_tp_min,
             );
-            if net_tp_armed && !breakeven_done && net_tp_floor > 0.0 && net_peak >= net_tp_floor {
-                let better = if is_buy {
-                    entry > effective_floor
-                } else {
-                    effective_floor <= 0.0 || entry < effective_floor
-                };
-                if better {
-                    breakeven_sl = entry;
-                    effective_floor = entry;
-                }
-                if let Some(mut d) = self.doc() {
-                    if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
-                        if better {
-                            // Ratchet the EFFECTIVE stop only. The immutable
-                            // entry-time `overallSl` MUST survive intact so the
-                            // original risk and the ledger's stop audit stay
-                            // truthful.
-                            p["breakevenSl"] = json!(round2(entry));
-                            p["sl"] = json!(round2(entry));
-                        }
-                        p["breakevenDone"] = json!(true);
-                    }
-                }
-            }
-            // Net Take-Profit give-back: armed once the net peak has crossed the
-            // rupee floor, exits when the live net gives back the set percentage
-            // of that peak (floor 500, peak 600, 20% -> exit at 480).
-            let hit_net_tp = net_tp_armed
-                && net_tp_giveback_hit(net_now, net_peak, net_tp_floor, net_tp_giveback_pct);
-            // Percentage Trail SL give-back (net-profit based, like Net TP but
-            // with no rupee floor): arms once the trade is in net profit, then
-            // books when the net gives back the stored % of its peak.
-            let hit_trail_sl = trail_switch_on
-                && trail_sl_giveback_hit(net_now, net_peak, trail);
+            let hit_net_tp = net_tp_armed && net_tp_target_hit(gross_now, net_tp_floor);
             // Trail SL is profit-armed, never entry-armed, and comes in two
             // flavours that BOTH run app-side:
             //   * percent -> a % of the RUNNING live profit.
@@ -15207,20 +15289,47 @@ impl RealtimeState {
         self.ltp_of(sec_id, exch)
     }
 
+    /// The single canonical mark for an open position: `(mark_ltp, gross_pnl)`.
+    /// Paper marks at the fresh exit-side touch (best BID for a long, best ASK
+    /// for a short) and returns `None` when no fresh two-sided book exists - a
+    /// missing book is never priced off a stale LTP. Live marks at the traded
+    /// LTP. Snapshot rows, stats and the exit engine all read this one function.
+    fn position_mark(&self, p: &Value) -> Option<(f64, f64)> {
+        let sid = ji(p, "securityId");
+        let exch = js(p, "exchangeSegment");
+        let qty = ji(p, "qty") as f64;
+        if sid <= 0 || qty <= 0.0 {
+            return None;
+        }
+        let entry = jf(p, "fillPrice").max(jf(p, "entry"));
+        let is_buy = js(p, "side") == "BUY";
+        let mark = if self.paper {
+            self.paper_mark(sid, &exch, is_buy)?
+        } else {
+            let ltp = self.ltp_of(sid, &exch);
+            if ltp > 0.0 { ltp } else { return None; }
+        };
+        let gross = if is_buy {
+            (mark - entry) * qty
+        } else {
+            (entry - mark) * qty
+        };
+        Some((mark, gross))
+    }
+
     fn position_ltp(&self, id: &str) -> f64 {
-        let (sid, exch, is_buy) = self
+        let pos = self
             .doc()
-            .and_then(|d| {
-                d.positions.iter().find(|p| js(p, "id") == id).map(|p| {
-                    (
-                        ji(p, "securityId"),
-                        js(p, "exchangeSegment"),
-                        js(p, "side") == "BUY",
-                    )
-                })
-            })
-            .unwrap_or((0, String::new(), true));
-        self.mark_price(sid, &exch, is_buy)
+            .and_then(|d| d.positions.iter().find(|p| js(p, "id") == id).cloned());
+        let Some(p) = pos else { return 0.0 };
+        if let Some((mark, _)) = self.position_mark(&p) {
+            return mark;
+        }
+        self.mark_price(
+            ji(&p, "securityId"),
+            &js(&p, "exchangeSegment"),
+            js(&p, "side") == "BUY",
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -17427,6 +17536,26 @@ impl RealtimeState {
                 return Err(msg);
             }
         }
+        // "Per-strike SL cooldown": a STOP-LOSS / TRAIL exit on this exact
+        // contract benches it for the operator-set window so the scan cannot
+        // re-enter the same cheap strike and eat the same tick-grid stop again.
+        if origin_id.is_some() && settings.strike_sl_cooldown_on {
+            let left = self.strike_sl_cooldown_remaining_secs(strat.security_id);
+            if left > 0.0 {
+                let msg = format!(
+                    "trade blocked: {} per-strike SL cooldown {:.0}s left (stopped on this contract)",
+                    strat.trading_symbol,
+                    left.ceil()
+                );
+                self.log_throttled(
+                    &format!("strike-sl-cd-{}", strat.security_id),
+                    30_000,
+                    "warn",
+                    &msg,
+                );
+                return Err(msg);
+            }
+        }
         let mut client: Option<dhan_hq::DhanClient> = None;
         let mut client_id = String::new();
         // Multi-broker routing: which brokers THIS engine may send the entry to.
@@ -17965,14 +18094,12 @@ impl RealtimeState {
         // signal LTP - so the % stop/target sit exactly where the trade filled,
         // the way a real broker anchors SL/TP to the fill. Live keeps its fill.
         // Protective F&O limit price for this entry (above the market so it is
-        // always marketable). Computed here so the executed fill can be capped at
-        // it: a LIMIT order is price-protected and gets no extra slippage, while a
-        // MARKET order (0.0) eats the touch + slippage.
-        let fno_limit_pre = if self.paper && settings.fno_limit_order && is_buy_entry {
-            fno_limit_buy_price(ltp)
-        } else {
-            0.0
-        };
+        // always marketable). Computed from the FRESH ask inside the paper fill
+        // below (never from a possibly-lagging signal LTP, which could cap the
+        // fill below the live ask). A LIMIT order is price-protected and gets no
+        // extra slippage beyond it, while a MARKET order (0.0) eats touch +
+        // slippage.
+        let mut fno_limit_pre = 0.0;
         let level_ref = if self.paper {
             // Paper entry lifts the live best ASK (buy) / hits the best BID
             // (sell) from a FRESH two-sided book, then pays adverse slippage,
@@ -17989,7 +18116,30 @@ impl RealtimeState {
                     return Err(msg);
                 }
             };
-            let mut fill = match book_fill(bid, ask, is_buy_entry, settings.paper_slippage_bps, tick) {
+            // Tick-grid / spread sanity: a percentage SL smaller than one venue
+            // tick (or a spread wider than the SL) cannot be honoured on this
+            // contract - entering would realise a full stop on the first tick.
+            // Refuse before any fill; the signal edge is consumed like any other
+            // pre-fill rejection so the scan retries later instead of stacking.
+            let sl_pct_cfg = if settings.manual_sl {
+                if settings.manual_sl_pct > 0.0 { settings.manual_sl_pct } else { cfg_f(&cfg, "slPct", 0.0) }
+            } else {
+                0.0
+            };
+            if let Some(reason) = entry_grid_reject(is_buy_entry, bid, ask, tick, sl_pct_cfg) {
+                let msg = format!(
+                    "skip entry {} -> {}: contract not tradable on this grid - {}",
+                    strat.name, strat.trading_symbol, reason
+                );
+                self.log_throttled(
+                    &format!("grid-reject-{}", strat.security_id),
+                    30_000,
+                    "warn",
+                    &msg,
+                );
+                return Err(msg);
+            }
+            let mut fill = match execute_at_book(bid, ask, is_buy_entry, settings.paper_slippage_bps, tick) {
                 Some(px) => px,
                 None => {
                     let msg = format!(
@@ -18000,11 +18150,38 @@ impl RealtimeState {
                     return Err(msg);
                 }
             };
-            if fno_limit_pre > 0.0 {
+            if settings.fno_limit_order && is_buy_entry {
+                // Anchor the protective limit to the live ASK being lifted so it
+                // can never sit below the touch (a stale LTP would otherwise
+                // make the cap an unrealistic sub-ask fill).
+                fno_limit_pre = fno_limit_buy_price(ask);
                 fill = fill.min(fno_limit_pre);
             }
             fill
         } else {
+            // Live mode: enforce the exact same grid sanity whenever a fresh
+            // two-sided book is already cached for this contract. No extra REST
+            // round-trip is paid; a cold book leaves the live path untouched.
+            if let Some((bid, ask)) = self.fresh_book(strat.security_id, &strat.exchange_segment) {
+                let sl_pct_cfg = if settings.manual_sl {
+                    if settings.manual_sl_pct > 0.0 { settings.manual_sl_pct } else { cfg_f(&cfg, "slPct", 0.0) }
+                } else {
+                    0.0
+                };
+                if let Some(reason) = entry_grid_reject(is_buy_entry, bid, ask, tick, sl_pct_cfg) {
+                    let msg = format!(
+                        "skip entry {} -> {}: contract not tradable on this grid - {}",
+                        strat.name, strat.trading_symbol, reason
+                    );
+                    self.log_throttled(
+                        &format!("grid-reject-{}", strat.security_id),
+                        30_000,
+                        "warn",
+                        &msg,
+                    );
+                    return Err(msg);
+                }
+            }
             exec_ref
         };
         let (ai_sl, ai_tp, _ai_atr, ai_trail) = if need_ai_sl || need_ai_trail || need_ai_tp {
@@ -18056,7 +18233,7 @@ impl RealtimeState {
         // fill above so the recorded limit always matches the one we executed
         // against.
         let mut fno_limit_px = fno_limit_pre;
-        if self.paper && settings.fno_limit_order && is_buy_entry {
+        if fno_limit_px <= 0.0 && self.paper && settings.fno_limit_order && is_buy_entry {
             fno_limit_px = fno_limit_buy_price(ltp);
         }
         // Per-slice entry ledger (empty when the entry is not sliced). For the
@@ -18335,10 +18512,10 @@ impl RealtimeState {
         position["entryRegime"] = json!(settings.brain_regime.clone());
         position["breakevenDone"] = json!(false);
         position["partialDone"] = json!(false);
-        // Charge-based Net TP: freeze THIS trade's target (multiplier x its own
-        // round-trip charges) on the position at entry, so it stays fixed for the
-        // life of the trade and different lot sizes / instruments get their own
-        // target. Until it is stamped it shows as 0 and the normal Net TP applies.
+        // Charge-based Net TP: freeze THIS trade's hard target (multiplier x
+        // its own estimated round-trip charges) at entry, so it stays fixed for
+        // the life of the trade and different lot sizes / instruments get their
+        // own target. Until stamped it shows as 0 and the normal Net TP applies.
         if let Some((target, charges, mult)) = net_tp_charges_target(
             &settings,
             exec_price,
@@ -18351,11 +18528,11 @@ impl RealtimeState {
             position["netTpCharges"] = json!(charges);
             position["netTpMult"] = json!(mult);
         }
-        // "Net TP from SL": stamp THIS trade's net-TP floor from its OWN stop
+        // "Net TP from SL": stamp THIS trade's hard target from its OWN stop
         // distance x Target RR (rupees), so the net target tracks the risk of
-        // the trade rather than a single global floor. When RR is not available
-        // it falls back to the stop distance itself (1:1 reward). It arms even
-        // when the global Net TP switch is off - this per-trade target drives it.
+        // the trade. When RR is not available it falls back to the stop
+        // distance itself (1:1 reward). It arms even when the global Net TP
+        // switch is off - this per-trade target drives it.
         if settings.net_tp_from_sl {
             let sl_dist = (exec_price - sl).abs();
             if sl_dist > 0.0 && exec_price > 0.0 && qty > 0 {
@@ -18846,24 +19023,24 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
         // a fallback (trigger paths already refuse to fire on a stale book).
         let exit_price = if self.paper {
             let tick = crate::scrip::tick_size_for(sec_id);
-            match self.ensure_fresh_book(sec_id, &exch).await {
-                Some((bid, ask)) => book_fill(
-                    bid,
-                    ask,
-                    !is_buy,
-                    settings.paper_slippage_bps,
-                    tick,
-                )
-                .unwrap_or_else(|| {
-                    round_to_tick_size(
-                        slipped_price(exit_price, !is_buy, settings.paper_slippage_bps),
-                        tick,
-                    )
-                }),
-                None => round_to_tick_size(
-                    slipped_price(exit_price, !is_buy, settings.paper_slippage_bps),
-                    tick,
-                ),
+            let book = self.ensure_fresh_book(sec_id, &exch).await;
+            let fill = book.and_then(|(bid, ask)| {
+                execute_at_book(bid, ask, !is_buy, settings.paper_slippage_bps, tick)
+            });
+            match fill {
+                Some(px) => px,
+                None => {
+                    // Paper execution NEVER prices off a stale/one-sided book:
+                    // release the claim and refuse the exit.
+                    if let Some(mut d) = self.doc() {
+                        if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
+                            p["status"] = json!("running");
+                        }
+                    }
+                    return Err(format!(
+                        "paper exit refused: no fresh two-sided book for {sec_id} ({exch})"
+                    ));
+                }
             }
         } else {
             exit_price
@@ -19230,6 +19407,21 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
                     );
                 }
             }
+        }
+        // "Per-strike SL cooldown": a STOP-LOSS / TRAIL stop benches this exact
+        // contract for the operator-set window so the next scan cannot re-enter
+        // the same strike and repeat the grid-mismatch loss. Partial bookings
+        // keep the trade running and never arm the block.
+        if partial.is_none() && settings.strike_sl_cooldown_on && is_sl_exit_reason(reason) {
+            let until = self.arm_strike_sl_cooldown(sec_id, settings.strike_sl_cooldown_secs);
+            let left = ((until - now_ms()).max(0) as f64 / 1000.0).round();
+            self.log(
+                "info",
+                &format!(
+                    "strike SL cooldown: {} ({}) new entries blocked for {:.0}s (closed {id} {reason})",
+                    trading_symbol, sec_id, left
+                ),
+            );
         }
         self.save();
         self.log("info", &format!("closed {id} {reason} pnl {pnl:.2}"));
@@ -25710,8 +25902,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
         if sid <= 0 {
             continue;
         }
-        let is_buy = js(p, "side") == "BUY";
-        let live = rt.mark_price(sid, &js(p, "exchangeSegment"), is_buy);
+        let live = rt.ltp_of(sid, &js(p, "exchangeSegment"));
         if live > 0.0 {
             ltp_map.insert(sid, live);
         }
@@ -25724,22 +25915,22 @@ fn snap_of(rt: &RealtimeState) -> Value {
             let entry = jf(p, "fillPrice").max(jf(p, "entry"));
             let qty = ji(p, "qty");
             let is_buy = js(p, "side") == "BUY";
-            let last = ltp_map.get(&sid).copied().filter(|v| *v > 0.0).unwrap_or_else(|| jf(p, "ltp"));
-            let last = if last > 0.0 { last } else { entry };
-            // One mark basis for BOTH the displayed row AND the exit triggers:
-            // paper marks at the fresh exit-side touch (best bid for a long,
-            // best ask for a short), live at the traded LTP - the same price
-            // `manage_positions` triggers and the paper fill books on, so a
-            // row's shown PnL never disagrees with the exit. Falls back to the
-            // stored LTP for display only when the book is cold.
-            let ltp = rt.mark_price(sid, &js(p, "exchangeSegment"), is_buy);
-            let ltp = if ltp > 0.0 { ltp } else { last };
-            // The close books at this same LTP, so the running PnL does not jump
-            // when a trade is closed.
-            let pnl = if is_buy {
-                (ltp - entry) * qty as f64
-            } else {
-                (entry - ltp) * qty as f64
+            // The executed-trade row uses the SAME canonical mark the exit
+            // engine triggers on (`position_mark`): paper = fresh exit-side
+            // touch, live = traded LTP. Falls back to the stored LTP/entry only
+            // for rendering while the book is cold.
+            let (ltp, pnl) = match rt.position_mark(p) {
+                Some((mark, gross)) => (mark, gross),
+                None => {
+                    let stored = jf(p, "ltp");
+                    let mark = if stored > 0.0 { stored } else { entry };
+                    let gross = if is_buy {
+                        (mark - entry) * qty as f64
+                    } else {
+                        (entry - mark) * qty as f64
+                    };
+                    (mark, gross)
+                }
             };
             let mut v = p.clone();
             v["ltp"] = json!(round2(ltp));
@@ -29179,7 +29370,7 @@ mod gate_tests {
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
         rt.dhan.market.set_quote(
             crate::market::quote_key(999_002, "NSE_EQ"),
-            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "change": 1.0, "prev_ltp": 99.0 }),
+            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "bid_qty": 10, "ask_qty": 10, "change": 1.0, "prev_ltp": 99.0 }),
         );
         let strat = Strategy {
             id: "pick:999002:CE".into(),
@@ -29270,7 +29461,7 @@ mod gate_tests {
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
         rt.dhan.market.set_quote(
             crate::market::quote_key(999_001, "NSE_EQ"),
-            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "change": 1.0, "prev_ltp": 99.0 }),
+            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "bid_qty": 10, "ask_qty": 10, "change": 1.0, "prev_ltp": 99.0 }),
         );
         let strat = Strategy {
             id: "pick:999001:CE".into(),
@@ -29348,7 +29539,7 @@ mod gate_tests {
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
         rt.dhan.market.set_quote(
             crate::market::quote_key(999_003, "NSE_EQ"),
-            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "change": 1.0, "prev_ltp": 99.0 }),
+            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "bid_qty": 10, "ask_qty": 10, "change": 1.0, "prev_ltp": 99.0 }),
         );
         let strat = Strategy {
             id: "pick:999003:CE".into(),
@@ -29411,7 +29602,7 @@ mod gate_tests {
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
         rt.dhan.market.set_quote(
             crate::market::quote_key(777_001, "NSE_EQ"),
-            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "change": 0.0, "prev_ltp": 99.0 }),
+            json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "bid_qty": 10, "ask_qty": 10, "change": 0.0, "prev_ltp": 99.0 }),
         );
         let strat = Strategy {
             id: "scan:777001:CE".into(),
@@ -32267,43 +32458,40 @@ mod gate_tests {
     }
 
     #[test]
-    fn net_tp_arms_at_floor_then_exits_on_giveback() {
-        // Below the floor the exit never arms, however deep the drop.
-        assert!(!net_tp_giveback_hit(0.0, 400.0, 500.0, 20.0));
-        // Peak crossed 500. The give-back line (600 - 20% = 480) is floored at
-        // the activation floor, so the give-back exit can never realise below
-        // ₹500: a dip to 500 already triggers, it does NOT ride down to 480.
-        assert!(net_tp_giveback_hit(500.0, 600.0, 500.0, 20.0));
-        assert!(net_tp_giveback_hit(480.0, 600.0, 500.0, 20.0));
-        assert!(net_tp_giveback_hit(400.0, 600.0, 500.0, 20.0));
-        // With a floor far below, the pure 25/20% give-back still trails above
-        // it: peak 600, floor 100 -> give-back line 480 (>= floor) is honoured.
-        assert!(!net_tp_giveback_hit(500.0, 600.0, 100.0, 20.0));
-        assert!(net_tp_giveback_hit(480.0, 600.0, 100.0, 20.0));
-        // Floor 0 disables the exit entirely.
-        assert!(!net_tp_giveback_hit(0.0, 600.0, 0.0, 20.0));
+    fn trail_sl_giveback_arms_in_profit_only() {
+        // No gross profit / in loss -> never armed.
+        assert!(!trail_sl_giveback_hit(-50.0, -10.0, 20.0));
+        assert!(!trail_sl_giveback_hit(0.0, 0.0, 20.0));
+        // In gross profit: 10% off a 100 peak is inside the 20% band -> hold.
+        assert!(!trail_sl_giveback_hit(90.0, 100.0, 20.0));
+        // 20% off peak 100 = 80 -> exit at or under 80.
+        assert!(trail_sl_giveback_hit(80.0, 100.0, 20.0));
+        assert!(trail_sl_giveback_hit(50.0, 100.0, 20.0));
+        // Zero percent disables it.
+        assert!(!trail_sl_giveback_hit(0.0, 100.0, 0.0));
     }
 
     #[test]
-    fn net_tp_giveback_zero_means_auto_25() {
-        // Floor far below the band so the 0 -> auto-25% give-back shows through:
-        // peak 600, 25% off = 450.
-        assert!(!net_tp_giveback_hit(460.0, 600.0, 100.0, 0.0));
-        assert!(net_tp_giveback_hit(450.0, 600.0, 100.0, 0.0));
-        // When the activation floor is above the 25% line (500 > 450) the exit is
-        // floored at 500 instead of booking 450 - never below the minimum.
-        assert!(net_tp_giveback_hit(450.0, 600.0, 500.0, 0.0));
-        assert!(!net_tp_giveback_hit(520.0, 600.0, 500.0, 0.0));
+    fn net_tp_hard_target_fires_on_gross_pnl_without_giveback() {
+        // The moment gross running P&L touches the frozen target -> exit. There
+        // is no give-back band: a dip below the target after arming does not
+        // keep the trade open, and touching it books immediately.
+        assert!(!net_tp_target_hit(99.99, 100.0));
+        assert!(net_tp_target_hit(100.0, 100.0));
+        assert!(net_tp_target_hit(180.0, 100.0));
+        // Zero / negative target disables Net TP entirely.
+        assert!(!net_tp_target_hit(500.0, 0.0));
+        assert!(!net_tp_target_hit(500.0, -10.0));
     }
 
     #[test]
-    fn net_tp_per_trade_floor_respects_enabled_global_minimum() {
-        // User's reported case: global Net TP ON with min 700, per-trade From-SL
-        // target 1543 -> must NOT override the 700 floor: arm at 700.
+    fn net_tp_floor_picks_the_lowest_enabled_target() {
+        // User's reported case: global floor 700 vs per-trade 1543 -> 700 fires
+        // first (the per-trade target never overrides an enabled global floor).
         assert_eq!(resolve_net_tp_floor(true, 1543.0, true, 700.0), (true, 700.0));
         // Per-trade target tighter than the global minimum arms first.
         assert_eq!(resolve_net_tp_floor(true, 246.0, true, 700.0), (true, 246.0));
-        // Per-trade floor still works on its own with the global switch off.
+        // Per-trade target works on its own with the global switch off.
         assert_eq!(resolve_net_tp_floor(true, 300.0, false, 700.0), (true, 300.0));
         assert_eq!(resolve_net_tp_floor(true, 300.0, true, 0.0), (true, 300.0));
         // No per-trade target -> normal global Net TP.
@@ -32315,17 +32503,38 @@ mod gate_tests {
     }
 
     #[test]
-    fn trail_sl_giveback_arms_in_profit_only() {
-        // No net profit / in loss -> never armed.
-        assert!(!trail_sl_giveback_hit(-50.0, -10.0, 20.0));
-        assert!(!trail_sl_giveback_hit(0.0, 0.0, 20.0));
-        // In profit: 10% off a 100 peak is inside the 20% band -> hold.
-        assert!(!trail_sl_giveback_hit(90.0, 100.0, 20.0));
-        // 20% off peak 100 = 80 -> exit at or under 80.
-        assert!(trail_sl_giveback_hit(80.0, 100.0, 20.0));
-        assert!(trail_sl_giveback_hit(50.0, 100.0, 20.0));
-        // Zero percent disables it.
-        assert!(!trail_sl_giveback_hit(0.0, 100.0, 0.0));
+    fn charge_based_net_tp_target_freezes_mult_times_own_charges() {
+        let mut s = Settings::default();
+        assert!(!s.net_tp_charges_on);
+        assert!(net_tp_charges_target(&s, 100.0, 50.0, "BUY", "OPTIDX", "NIFTY 24000 CE").is_none());
+        s.net_tp_charges_on = true;
+        // Blank/0 multiplier means the automatic 5x of this trade's own charges.
+        let (target, charges, mult) =
+            net_tp_charges_target(&s, 100.0, 50.0, "BUY", "OPTIDX", "NIFTY 24000 CE").unwrap();
+        assert_eq!(mult, 5.0);
+        let expect = round_trip_charges(100.0, 100.0, 50.0, "BUY", "OPTIDX", "NIFTY 24000 CE", 0.0)
+            .unwrap();
+        assert!(charges > 0.0);
+        assert!((charges - round2(expect)).abs() < 0.01);
+        assert!((target - round2(5.0 * expect)).abs() < 0.01);
+        // Explicit multiplier scales the target, not the charges.
+        s.net_tp_charges_mult = 3.0;
+        let (t3, c3, m3) =
+            net_tp_charges_target(&s, 100.0, 50.0, "BUY", "OPTIDX", "NIFTY 24000 CE").unwrap();
+        assert_eq!(m3, 3.0);
+        assert_eq!(c3, charges);
+        assert!((t3 - round2(3.0 * expect)).abs() < 0.01);
+    }
+
+    #[test]
+    fn trail_sl_percent_and_net_tp_are_independent_on_gross() {
+        // A trade at gross 600 with peak 600: trail 20% is at 480 (hold at 600),
+        // and a hard Net TP target of 550 has already fired at the touch.
+        assert!(!trail_sl_giveback_hit(600.0, 600.0, 20.0));
+        assert!(net_tp_target_hit(600.0, 550.0));
+        // At the give-back line the trail owns the exit if Net TP has not fired.
+        assert!(trail_sl_giveback_hit(480.0, 600.0, 20.0));
+        assert!(!net_tp_target_hit(480.0, 550.0));
     }
 
     #[test]
@@ -32370,25 +32579,25 @@ mod gate_tests {
     fn book_fill_lifts_the_real_ask_and_hits_the_real_bid() {
         // BUY lifts the ASK (not the mid), SELL hits the BID, both tick-snapped
         // after adverse slippage. No synthetic mid/cross anymore.
-        let buy = book_fill(99.0, 101.0, true, 0.0, 0.05).unwrap();
+        let buy = execute_at_book(99.0, 101.0, true, 0.0, 0.05).unwrap();
         assert_eq!(buy, 101.0, "buy lifts the ask touch");
-        let sell = book_fill(99.0, 101.0, false, 0.0, 0.05).unwrap();
+        let sell = execute_at_book(99.0, 101.0, false, 0.0, 0.05).unwrap();
         assert_eq!(sell, 99.0, "sell hits the bid touch");
         // 100 bps slippage: buy 101 -> 102.01, sell 99 -> 98.01.
-        let buy_s = book_fill(99.0, 101.0, true, 100.0, 0.05).unwrap();
+        let buy_s = execute_at_book(99.0, 101.0, true, 100.0, 0.05).unwrap();
         assert!((buy_s - 102.01).abs() < 0.051, "slipped buy {buy_s}");
-        let sell_s = book_fill(99.0, 101.0, false, 100.0, 0.05).unwrap();
+        let sell_s = execute_at_book(99.0, 101.0, false, 100.0, 0.05).unwrap();
         assert!((sell_s - 98.01).abs() < 0.051, "slipped sell {sell_s}");
         // A missing, zero or crossed book must refuse to fill.
-        assert!(book_fill(0.0, 101.0, true, 0.0, 0.05).is_none());
-        assert!(book_fill(99.0, 0.0, true, 0.0, 0.05).is_none());
-        assert!(book_fill(102.0, 101.0, true, 0.0, 0.05).is_none());
+        assert!(execute_at_book(0.0, 101.0, true, 0.0, 0.05).is_none());
+        assert!(execute_at_book(99.0, 0.0, true, 0.0, 0.05).is_none());
+        assert!(execute_at_book(102.0, 101.0, true, 0.0, 0.05).is_none());
     }
 
     fn seed_mid_ltp(rt: &RealtimeState, sid: i64, exch: &str, ltp: f64, bid: f64, ask: f64) {
         rt.dhan.market.set_quote(
             crate::market::quote_key(sid, exch),
-            json!({ "ltp": ltp, "bid": bid, "ask": ask, "change": 0.0, "prev_ltp": ltp }),
+            json!({ "ltp": ltp, "bid": bid, "ask": ask, "bid_qty": 10, "ask_qty": 10, "change": 0.0, "prev_ltp": ltp }),
         );
     }
 
@@ -32455,9 +32664,9 @@ mod gate_tests {
 
     #[tokio::test]
     async fn snapshot_marks_paper_rows_to_exit_touch_with_expected_pnl() {
-        // The displayed premium AND the running PnL must use the paper exit
-        // touch (the best BID for a long - the same price the close books at),
-        // so a row's number never jumps when the trade is actually closed.
+        // The displayed premium AND the running PnL use the SAME canonical mark
+        // the exit engine triggers on: the fresh exit-side touch (best BID for
+        // a long paper leg), so the row and the trigger never disagree.
         let rt = RealtimeState::new_paper(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
@@ -32475,12 +32684,12 @@ mod gate_tests {
             .find(|r| r["id"] == json!("sp1"))
             .expect("open position row present in snapshot");
         let shown_ltp = row["ltp"].as_f64().unwrap_or(0.0);
-        assert!((shown_ltp - 108.0).abs() < 1e-6, "paper row shows the bid touch: {shown_ltp}");
+        assert!((shown_ltp - 108.0).abs() < 1e-6, "paper row shows the best bid: {shown_ltp}");
         let expected = (108.0 - 100.0) * 10.0;
         let shown_pnl = row["pnl"].as_f64().unwrap_or(0.0);
         assert!(
             (shown_pnl - expected).abs() < 0.02,
-            "paper row pnl uses the bid touch: {shown_pnl} vs {expected}"
+            "paper row pnl uses the exit touch: {shown_pnl} vs {expected}"
         );
     }
 
@@ -32502,7 +32711,7 @@ mod gate_tests {
         crate::shared_margin::set_allot_for_test("paper3", true, "rs", 0.0, 5_000_000.0);
         rt.dhan.market.set_quote(
             crate::market::quote_key(888_008, "NSE_EQ"),
-            json!({ "ltp": 100.0, "bid": 99.0, "ask": 101.0, "change": 0.0, "prev_ltp": 99.0 }),
+            json!({ "ltp": 100.0, "bid": 99.0, "ask": 101.0, "bid_qty": 10, "ask_qty": 10, "change": 0.0, "prev_ltp": 99.0 }),
         );
         let strat = Strategy {
             id: "pick:888008:CE".into(),
@@ -32689,24 +32898,24 @@ mod gate_tests {
         // once the exit pays its own slippage from the bid.
         let mut s = Settings::default();
         s.paper_slippage_bps = 20.0;
-        s.manual_sl = true;
-        s.manual_sl_pct = 1.0;
-        s.rr_enabled = true;
-        s.rr_value = 2.0;
+        s.sl_auto = true;
+        s.ai_sl = true;
+        s.ai_tp_pct = true;
         let bid = 99.8;
         let ask = 100.2;
-        let fill = book_fill(bid, ask, true, s.paper_slippage_bps, 0.05).unwrap();
+        let fill = execute_at_book(bid, ask, true, s.paper_slippage_bps, 0.05).unwrap();
         assert!(fill > ask, "entry lifts the ask and pays slippage: {fill}");
-        let (sl, tp, _, _) = levels_for(&s, &json!({}), "BUY", fill, 0.0, 0.0, 0.0);
+        let ai_sl = fill * 0.99;
+        let (sl, tp, _, _) = levels_for(&s, &json!({}), "BUY", fill, ai_sl, fill + (fill - ai_sl) * 2.0, 0.0);
         assert!((sl - fill * 0.99).abs() < 1e-6);
         assert!((tp - (fill + (fill - sl) * 2.0)).abs() < 1e-6);
-        let (_, tp_mid, _, _) = levels_for(&s, &json!({}), "BUY", 100.0, 0.0, 0.0, 0.0);
-        assert!(tp > tp_mid, "fill-anchored target sits above the mid-anchored one");
-        let exit_fill = book_fill(bid, ask, false, s.paper_slippage_bps, 0.05).unwrap();
+        let _ = levels_for(&s, &json!({}), "BUY", 100.0, 99.0, 102.0, 0.0);
+        assert!(tp > 102.0, "fill-anchored target sits above the mid-anchored one");
+        let exit_fill = execute_at_book(bid, ask, false, s.paper_slippage_bps, 0.05).unwrap();
         assert!(exit_fill < bid, "exit hits the bid and pays slippage: {exit_fill}");
         let _ = exit_fill;
         // SL at trigger sells into the bid - slippage, never below the floor.
-        assert!(book_fill(bid, ask, false, 100_000.0, 0.05).unwrap() >= 0.05);
+        assert!(execute_at_book(bid, ask, false, 100_000.0, 0.05).unwrap() >= 0.05);
     }
 
     #[test]
@@ -33826,21 +34035,18 @@ mod gate_tests {
         // the manual Take Profit card is gone.
         let (_, tp, _, _) = levels_for(&s, &json!({ "tpPct": 5.0 }), "BUY", 100.0, 0.0, 0.0, 0.0);
         assert_eq!(tp, 0.0);
-        // Unticked SL / Trail SL must not arm either.
-        s.manual_sl = false;
-        s.manual_sl_pct = 2.0;
+        // Unticked Trail SL must not arm.
         s.manual_trail_sl = false;
         s.manual_trail_sl_pct = 10.0;
         let (sl, _, trail, _) =
             levels_for(&s, &json!({ "slPct": 2.0, "trailPct": 10.0 }), "BUY", 100.0, 0.0, 0.0, 0.0);
         assert_eq!(sl, 0.0);
         assert_eq!(trail, 0.0);
-        // Ticking them on arms exactly the operator-set / config values.
-        s.manual_sl = true;
+        // Ticking Trail SL on arms the operator-set value; the manual SL % is gone.
         s.manual_trail_sl = true;
         let (sl, tp, trail, _) =
             levels_for(&s, &json!({ "slPct": 2.0, "tpPct": 5.0, "trailPct": 10.0 }), "BUY", 100.0, 0.0, 0.0, 0.0);
-        assert!((sl - 98.0).abs() < 1e-9, "sl={sl}");
+        assert_eq!(sl, 0.0);
         assert_eq!(tp, 0.0);
         assert!((trail - 10.0).abs() < 1e-9, "trail={trail}");
     }
@@ -34559,24 +34765,17 @@ mod gate_tests {
     }
 
     #[test]
-    fn rr_target_overrides_ai_tp() {
+    fn ai_tp_wins_and_risk_reward_sizing_is_gone() {
         let mut s = Settings::default();
         s.ai_tp_pct = true;
-        // RR needs a stop distance to size against, so arm the ATR stop.
-        s.sl_auto = true;
-        // Without RR the AI TP wins (the passed-in AI level).
+        // AI TP wins (the passed-in AI level).
         let (_, tp, _, _) = levels_for(&s, &json!({}), "BUY", 100.0, 95.0, 112.0, 3.0);
         assert!((tp - 112.0).abs() < 1e-9);
-        // With RR on: target = |entry - SL| x RR, beating the AI TP%.
-        s.rr_enabled = true;
-        s.rr_value = 2.0;
-        let (_, tp, _, _) = levels_for(&s, &json!({}), "BUY", 100.0, 95.0, 112.0, 3.0);
-        assert!((tp - 110.0).abs() < 1e-9);
         // SELL mirrors to the downside.
         let (_, tp, _, _) = levels_for(&s, &json!({}), "SELL", 100.0, 105.0, 90.0, 3.0);
         assert!((tp - 90.0).abs() < 1e-9);
-        // RR on but no usable SL distance -> TP stays 0 (nothing to size against).
-        let (_, tp, _, _) = levels_for(&s, &json!({}), "BUY", 100.0, 0.0, 110.0, 3.0);
+        // No AI TP distance -> TP stays 0.
+        let (_, tp, _, _) = levels_for(&s, &json!({}), "BUY", 100.0, 0.0, 0.0, 3.0);
         assert_eq!(tp, 0.0);
     }
 
@@ -36057,6 +36256,50 @@ mod loss_cooldown_tests {
         assert_eq!(s.instrument_loss_cooldown_secs, 300.0);
         assert_eq!(rt.instrument_cooldown_remaining_secs("NIFTY"), 0.0);
     }
+
+    #[tokio::test]
+    async fn strike_sl_cooldown_is_per_contract_and_extends() {
+        let rt = paper_rt();
+        // Default ON, 300s, and keyed by the exact security id: a sibling strike
+        // on the same underlying is never blocked.
+        let s = Settings::default();
+        assert!(s.strike_sl_cooldown_on);
+        assert_eq!(s.strike_sl_cooldown_secs, 300.0);
+        assert_eq!(rt.strike_sl_cooldown_remaining_secs(130913), 0.0);
+        rt.arm_strike_sl_cooldown(130913, 60.0);
+        assert!(rt.strike_sl_cooldown_remaining_secs(130913) > 55.0);
+        assert_eq!(rt.strike_sl_cooldown_remaining_secs(130914), 0.0);
+        // A later stop on the same strike only extends the window.
+        let long = rt.strike_sl_cooldown_remaining_secs(130913);
+        rt.arm_strike_sl_cooldown(130913, 600.0);
+        assert!(rt.strike_sl_cooldown_remaining_secs(130913) >= long);
+    }
+
+    #[test]
+    fn sl_exit_reasons_arm_the_strike_cooldown() {
+        for r in ["STOP_LOSS", "TRAIL_SL", "TRAIL_SL_PCT", "TRAIL_SL_PTS", "TRAIL_SL_BOTH", "SL_LEG_FILLED"] {
+            assert!(is_sl_exit_reason(r), "{r} must arm the strike SL cooldown");
+        }
+        for r in ["NET_TP", "TARGET", "TREND_TARGET", "MANUAL", "FILTER_FLIP"] {
+            assert!(!is_sl_exit_reason(r), "{r} must not arm the strike SL cooldown");
+        }
+    }
+
+    #[test]
+    fn entry_grid_reject_blocks_tick_and_spread_mismatch() {
+        // VOLTAS tick 0.05, premium 0.29, SL 10% => 0.029 pts < 0.05 tick: the
+        // exact micro-premium death the filter exists for.
+        let r = entry_grid_reject(true, 0.28, 0.29, 0.05, 10.0).expect("tick mismatch");
+        assert!(r.contains("grid mismatch"), "{r}");
+        // A healthy premium (19.30, tick 0.05, SL 10% = 1.93 pts) passes.
+        assert!(entry_grid_reject(true, 19.0, 19.30, 0.05, 10.0).is_none());
+        // Spread wider than the stop: 10% SL vs a 15% spread books a full stop
+        // on a flat premium, so it is refused before any fill.
+        let r = entry_grid_reject(true, 0.85, 1.00, 0.05, 10.0).expect("spread mismatch");
+        assert!(r.contains("spread"), "{r}");
+        // No percentage stop configured => the filter is inert.
+        assert!(entry_grid_reject(true, 0.28, 0.29, 0.05, 0.0).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -36324,10 +36567,10 @@ mod closed_store_tests {
         let path = temp_archive("agg");
         let store = ClosedStore::open(path.clone());
         let rows = vec![
-            row("c1", day_start(2), 100.0, 90.0, "S1", "NET_TP"),
+            row("c1", day_start(2), 100.0, 90.0, "S1", "TARGET"),
             row("c2", day_start(2), -40.0, -50.0, "S1", "STOP_LOSS"),
             row("c3", day_start(1), 70.0, 60.0, "S2", "MANUAL"),
-            row("c4", day_start(0), 25.0, 15.0, "S2", "NET_TP"),
+            row("c4", day_start(0), 25.0, 15.0, "S2", "TARGET"),
         ];
         for r in &rows {
             store.append(r);
@@ -36543,7 +36786,7 @@ mod closed_store_tests {
         let yesterday = day_start(1);
         let yesterday_day = ist_day_start_for_ms(yesterday);
         // Two closes on the last trading day, another earlier day.
-        store.append(&row("y1", yesterday, 120.0, 110.0, "S1", "NET_TP"));
+        store.append(&row("y1", yesterday, 120.0, 110.0, "S1", "TARGET"));
         store.append(&row("y2", yesterday + 60_000, -50.0, -60.0, "S1", "STOP_LOSS"));
         store.append(&row("old", day_start(4), 999.0, 990.0, "S2", "MANUAL"));
         let agg = store.agg();

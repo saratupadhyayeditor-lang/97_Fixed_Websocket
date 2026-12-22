@@ -398,9 +398,6 @@ struct RestGate {
 pub struct MarketState {
     pub quotes: Arc<Mutex<HashMap<String, Value>>>,
     pub bc: broadcast::Sender<String>,
-    /// Extra securities (option strikes registered from the option-chain tab)
-    /// that the live feed subscribes to in addition to the static catalog.
-    extra: Arc<Mutex<Vec<(i64, String)>>>,
     /// Bounds the upstream Dhan REST snapshot traffic.
     rest_gate: Arc<Mutex<RestGate>>,
     /// Tick-native candle series per `{security_id}:{timeframe}`, kept fresh by
@@ -480,7 +477,6 @@ impl MarketState {
         MarketState {
             quotes: Arc::new(Mutex::new(HashMap::new())),
             bc,
-            extra: Arc::new(Mutex::new(Vec::new())),
             rest_gate: Arc::new(Mutex::new(RestGate::default())),
             live_bars: Arc::new(Mutex::new(HashMap::new())),
             bar_index: Arc::new(Mutex::new(HashMap::new())),
@@ -654,35 +650,6 @@ impl MarketState {
         }
     }
 
-    /// Register option strikes (or any ad-hoc security) so the live feed
-    /// subscribes to them. Deduplicated by `(security_id, exchange_segment)`.
-    pub fn register_extra(&self, secs: &[(i64, String)]) {
-        let Ok(mut g) = self.extra.lock() else { return };
-        for (sid, exch) in secs {
-            if *sid == 0 {
-                continue;
-            }
-            let entry = (*sid, exch.to_uppercase());
-            if !g.contains(&entry) {
-                g.push(entry);
-            }
-        }
-        // Bound the set. Every feed (re)start rebuilds its subscription list from
-        // here, so an unbounded list both leaks memory and re-subscribes strikes
-        // Dhan no longer needs - crossing its per-connection cap is one of the
-        // things that got the websocket reset. Keep the most recently registered
-        // strikes; the engine re-registers anything it still scans.
-        const MAX_EXTRA: usize = 4000;
-        if g.len() > MAX_EXTRA {
-            let drop_n = g.len() - MAX_EXTRA;
-            g.drain(0..drop_n);
-        }
-    }
-
-    pub fn extra_secs(&self) -> Vec<(i64, String)> {
-        self.extra.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-
     /// Take ownership of `key`. After this, `set_quote` ignores writes for it so
     /// a stale upstream tick/REST snapshot cannot overwrite the corrected value;
     /// only `set_quote_owned` publishes. Used for GIFT NIFTY, whose Dhan live
@@ -700,17 +667,19 @@ impl MarketState {
             .unwrap_or(false)
     }
 
-    /// Insert/overwrite one quote without broadcasting.
+    /// The single canonical quote-record writer.
     ///
-    /// Carries the *previous* print's LTP forward as `prev_ltp` so consumers can
-    /// read a premium's own tick-to-tick direction (the "+/-" of the LTP itself)
-    /// without ever recomputing a change against a previous close.
-    ///
-    /// Also carries a previously-known two-sided book (bid/ask + `book_at`)
-    /// forward when the incoming write is depthless (a Ticker-mode packet or a
-    /// packet missing depth). The REST quote snapshot and the option-chain seed
-    /// publish real depth that the LTP-only packets then tick around; without
-    /// the carry the book would blink out on every trade tick.
+    /// Enforces the record invariants in one place:
+    ///  - `close` is the authoritative previous close (incoming when > 0, else
+    ///    the last authoritative value already in the record). It is NEVER
+    ///    inferred from the LTP.
+    ///  - `change` / `change_pct` are always `ltp - close` (0 when either side
+    ///    is unknown) so no caller can publish a stored mismatch.
+    ///  - A two-sided book is stored ONLY when the incoming write itself carries
+    ///    a valid bid/ask, stamped `book_at`. A depthless write (Ticker/Quote
+    ///    packet or a REST row without depth) clears bid/ask/book_at: no
+    ///    carried-forward fossil depth can survive as the live touch.
+    ///  - `prev_ltp` carries the previous print for UI tick-direction only.
     pub fn set_quote(&self, key: String, value: Value) {
         if self.is_locked(&key) {
             return;
@@ -723,7 +692,9 @@ impl MarketState {
     pub fn set_quote_owned(&self, key: String, value: Value) {
         let Ok(mut g) = self.quotes.lock() else { return };
         let mut value = value;
+        let now_ms = now_millis();
         let mut last_ltp = 0.0;
+
         if let Some(ltp) = value.get("ltp").and_then(|v| v.as_f64()) {
             if ltp > 0.0 {
                 last_ltp = ltp;
@@ -739,40 +710,85 @@ impl MarketState {
                 }
             }
         }
+
+        // Authoritative previous close: incoming value wins; otherwise keep the
+        // record's existing authoritative close. Never fabricate one from LTP.
+        let incoming_close = value
+            .get("close")
+            .and_then(|v| v.as_f64())
+            .filter(|c| *c > 0.0);
+        let prev_close = incoming_close.or_else(|| {
+            g.get(&key)
+                .and_then(|e| e.get("close"))
+                .and_then(|c| c.as_f64())
+                .filter(|c| *c > 0.0)
+        });
+        let close = prev_close.unwrap_or(0.0);
+        let (change, pct) = if close > 0.0 && last_ltp > 0.0 {
+            let chg = last_ltp - close;
+            (chg, chg / close * 100.0)
+        } else {
+            (0.0, 0.0)
+        };
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("close".to_string(), json!((close * 100.0).round() / 100.0));
+            obj.insert("change".to_string(), json!((change * 100.0).round() / 100.0));
+            obj.insert(
+                "change_pct".to_string(),
+                json!((pct * 100.0).round() / 100.0),
+            );
+        }
+
+        // A valid two-sided book needs a positive size on BOTH sides. A
+        // price-only snapshot (bid_qty/ask_qty 0 or missing) is stale/empty
+        // depth at the exchange and must never become the executable touch.
         let incoming_book = value
             .get("bid")
             .and_then(|v| v.as_f64())
             .zip(value.get("ask").and_then(|v| v.as_f64()))
-            .filter(|(b, a)| *b > 0.0 && *a > 0.0 && *a >= *b);
-        if incoming_book.is_none() {
-            if let Some(prev) = g.get(&key) {
-                let prev_book = prev
-                    .get("bid")
-                    .and_then(|v| v.as_f64())
-                    .zip(prev.get("ask").and_then(|v| v.as_f64()))
-                    .filter(|(b, a)| *b > 0.0 && *a > 0.0 && *a >= *b);
-                if let Some((pb, pa)) = prev_book {
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.entry("bid".to_string()).or_insert_with(|| json!(pb));
-                        obj.entry("ask".to_string()).or_insert_with(|| json!(pa));
-                        let prev_at = prev
-                            .get("book_at")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        if prev_at > 0 {
-                            obj.entry("book_at".to_string()).or_insert_with(|| json!(prev_at));
-                        }
+            .zip(value.get("bid_qty").and_then(|v| v.as_i64()))
+            .zip(value.get("ask_qty").and_then(|v| v.as_i64()))
+            .map(|(((b, a), bq), aq)| (b, a, bq, aq))
+            .filter(|(b, a, bq, aq)| *b > 0.0 && *a > 0.0 && *a >= *b && *bq > 0 && *aq > 0);
+        match incoming_book {
+            Some((b, a, _bq, _aq)) => {
+                if let Some(obj) = value.as_object_mut() {
+                    if now_ms > 0 {
+                        obj.insert("book_at".to_string(), json!(now_ms));
                     }
                 }
+                if let Ok(mut m) = self.book_at.lock() {
+                    m.insert(key.clone(), now_ms);
+                }
+                let _ = (b, a);
             }
-        } else {
-            let at = now_millis();
-            if at > 0 {
+            None => {
+                // Depthless write is authoritative for the book: drop any
+                // previously cached touch so stale depth is never mistaken for
+                // the live book.
                 if let Some(obj) = value.as_object_mut() {
-                    obj.insert("book_at".to_string(), json!(at));
+                    obj.remove("bid");
+                    obj.remove("ask");
+                    obj.remove("book_at");
                 }
                 if let Ok(mut m) = self.book_at.lock() {
-                    m.insert(key.clone(), at);
+                    m.remove(&key);
+                }
+            }
+        }
+
+        // Cumulative session analytics (volume / OI / greeks) are not a live
+        // touch: keep the stored values when an incoming LTP-only packet omits
+        // them. Bid/ask are NEVER carried this way - a depthless write clears
+        // the touch above.
+        if let Some(prev) = g.get(&key) {
+            if let (Some(dst), Some(src)) = (value.as_object_mut(), prev.as_object()) {
+                for field in ["volume", "oi", "chg_oi", "iv", "delta", "vega", "theta", "gamma"] {
+                    if !dst.contains_key(field) {
+                        if let Some(v) = src.get(field) {
+                            dst.insert(field.to_string(), v.clone());
+                        }
+                    }
                 }
             }
         }
@@ -780,7 +796,11 @@ impl MarketState {
             .get("bid")
             .and_then(|v| v.as_f64())
             .zip(value.get("ask").and_then(|v| v.as_f64()))
-            .filter(|(b, a)| *b > 0.0 && *a > 0.0 && *a >= *b);
+            .zip(value.get("bid_qty").and_then(|v| v.as_i64()))
+            .zip(value.get("ask_qty").and_then(|v| v.as_i64()))
+            .map(|(((b, a), bq), aq)| (b, a, bq, aq))
+            .filter(|(b, a, bq, aq)| *b > 0.0 && *a > 0.0 && *a >= *b && *bq > 0 && *aq > 0)
+            .map(|(b, a, _, _)| (b, a));
         g.insert(key.clone(), value);
         drop(g);
         // Ratchet the high-water at the write point (the ONLY place the latest
@@ -800,6 +820,63 @@ impl MarketState {
             self.raise_high(&format!("{key}|ask"), ask);
             self.lower_low(&format!("{key}|ask"), ask);
             self.lower_low(&format!("{key}|bid"), bid);
+        }
+    }
+
+    /// Authoritative previous close currently stored in the record, if any.
+    pub fn prev_close_of(&self, key: &str) -> Option<f64> {
+        self.quotes
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.get(key)
+                    .and_then(|v| v.get("close"))
+                    .and_then(|c| c.as_f64())
+            })
+            .filter(|c| *c > 0.0)
+    }
+
+    /// Record an authoritative previous close (e.g. a feed `PrevClose` packet)
+    /// without touching the live LTP or book. Recomputes change / change_pct
+    /// from the stored LTP when one exists; creates a close-only record when
+    /// the instrument has not ticked yet so the first tick can use it.
+    pub fn set_prev_close(&self, key: &str, close: f64) {
+        if !(close > 0.0) {
+            return;
+        }
+        let Ok(mut g) = self.quotes.lock() else { return };
+        let entry = g
+            .entry(key.to_string())
+            .or_insert_with(|| json!({ "ltp": 0.0, "at": 0, "live": 1 }));
+        let Some(obj) = entry.as_object_mut() else { return };
+        obj.insert("close".to_string(), json!((close * 100.0).round() / 100.0));
+        let ltp = obj.get("ltp").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (change, pct) = if ltp > 0.0 {
+            let chg = ltp - close;
+            (chg, chg / close * 100.0)
+        } else {
+            (0.0, 0.0)
+        };
+        obj.insert("change".to_string(), json!((change * 100.0).round() / 100.0));
+        obj.insert(
+            "change_pct".to_string(),
+            json!((pct * 100.0).round() / 100.0),
+        );
+    }
+
+    /// Patch the open-interest fields of an existing record (feed OI packet).
+    /// Creates a close-only/no-LTP record if the instrument has not ticked yet.
+    pub fn patch_oi(&self, key: &str, oi: f64, chg_oi: f64) {
+        if !(oi > 0.0) {
+            return;
+        }
+        let Ok(mut g) = self.quotes.lock() else { return };
+        let entry = g
+            .entry(key.to_string())
+            .or_insert_with(|| json!({ "ltp": 0.0, "at": 0, "live": 1 }));
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("oi".to_string(), json!((oi * 100.0).round() / 100.0));
+            obj.insert("chg_oi".to_string(), json!((chg_oi * 100.0).round() / 100.0));
         }
     }
 
@@ -846,7 +923,9 @@ impl MarketState {
         let v = q.get(key)?;
         let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
         let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        if bid > 0.0 && ask > 0.0 && ask >= bid {
+        let bid_qty = v.get("bid_qty").and_then(|x| x.as_i64()).unwrap_or(0);
+        let ask_qty = v.get("ask_qty").and_then(|x| x.as_i64()).unwrap_or(0);
+        if bid > 0.0 && ask > 0.0 && ask >= bid && bid_qty > 0 && ask_qty > 0 {
             Some((bid, ask, age))
         } else {
             None
@@ -857,9 +936,15 @@ impl MarketState {
     /// test can exercise the stale-book guard without sleeping.
     #[cfg(test)]
     pub fn age_book_for_test(&self, key: &str, age_ms: i64) {
+        let at = now_millis() - age_ms.max(0);
         if let Ok(mut m) = self.book_at.lock() {
-            if let Some(at) = m.get_mut(key) {
-                *at = now_millis() - age_ms.max(0);
+            if let Some(slot) = m.get_mut(key) {
+                *slot = at;
+            }
+        }
+        if let Ok(mut g) = self.quotes.lock() {
+            if let Some(obj) = g.get_mut(key).and_then(|v| v.as_object_mut()) {
+                obj.insert("book_at".to_string(), json!(at));
             }
         }
     }
@@ -1075,9 +1160,9 @@ pub async fn quotes_post(
     // Remember the watch set so the daily-candle backfill can fill change_pct
     // for symbols Dhan reports with net_change == 0 (weekends / pre-open).
     st.register_watch(&list);
-    // Any requested security (including option strikes) joins the live-feed
-    // subscription set.
-    mk.register_extra(&list);
+    // Any requested security (including option strikes) joins the canonical
+    // feed-subscription registry (option contracts promoted to Full).
+    st.subscribe_options(&list).await;
     // Serve the cached snapshot immediately and refresh from Dhan in the
     // background (the old app returned cache + refreshed asynchronously), so the
     // sidebar never waits ~2-3s per poll.
@@ -1088,34 +1173,13 @@ pub async fn quotes_post(
         tokio::spawn(async move {
             if let Some(real) = st2.fetch_rest_quotes(&rest_list).await {
                 let mut accepted: HashMap<String, Value> = HashMap::new();
-                for (k, mut v) in real {
-                    // A REST row with no derived close carries no previous close, so it
-                    // must never overwrite a good value already seeded from daily
-                    // candles (that clobber is exactly what zeroed the sidebar after
-                    // hours). Mirror the old app, which only wrote `close > 0` rows.
-                    // Keep the row's fresh LTP/at though: indices (and some equities)
-                    // report net_change == 0 with no previous close, and dropping the
-                    // whole row froze their price and daily-change forever.
-                    let new_close = v.get("close").and_then(|c| c.as_f64()).unwrap_or(0.0);
-                    if new_close <= 0.0 {
-                        let existing_close = mk2
-                            .quotes
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.get(&k).and_then(|e| e.get("close")).and_then(|c| c.as_f64()))
-                            .unwrap_or(0.0);
-                        if existing_close > 0.0 {
-                            let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                            if ltp > 0.0 {
-                                let change = ltp - existing_close;
-                                v["close"] = json!((existing_close * 100.0).round() / 100.0);
-                                v["change"] = json!((change * 100.0).round() / 100.0);
-                                v["change_pct"] =
-                                    json!((change / existing_close * 10000.0).round() / 100.0);
-                            }
-                        } else {
-                            continue;
-                        }
+                for (k, v) in real {
+                    // `set_quote` is the single writer: it keeps the stored
+                    // authoritative close when the REST row omits one and always
+                    // derives change / change_pct as ltp - close.
+                    let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    if ltp <= 0.0 {
+                        continue;
                     }
                     mk2.set_quote(k.clone(), v.clone());
                     // The 1s index poll is now the primary index source on
@@ -1125,10 +1189,8 @@ pub async fn quotes_post(
                         .strip_prefix("IDX_I:")
                         .and_then(|s| s.parse::<i64>().ok())
                     {
-                        if let Some(ltp) = v.get("ltp").and_then(|x| x.as_f64()) {
-                            if ltp > 0.0 {
-                                crate::optionchain::set_index_spot(sid, ltp);
-                            }
+                        if ltp > 0.0 {
+                            crate::optionchain::set_index_spot(sid, ltp);
                         }
                     }
                     accepted.insert(k.clone(), v.clone());
@@ -1278,6 +1340,60 @@ mod tests {
         assert!(ist_session_started(ist(9, 15)));
         assert!(ist_session_started(ist(15, 30)));
         assert!(ist_session_started(ist(23, 30)));
+    }
+
+    #[test]
+    fn depthless_tick_clears_the_book_immediately() {
+        let m = MarketState::new();
+        let key = quote_key(303, "NSE_FNO");
+        // A real two-sided book arrives first.
+        m.set_quote(
+            key.clone(),
+            json!({ "ltp": 100.0, "bid": 99.5, "ask": 100.5, "bid_qty": 5, "ask_qty": 5 }),
+        );
+        assert!(m.book_age_ms(&key).is_some());
+        assert!(m.fresh_book(&key, 5_000).is_some());
+        // A depthless write is authoritative for the book: the stale touch is
+        // dropped at once (never carried as a fossil), while the LTP survives.
+        m.set_quote(key.clone(), json!({ "ltp": 101.0 }));
+        let after = m.quotes.lock().unwrap().get(&key).cloned().unwrap();
+        assert_eq!(after.get("ltp").and_then(|v| v.as_f64()), Some(101.0));
+        assert!(after.get("bid").is_none(), "depthless write must drop bid");
+        assert!(after.get("ask").is_none(), "depthless write must drop ask");
+        assert!(after.get("book_at").is_none(), "depthless write must drop book_at");
+        assert!(m.book_age_ms(&key).is_none());
+        assert!(m.fresh_book(&key, 5_000).is_none());
+        // Volume / OI are cumulative and still carry over an LTP-only packet.
+        m.set_quote(key.clone(), json!({ "ltp": 102.0, "volume": 5000.0, "oi": 1200.0 }));
+        m.set_quote(key.clone(), json!({ "ltp": 103.0 }));
+        let carried = m.quotes.lock().unwrap().get(&key).cloned().unwrap();
+        assert_eq!(carried.get("volume").and_then(|v| v.as_f64()), Some(5000.0));
+        assert_eq!(carried.get("oi").and_then(|v| v.as_f64()), Some(1200.0));
+        assert!(m.fresh_book(&key, 5_000).is_none());
+    }
+
+    #[test]
+    fn change_is_always_ltp_minus_authoritative_close() {
+        let m = MarketState::new();
+        let key = quote_key(404, "NSE_FNO");
+        // A close-only record seeds the authoritative previous close first.
+        m.set_prev_close(&key, 100.0);
+        m.set_quote(key.clone(), json!({ "ltp": 104.0 }));
+        let q = m.quotes.lock().unwrap().get(&key).cloned().unwrap();
+        assert_eq!(q.get("close").and_then(|v| v.as_f64()), Some(100.0));
+        assert_eq!(q.get("change").and_then(|v| v.as_f64()), Some(4.0));
+        assert_eq!(q.get("change_pct").and_then(|v| v.as_f64()), Some(4.0));
+        // A later depthless tick with no close keeps the stored close.
+        m.set_quote(key.clone(), json!({ "ltp": 97.5 }));
+        let q2 = m.quotes.lock().unwrap().get(&key).cloned().unwrap();
+        assert_eq!(q2.get("close").and_then(|v| v.as_f64()), Some(100.0));
+        assert_eq!(q2.get("change").and_then(|v| v.as_f64()), Some(-2.5));
+        // When no close is known the change stays 0 (never fabricated from LTP).
+        let k2 = quote_key(405, "NSE_FNO");
+        m.set_quote(k2.clone(), json!({ "ltp": 50.0 }));
+        let q3 = m.quotes.lock().unwrap().get(&k2).cloned().unwrap();
+        assert_eq!(q3.get("close").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(q3.get("change").and_then(|v| v.as_f64()), Some(0.0));
     }
 
     #[test]

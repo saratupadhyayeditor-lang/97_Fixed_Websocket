@@ -154,9 +154,9 @@ pub struct Contract {
     /// `CE` / `PE` / empty for futures + equity.
     pub option_type: String,
     pub lot: f64,
-    /// `SEM_TICK_SIZE` from the scrip master. Used to snap a percentage-derived
-    /// point trail onto the venue price grid. See `effective_tick` for the
-    /// sanity clamp applied when the master carries an implausible value.
+    /// `SEM_TICK_SIZE` from the scrip master, already converted from the
+    /// master's paise convention to rupees (e.g. `5.0000` -> `0.05`). Used to
+    /// snap a percentage-derived point trail onto the venue price grid.
     pub tick_size: f64,
     /// Dhan trading symbol (kept for logging / fallback matching).
     pub trading_symbol: String,
@@ -318,25 +318,40 @@ fn nearest_expiry_row<'a>(rows: &[&'a FutRow], today: i64) -> Option<&'a FutRow>
         })
 }
 
-/// Clamp a scrip-master tick to a value that is safe for an exchange price.
-///
-/// The master's `SEM_TICK_SIZE` column is authoritative in production, but a
-/// stale/synthetic feed can carry an implausible number (this build's bundled
-/// master reports 5.0 for NSE/BSE options and 10.0 for MCX options). A point
-/// trail snapped to those grids would be wildly coarse, so only accept a tick
-/// in the real exchange range `0.01..=1.0` and fall back to the options tick
-/// (0.05) otherwise.
-pub fn effective_tick(raw: f64) -> f64 {
-    if raw.is_finite() && (0.01..=1.0).contains(&raw) {
-        raw
+/// Accept a tick that is already expressed in rupees when it falls in the
+/// real trading range; anything missing / non-finite / implausible falls back
+/// to the NSE/BSE option tick (0.05).
+pub fn effective_tick(tick: f64) -> f64 {
+    if tick.is_finite() && (0.0001..=10.0).contains(&tick) {
+        tick
     } else {
         0.05
     }
 }
 
+/// Convert the raw `SEM_TICK_SIZE` cell to rupees.
+///
+/// Dhan's master publishes every non-index row in PAISE (`5.0000` = Rs 0.05,
+/// `1.0000` = Rs 0.01, `10.0000` = Rs 0.10, `50.0000` = Rs 0.50, `500.0000` =
+/// Rs 5.00) while INDEX rows are already in RUPEES (`0.0500` = Rs 0.05,
+/// `0.0100` = Rs 0.01). Treating the raw value as rupees made an option tick
+/// read as 5.00 (100x too coarse), so every % stop snapped to a 5-rupee grid.
+fn master_tick_to_rupees(raw: f64, instrument: &str) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.05;
+    }
+    let rupees = if instrument.eq_ignore_ascii_case("INDEX") {
+        raw
+    } else {
+        raw / 100.0
+    };
+    effective_tick(rupees)
+}
+
 /// Venue tick size for a Dhan security id, ready for price snapping. Falls back
 /// to 0.05 (the NSE/BSE/MCX options tick) while the master is still warming or
-/// for an unknown id.
+/// for an unknown id. `Contract.tick_size` is stored already converted to
+/// rupees, so this only applies the sanity clamp.
 pub fn tick_size_for(security_id: i64) -> f64 {
     get()
         .and_then(|s| s.contract(security_id).map(|c| c.tick_size))
@@ -345,11 +360,10 @@ pub fn tick_size_for(security_id: i64) -> f64 {
 }
 
 fn parse_tick(f: &[&str]) -> f64 {
-    effective_tick(
-        f.get(11)
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.05),
-    )
+    match f.get(11).and_then(|v| v.trim().parse::<f64>().ok()) {
+        Some(raw) => master_tick_to_rupees(raw, f.get(3).copied().unwrap_or("")),
+        None => 0.05,
+    }
 }
 
 /// Scrip-master exchange id for an API derivative segment.
@@ -525,34 +539,28 @@ impl Scrip {
         )
     }
 
-    /// Local expiry ladder (old `_scrip_expiries`). Falls back to a cross-listed
-    /// exchange only when the resolved exchange has no options at all, then to
-    /// the futures ladder.
+    /// Local expiry ladder for one exchange. Never crosses to another
+    /// exchange's ladder: an expiry listed only on BSE (e.g. a BSE-only date)
+    /// must not be offered for an NSE lookup. Falls back to the futures rows
+    /// on the same exchange only when the prefix has no option strikes at all
+    /// (commodities whose OPTFUT coverage is partial).
     pub fn expiries_for(&self, prefix: &str, exch: &str) -> Option<Vec<String>> {
         let p = prefix.to_uppercase();
-        if let Some(v) = self.expiries.get(&(exch.to_uppercase(), p.clone())) {
+        let x = exch.to_uppercase();
+        if let Some(v) = self.expiries.get(&(x.clone(), p.clone())) {
             if !v.is_empty() {
                 return Some(v.clone());
             }
         }
-        if self.has_options(&p, exch) == Some(true) {
+        if self.has_options(&p, &x) == Some(true) {
             return None;
         }
-        let mut cross: Vec<String> = Vec::new();
-        for ((x, pp), v) in &self.expiries {
-            if *pp == p && matches!(x.as_str(), "NSE" | "BSE" | "MCX" | "NCDEX") {
-                cross.extend(v.iter().cloned());
-            }
-        }
-        cross.sort();
-        cross.dedup();
-        if !cross.is_empty() {
-            return Some(cross);
-        }
         let mut out: Vec<String> = Vec::new();
-        for ((pp, inst), v) in &self.fo_expiries {
-            if *pp == p && matches!(inst.as_str(), "FUTIDX" | "FUTSTK" | "FUTCOM") {
-                out.extend(v.iter().cloned());
+        for inst in ["FUTIDX", "FUTSTK", "FUTCOM"] {
+            for r in self.fo_rows(&p, inst) {
+                if r.exchange.eq_ignore_ascii_case(&x) {
+                    out.push(r.expiry.clone());
+                }
             }
         }
         out.sort();
@@ -604,49 +612,11 @@ impl Scrip {
         Some((leg.0, leg.1, e.lot))
     }
 
-    fn nearest_expiry(&self, exch: &str, prefix: &str, expiry: &str, strike: f64, ot: &str) -> Option<String> {
-        let req_days = bs::parse_ymd(&normalize_expiry(expiry))?;
-        let today = ist_today();
-        let p = prefix.to_uppercase();
-        let mut best: Option<(i64, String)> = None;
-        for ((x, pp, e), b) in &self.oc {
-            if x != exch || *pp != p {
-                continue;
-            }
-            let has = b
-                .get(&strike_key(strike))
-                .map(|en| {
-                    if ot == "CE" {
-                        en.ce.is_some()
-                    } else {
-                        en.pe.is_some()
-                    }
-                })
-                .unwrap_or(false);
-            if !has {
-                continue;
-            }
-            if let Some(d) = bs::parse_ymd(e) {
-                // Never relax onto a matured series. A stale master still lists
-                // the just-expired expiry, and its leg never quotes, so picking
-                // it silently binds a dead contract (the loss bug this whole
-                // build fixes). Only a not-yet-expired series is a valid
-                // "nearest" replacement for a missing exact expiry.
-                if d < today {
-                    continue;
-                }
-                let diff = (d - req_days).abs();
-                if best.as_ref().map(|(bd, _)| diff < *bd).unwrap_or(true) {
-                    best = Some((diff, e.clone()));
-                }
-            }
-        }
-        best.map(|(_, e)| e)
-    }
-
-    /// Resolve an option contract (old `_resolve_option_security`): exact
-    /// exchange+prefix+expiry+strike first, then the nearest expiry, then a
-    /// cross-listed exchange.
+    /// Resolve an option contract on the scrip master: exact
+    /// exchange+prefix+expiry+strike only. A missing/wrong expiry is never
+    /// silently relaxed to another series or another exchange's listing, so an
+    /// unlisted expiry surfaces as a clear unresolved contract instead of
+    /// binding a different contract.
     pub fn resolve(
         &self,
         symbol_name: &str,
@@ -664,29 +634,12 @@ impl Scrip {
             return None;
         }
         let exp = normalize_expiry(expiry);
+        if exp.is_empty() {
+            return None;
+        }
         let exch = self.fno_exch(segment, &prefix);
-
-        if let Some((sid, sym, lot)) = self.leg_of(exch, &prefix, &exp, strike, &ot) {
-            return Some(Resolved { security_id: sid, lot, trading_symbol: sym, expiry: exp });
-        }
-        // Relaxed match: nearest expiry on the resolved exchange.
-        if let Some(e) = self.nearest_expiry(exch, &prefix, &exp, strike, &ot) {
-            if let Some((sid, sym, lot)) = self.leg_of(exch, &prefix, &e, strike, &ot) {
-                return Some(Resolved { security_id: sid, lot, trading_symbol: sym, expiry: e });
-            }
-        }
-        // Cross-listed exchange fallback (only when resolved exch has none).
-        if self.has_options(&prefix, exch) != Some(true) {
-            for cand in ["NSE", "BSE", "MCX", "NCDEX"] {
-                if cand == exch {
-                    continue;
-                }
-                if let Some((sid, sym, lot)) = self.leg_of(cand, &prefix, &exp, strike, &ot) {
-                    return Some(Resolved { security_id: sid, lot, trading_symbol: sym, expiry: exp });
-                }
-            }
-        }
-        None
+        let (sid, sym, lot) = self.leg_of(exch, &prefix, &exp, strike, &ot)?;
+        Some(Resolved { security_id: sid, lot, trading_symbol: sym, expiry: exp })
     }
 
     fn fo_rows(&self, prefix: &str, instr: &str) -> &[FutRow] {
@@ -1333,6 +1286,16 @@ fn parse_file(path: &Path) -> Option<Scrip> {
                     if sid > 0 {
                         let symbol = f[5].trim().to_uppercase();
                         sc.eq_sid.insert(symbol.clone(), sid);
+                        // The scrip master can reuse a security id across two
+                        // listing rows (e.g. an NSE stock option and a bogus
+                        // NSE commodity option). First retained row wins so a
+                        // later row never clobbers the live contract's fields
+                        // (tick, underlying, expiry).
+                        if let Some(existing) = sc.contracts.get(&sid) {
+                            if !existing.instrument.eq_ignore_ascii_case(inst) {
+                                continue;
+                            }
+                        }
                         sc.contracts.insert(
                             sid,
                             Contract {
@@ -1371,8 +1334,14 @@ fn parse_file(path: &Path) -> Option<Scrip> {
             continue;
         }
         if is_fut {
-            fo_sets.entry((prefix.clone(), inst.to_string())).or_default().push(expiry.clone());
             if let Ok(sid) = f[2].trim().parse::<i64>() {
+                if sc.contracts.contains_key(&sid) {
+                    // Duplicate security id: the retained contract row (e.g. a
+                    // real NSE OPTSTK leg) must never be overwritten by a
+                    // colliding commodity OPTFUT/FUTCOM row.
+                    continue;
+                }
+                fo_sets.entry((prefix.clone(), inst.to_string())).or_default().push(expiry.clone());
                 let lot = f[6].trim().parse::<f64>().unwrap_or(0.0);
                 sc.fo
                     .entry((prefix.clone(), inst.to_string()))
@@ -1407,7 +1376,14 @@ fn parse_file(path: &Path) -> Option<Scrip> {
         if otype != "CE" && otype != "PE" {
             continue;
         }
+        // The retained master can list the same security id under a second
+        // instrument (e.g. an NSE OPTSTK stock leg colliding with a commodity
+        // OPTFUT row); the first option leg owns the id and the option-chain
+        // bucket, so a later row must never clobber it.
         let Ok(sid) = f[2].trim().parse::<i64>() else { continue };
+        if sc.contracts.contains_key(&sid) {
+            continue;
+        }
         sc.opt_ids.insert(sid);
         let Ok(strike) = f[9].trim().parse::<f64>() else { continue };
         if strike <= 0.0 {
@@ -1711,5 +1687,149 @@ mod fno_exch_tests {
             .expect("NIFTY CE must resolve on NSE");
         assert_eq!(n.security_id, 910003);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+
+#[cfg(test)]
+mod exchange_local_expiry_tests {
+    use super::*;
+    use std::io::Write;
+
+    const HEADER: &str = "SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE";
+
+    fn parse_rows(rows: &[&str]) -> Scrip {
+        let path = std::env::temp_dir().join(format!(
+            "scrip_xlocal_{}_{}.csv",
+            std::process::id(),
+            rows.len()
+        ));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            // Full 11+ column layout expected by parse_file.
+            writeln!(
+                f,
+                "SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE"
+            )
+            .unwrap();
+            for r in rows {
+                writeln!(f, "{r}").unwrap();
+            }
+        }
+        let sc = parse_file(&path).expect("scrip parses");
+        let _ = std::fs::remove_file(&path);
+        let _ = HEADER;
+        sc
+    }
+
+    #[test]
+    fn expiry_ladder_and_resolve_stay_on_the_listing_exchange() {
+        let sc = parse_rows(&[
+            "NSE,D,1001,OPTSTK,0,GMRAIRPORT-Dec2026-50-PE,100.0,GMRAIRPORT 50 PUT,2026-12-29 15:30:00,50.00000,PE",
+            "NSE,D,1002,OPTSTK,0,GMRAIRPORT-Dec2026-50-CE,100.0,GMRAIRPORT 50 CALL,2026-12-29 15:30:00,50.00000,CE",
+            "BSE,D,2001,OPTSTK,0,GMRAIRPORT-Dec2026-50-PE,100.0,GMRAIRPORT 50 PUT,2026-12-31 15:30:00,50.00000,PE",
+            "BSE,D,2002,OPTSTK,0,GMRAIRPORT-Dec2026-50-CE,100.0,GMRAIRPORT 50 CALL,2026-12-31 15:30:00,50.00000,CE",
+        ]);
+        assert_eq!(
+            sc.expiries_for("GMRAIRPORT", "NSE"),
+            Some(vec!["2026-12-29".to_string()]),
+            "NSE ladder must not include the BSE-only 2026-12-31 expiry"
+        );
+        assert_eq!(
+            sc.expiries_for("GMRAIRPORT", "BSE"),
+            Some(vec!["2026-12-31".to_string()]),
+            "BSE keeps its own expiry"
+        );
+        // A BSE-only expiry requested on NSE must not resolve (no relaxation
+        // onto NSE 2026-12-29 and no cross-listed BSE leg).
+        assert!(
+            sc.resolve("GMRAIRPORT", "2026-12-31", 50.0, "PE", "NSE_FNO").is_none(),
+            "wrong-exchange expiry must not bind any contract"
+        );
+        // Exact same-exchange lookups still resolve.
+        assert_eq!(
+            sc.resolve("GMRAIRPORT", "2026-12-29", 50.0, "PE", "NSE_FNO")
+                .map(|r| (r.security_id, r.expiry)),
+            Some((1001, "2026-12-29".to_string()))
+        );
+        assert_eq!(
+            sc.resolve("GMRAIRPORT", "2026-12-31", 50.0, "PE", "BSE_FNO")
+                .map(|r| (r.security_id, r.expiry)),
+            Some((2001, "2026-12-31".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod tick_and_duplicate_tests {
+    use super::*;
+    use std::io::Write;
+
+    const HEADER: &str = "SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE,SEM_TICK_SIZE,SEM_EXPIRY_FLAG,SEM_EXCH_INSTRUMENT_TYPE,SEM_SERIES";
+
+    fn parse_rows(tag: &str, rows: &[&str]) -> Scrip {
+        let path = std::env::temp_dir().join(format!(
+            "scrip_tick_{}_{}.csv",
+            tag,
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            writeln!(f, "{HEADER}").unwrap();
+            for r in rows {
+                writeln!(f, "{r}").unwrap();
+            }
+        }
+        let sc = parse_file(&path).expect("scrip parses");
+        let _ = std::fs::remove_file(&path);
+        sc
+    }
+
+    #[test]
+    fn master_tick_paise_converts_to_rupees() {
+        // NSE OPTSTK `5.0000` paise -> Rs 0.05 (not 5.00).
+        assert!((master_tick_to_rupees(5.0, "OPTSTK") - 0.05).abs() < 1e-9);
+        // NSE OPTSTK `1.0000` paise -> Rs 0.01 (IDEA-style Re 1 tick options).
+        assert!((master_tick_to_rupees(1.0, "OPTSTK") - 0.01).abs() < 1e-9);
+        // MCX `50.0000` -> Rs 0.50.
+        assert!((master_tick_to_rupees(50.0, "OPTFUT") - 0.50).abs() < 1e-9);
+        // INDEX rows are already rupees: 0.0500 stays 0.05.
+        assert!((master_tick_to_rupees(0.05, "INDEX") - 0.05).abs() < 1e-9);
+        // Missing / zero tick falls back to the options tick.
+        assert!((master_tick_to_rupees(0.0, "OPTSTK") - 0.05).abs() < 1e-9);
+        assert!((effective_tick(0.0) - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parsed_contract_stores_tick_in_rupees() {
+        let sc = parse_rows(
+            "store",
+            &[
+                "NSE,D,150253,OPTSTK,0,VOLTAS-Dec2026-1200-CE,375.0,VOLTAS 29 DEC 1200 CALL,2026-12-29 14:30:00,1200.00000,CE,5.0000,M,OP,,",
+                "NSE,D,103046,OPTSTK,0,INOXWIND-Dec2026-55-CE,6400.0,INOXWIND 29 DEC 55 CALL,2026-12-29 14:30:00,55.00000,CE,1.0000,M,OP,,",
+            ],
+        );
+        let voltas = sc.contract(150253).expect("VOLTAS contract");
+        assert!((voltas.tick_size - 0.05).abs() < 1e-9, "got {}", voltas.tick_size);
+        let inox = sc.contract(103046).expect("INOXWIND contract");
+        assert!((inox.tick_size - 0.01).abs() < 1e-9, "got {}", inox.tick_size);
+    }
+
+    #[test]
+    fn duplicate_security_id_keeps_the_first_option_leg() {
+        let sc = parse_rows(
+            "dup",
+            &[
+                "NSE,D,130913,OPTSTK,0,INOXWIND-Dec2026-50-CE,6400.0,INOXWIND 29 DEC 50 CALL,2026-12-29 14:30:00,50.00000,CE,1.0000,M,OP,,",
+                "NSE,M,130913,OPTFUT,0,GOLD-29Dec2026-141900-PE,1.0,GOLD 29 DEC 141900 PUT,2026-12-29 20:00:00,141900.00000,PE,50.0000,M,OPTFUT,,",
+            ],
+        );
+        let c = sc.contract(130913).expect("contract");
+        assert_eq!(c.instrument, "OPTSTK");
+        assert_eq!(c.underlying, "INOXWIND");
+        assert!((c.tick_size - 0.01).abs() < 1e-9, "first leg tick kept: {}", c.tick_size);
+        // The bogus commodity leg must not pollute the index/commodity chain.
+        assert!(sc.bucket("NSE", "GOLD", "2026-12-29").is_none());
+        assert!(sc.bucket("NSE", "INOXWIND", "2026-12-29").is_some());
     }
 }

@@ -5,7 +5,7 @@
 //! (which is intentionally in-memory only) and bridges live ticks into the
 //! shared [`MarketState`] quote cache.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -419,18 +419,13 @@ pub struct DhanState {
     /// symbols Dhan's `/marketfeed/quote` reports with `net_change == 0`
     /// (weekends, holidays and pre-open, when the day-close equals the LTP).
     watch: Arc<Mutex<Vec<(i64, String)>>>,
-    /// Option strikes already promoted to Full mode, kept separate from
-    /// [`Self::watch`]. A scanner underlying is registered in `watch` on Ticker
-    /// mode, so using that list to dedup the option hot path would skip the
-    /// Full-mode promotion for any strike whose id was also a scanner
-    /// underlying (leaving its IV/OI/volume permanently missing).
-    option_subs: Arc<Mutex<HashSet<(i64, String)>>>,
-    /// Scanner-underlying instruments already subscribed in Ticker mode. Kept
-    /// apart from [`Self::option_subs`] so a strike can still be promoted from
-    /// Ticker to Full, and cleared whenever a new socket is dialled: the fresh
-    /// connection carries none of the previous socket's instruments, so the
-    /// scanner must re-register its universe on it.
-    scanner_subs: Arc<Mutex<HashSet<(i64, String)>>>,
+    /// The single canonical subscription registry for the live feed:
+    /// `(security_id, exchange_segment) -> FeedMode`. Seeded with the static
+    /// catalog in Ticker mode; option/held contracts are promoted to Full.
+    /// Promotions only ever move upward (a shallower request is ignored), and
+    /// every fresh socket replays this whole map (held legs first), so there
+    /// are no per-path "already subscribed" books to keep in sync or clear.
+    feed_subs: Arc<Mutex<BTreeMap<(i64, String), FeedMode>>>,
     /// Serialises every outbound Dhan data call (quote / candle / option chain /
     /// portfolio) and keeps them >= ~1/s apart. Dhan rate-limits these surfaces
     /// together per user (DH-904 / error 805 "too many requests"); running the
@@ -487,12 +482,6 @@ pub struct DhanState {
     /// the offline -> online edge and reconnect the feed the moment the device
     /// comes back online instead of waiting out a stale circuit-breaker park.
     internet_up: Arc<AtomicBool>,
-    /// Previous-session close per quote key, seeded from the REST quote API and
-    /// the daily-candle backfill. Dhan's feed never sends a PrevClose packet, so
-    /// the live loop reads this map to compute a real change / change_pct on
-    /// every tick instead of publishing close = 0 (which used to clobber the
-    /// sidebar's gain/loss column).
-    closes: Arc<Mutex<HashMap<String, f64>>>,
     /// Last good candle series per `security:exchange:instrument:timeframe`.
     /// The chart, the engine scanners and the data pool all ask for the same
     /// series; caching the result coalesces those duplicate calls and, more
@@ -533,8 +522,13 @@ impl DhanState {
             health: Arc::new(Mutex::new(FeedHealth::default())),
             auth_error: Arc::new(Mutex::new(None)),
             watch: Arc::new(Mutex::new(Vec::new())),
-            option_subs: Arc::new(Mutex::new(HashSet::new())),
-            scanner_subs: Arc::new(Mutex::new(HashSet::new())),
+            feed_subs: Arc::new(Mutex::new(
+                securities()
+                    .into_iter()
+                    .filter(|(sid, exch)| *sid > 0 && exchange_segment(exch).is_some())
+                    .map(|(sid, exch)| ((sid, exch.to_uppercase()), FeedMode::Ticker))
+                    .collect(),
+            )),
             gate: Arc::new(tokio::sync::Mutex::new(GateState::default())),
             seed_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SEEDS)),
             order_read_gate: Arc::new(tokio::sync::Mutex::new(
@@ -545,7 +539,6 @@ impl DhanState {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             feed_starting: Arc::new(AtomicBool::new(false)),
             internet_up: Arc::new(AtomicBool::new(true)),
-            closes: Arc::new(Mutex::new(HashMap::new())),
             candle_cache: Arc::new(Mutex::new(HashMap::new())),
             last_user: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(60))),
             rate_hold: Arc::new(Mutex::new(RateHold::default())),
@@ -683,159 +676,149 @@ impl DhanState {
             .unwrap_or_default()
     }
 
-    /// Register option strikes with the synthetic ticker / REST watch set and,
-    /// when the live feed is running, push them over the feed's control channel
-    /// so they start streaming without reopening the websocket.
+    /// Register instruments in the single canonical feed-subscription registry
+    /// and push any new or promoted entry over the live socket's control channel.
+    /// Modes only ever move upward (Ticker -> Full; a shallower request is a
+    /// no-op), so repeated scanner/warm-up passes cost nothing and can never
+    /// downgrade a contract another path already promoted.
+    fn register_feed_subs(&self, secs: &[(i64, String)], mode: FeedMode) -> usize {
+        let mut fresh: Vec<FeedSubscription> = Vec::new();
+        {
+            let Ok(mut g) = self.feed_subs.lock() else { return 0 };
+            for (sid, exch) in secs {
+                if *sid <= 0 || exch.is_empty() {
+                    continue;
+                }
+                let entry = (*sid, exch.to_uppercase());
+                let Some(seg) = exchange_segment(&entry.1) else { continue };
+                match g.get(&entry) {
+                    Some(cur) if cur.depth() >= mode.depth() => {}
+                    Some(_) => {
+                        g.insert(entry, mode);
+                        fresh.push(FeedSubscription::with_mode(seg, *sid, mode));
+                    }
+                    None => {
+                        g.insert(entry, mode);
+                        fresh.push(FeedSubscription::with_mode(seg, *sid, mode));
+                    }
+                }
+            }
+            // Bound the dynamic book so a long session cannot grow it without
+            // limit. The static catalog + recent instrument history is plenty;
+            // the scanner re-registers active ids on every pass.
+            const MAX_FEED_SUBS: usize = 4_000;
+            if g.len() > MAX_FEED_SUBS {
+                let excess = g.len() - MAX_FEED_SUBS;
+                let drop_keys: Vec<(i64, String)> = g.keys().take(excess).cloned().collect();
+                for k in drop_keys {
+                    g.remove(&k);
+                }
+            }
+        }
+        let n = fresh.len();
+        if !fresh.is_empty() {
+            if let Ok(g) = self.feed_tx.lock() {
+                if let Some(tx) = g.as_ref() {
+                    let _ = tx.send(FeedCommand::Subscribe(fresh));
+                }
+            }
+        }
+        n
+    }
+
+    /// The desired packet mode for a security id: option contracts need the full
+    /// packet (depth, OI, volume, greeks), everything else only needs Ticker.
+    fn feed_mode_for(sid: i64) -> FeedMode {
+        let is_option = crate::optionchain::known_option_sid(sid)
+            || crate::scrip::get().map(|s| s.is_option(sid)).unwrap_or(false);
+        if is_option {
+            FeedMode::Full
+        } else {
+            FeedMode::Ticker
+        }
+    }
+
+    /// Replay the whole registry for a fresh socket: held-position legs first
+    /// (guaranteed Full), then everything else. No trimming of held legs.
+    fn feed_subscription_plan(&self) -> Vec<FeedSubscription> {
+        let held = self.held_legs();
+        let held_keys: std::collections::HashSet<(i64, String)> =
+            held.iter().cloned().collect();
+        let mut subs: Vec<FeedSubscription> = Vec::new();
+        let mut seen: std::collections::HashSet<(i64, String)> =
+            std::collections::HashSet::new();
+        for (sid, exch) in &held {
+            let key = (*sid, exch.to_uppercase());
+            let Some(seg) = exchange_segment(&key.1) else { continue };
+            if seen.insert(key) {
+                subs.push(FeedSubscription::with_mode(seg, *sid, FeedMode::Full));
+            }
+        }
+        let Ok(g) = self.feed_subs.lock() else { return subs };
+        for ((sid, exch), mode) in g.iter() {
+            let key = (*sid, exch.clone());
+            if held_keys.contains(&key) || !seen.insert(key) {
+                continue;
+            }
+            let Some(seg) = exchange_segment(exch) else { continue };
+            let mode = if *mode == FeedMode::Full || Self::feed_mode_for(*sid) == FeedMode::Full {
+                FeedMode::Full
+            } else {
+                *mode
+            };
+            subs.push(FeedSubscription::with_mode(seg, *sid, mode));
+        }
+        subs
+    }
+
+    /// Register instruments for live quotes and, when the feed is running, push
+    /// them over the control channel. Option contracts are promoted to Full;
+    /// other instruments ride Ticker. Also records the watch set used by the
+    /// previous-close backfill.
     pub async fn subscribe_options(&self, secs: &[(i64, String)]) {
         if secs.is_empty() {
             return;
         }
-        self.market.register_extra(secs);
         self.register_watch(secs);
-        let subs: Vec<FeedSubscription> = secs
-            .iter()
-            .filter(|(sid, _)| *sid > 0)
-            .filter_map(|(sid, exch)| {
-                exchange_segment(exch)
-                    .map(|seg| FeedSubscription::with_mode(seg, *sid, feed_mode_for(*sid)))
-            })
-            .collect();
-        if subs.is_empty() {
-            return;
-        }
-        if let Ok(g) = self.feed_tx.lock() {
-            if let Some(tx) = g.as_ref() {
-                let _ = tx.send(FeedCommand::Subscribe(subs));
+        let mut full: Vec<(i64, String)> = Vec::new();
+        let mut ticker: Vec<(i64, String)> = Vec::new();
+        for (sid, exch) in secs {
+            if *sid <= 0 || exch.is_empty() {
+                continue;
             }
+            if Self::feed_mode_for(*sid) == FeedMode::Full {
+                full.push((*sid, exch.clone()));
+            } else {
+                ticker.push((*sid, exch.clone()));
+            }
+        }
+        if !ticker.is_empty() {
+            self.register_feed_subs(&ticker, FeedMode::Ticker);
+        }
+        if !full.is_empty() {
+            self.register_feed_subs(&full, FeedMode::Full);
         }
     }
 
     /// Subscribe the scanner's UNDERLYING universe in Ticker mode (LTP only).
-    ///
-    /// The scanners re-register their whole universe on every pass, and the
-    /// universe only needs an LTP plus the prev-close backfill for its
-    /// gain/loss ranking - no volume, OI or depth. Sending it as Full pulled
-    /// 21-field quote packets for hundreds of underlyings on every pass, which
-    /// is where most of the websocket bandwidth (and the "corrupt message"
-    /// resets that churned the socket) came from. Option strikes still go
-    /// through [`Self::watch_options_now`] in Full mode because IV, OI and the
-    /// order pricing need them.
+    /// Re-registering on every pass is a no-op once an instrument is known.
     pub fn watch_scanner_now(&self, secs: &[(i64, String)]) {
         if secs.is_empty() {
             return;
         }
-        self.market.register_extra(secs);
-        // Only feed the prev-close backfill set; the Ticker subscription has its
-        // own dedup book so it survives a mode mismatch with the option path.
-        {
-            let Ok(mut g) = self.watch.lock() else { return };
-            for (sid, exch) in secs {
-                if *sid <= 0 {
-                    continue;
-                }
-                let entry = (*sid, exch.to_uppercase());
-                if !g.contains(&entry) {
-                    g.push(entry);
-                }
-            }
-            const MAX_WATCH: usize = 8000;
-            if g.len() > MAX_WATCH {
-                let drop_n = g.len() - MAX_WATCH;
-                g.drain(0..drop_n);
-            }
-        }
-        let mut fresh: Vec<(i64, String)> = Vec::new();
-        {
-            let Ok(mut g) = self.scanner_subs.lock() else { return };
-            for (sid, exch) in secs {
-                if *sid <= 0 {
-                    continue;
-                }
-                let entry = (*sid, exch.to_uppercase());
-                if g.insert(entry.clone()) {
-                    fresh.push(entry);
-                }
-            }
-        }
-        if fresh.is_empty() {
-            return;
-        }
-        let subs: Vec<FeedSubscription> = fresh
-            .iter()
-            .filter_map(|(sid, exch)| {
-                exchange_segment(exch).map(|seg| FeedSubscription::with_mode(seg, *sid, FeedMode::Ticker))
-            })
-            .collect();
-        if subs.is_empty() {
-            return;
-        }
-        if let Ok(g) = self.feed_tx.lock() {
-            if let Some(tx) = g.as_ref() {
-                let _ = tx.send(FeedCommand::Subscribe(subs));
-            }
-        }
+        self.register_watch(secs);
+        self.register_feed_subs(secs, FeedMode::Ticker);
     }
 
     /// Synchronous, deduplicated "make sure these strikes are streaming" used by
-    /// the entry hot path (the "+green premium" scan) so its candidate window can
-    /// be quoted without awaiting a REST/feed round-trip. Returns immediately;
-    /// the strikes' ticks land on the websocket on the following packets.
+    /// the entry hot path so its candidate window can be quoted without awaiting
+    /// a REST/feed round-trip. Promotes to Full; never downgrades.
     pub fn watch_options_now(&self, secs: &[(i64, String)]) {
         if secs.is_empty() {
             return;
         }
-        self.market.register_extra(secs);
-        // Register these in the daily-candle backfill set too (the strike's prev
-        // close drives its change%), but dedup the FEED subscription on the
-        // dedicated Full-mode set so a scanner-underlying id still gets promoted.
-        {
-            let Ok(mut g) = self.watch.lock() else { return };
-            for (sid, exch) in secs {
-                if *sid <= 0 {
-                    continue;
-                }
-                let entry = (*sid, exch.to_uppercase());
-                if !g.contains(&entry) {
-                    g.push(entry);
-                }
-            }
-            const MAX_WATCH: usize = 8000;
-            if g.len() > MAX_WATCH {
-                let drop_n = g.len() - MAX_WATCH;
-                g.drain(0..drop_n);
-            }
-        }
-        let mut fresh: Vec<(i64, String)> = Vec::new();
-        {
-            let Ok(mut g) = self.option_subs.lock() else { return };
-            for (sid, exch) in secs {
-                if *sid <= 0 {
-                    continue;
-                }
-                let entry = (*sid, exch.to_uppercase());
-                if g.insert(entry.clone()) {
-                    fresh.push(entry);
-                }
-            }
-        }
-        if fresh.is_empty() {
-            return;
-        }
-        let subs: Vec<FeedSubscription> = fresh
-            .iter()
-            .filter_map(|(sid, exch)| {
-                exchange_segment(exch)
-                    .map(|seg| FeedSubscription::with_mode(seg, *sid, FeedMode::Full))
-            })
-            .collect();
-        if subs.is_empty() {
-            return;
-        }
-        if let Ok(g) = self.feed_tx.lock() {
-            if let Some(tx) = g.as_ref() {
-                let _ = tx.send(FeedCommand::Subscribe(subs));
-            }
-        }
+        self.register_watch(secs);
+        self.register_feed_subs(secs, FeedMode::Full);
     }
 
     /// Read and decay the adaptive hold, returning the instant the gate may next
@@ -1499,48 +1482,16 @@ impl DhanState {
         require_book: bool,
     ) -> Option<HashMap<String, Value>> {
         let client = self.client().await?;
-        let now_check = now_secs();
-        // Reuse anything the websocket built within the last couple of seconds.
-        // The scanner, option chain and chart often ask for the same contracts
-        // at the same moment; without this dedupe each caller spent a slot on
-        // Dhan's account-wide data budget and the extra calls tripped 429s.
-        // Only a fully usable row (live ltp AND a previous close) is reused, so
-        // the prev-close backfill still goes to Dhan for missing closes.
-        let mut cached: HashMap<String, Value> = HashMap::new();
-        let mut pending: Vec<(i64, String)> = Vec::with_capacity(secs.len());
+        // One fresh Dhan snapshot per call: the previous 2s cache reuse mixed a
+        // stale close / stale depth into callers that needed a live touch.
+        let mut pending: Vec<(i64, String)> = Vec::new();
         for (sid, exch) in secs {
-            if *sid <= 0 {
-                continue;
-            }
-            let key = crate::market::quote_key(*sid, exch);
-            let hit = self
-                .market
-                .quotes
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&key).cloned());
-            let reusable = hit
-                .as_ref()
-                .map(|v| {
-                    let at = v.get("at").and_then(|a| a.as_i64()).unwrap_or(0);
-                    let ltp = v.get("ltp").and_then(|l| l.as_f64()).unwrap_or(0.0);
-                    let close = v.get("close").and_then(|c| c.as_f64()).unwrap_or(0.0);
-                    let book_ok = !require_book
-                        || (v.get("bid").and_then(|b| b.as_f64()).unwrap_or(0.0) > 0.0
-                            && v.get("ask").and_then(|a| a.as_f64()).unwrap_or(0.0) > 0.0);
-                    now_check.saturating_sub(at) <= 2 && ltp > 0.0 && close > 0.0 && book_ok
-                })
-                .unwrap_or(false);
-            if reusable {
-                if let Some(v) = hit {
-                    cached.insert(key, v);
-                }
-            } else {
+            if *sid > 0 {
                 pending.push((*sid, exch.clone()));
             }
         }
         if pending.is_empty() {
-            return if cached.is_empty() { None } else { Some(cached) };
+            return None;
         }
         let mut groups: std::collections::BTreeMap<String, Vec<i64>> =
             std::collections::BTreeMap::new();
@@ -1551,7 +1502,7 @@ impl DhanState {
             groups.entry(exch.to_uppercase()).or_default().push(*sid);
         }
         if groups.is_empty() {
-            return if cached.is_empty() { None } else { Some(cached) };
+            return None;
         }
         // Dhan caps `/marketfeed/quote` at 1000 security ids per request
         // ("Requested Number of SecurityId Limit exceeded"). A loaded option
@@ -1597,7 +1548,7 @@ impl DhanState {
             }
         }
         if !any_ok {
-            return if cached.is_empty() { None } else { Some(cached) };
+            return None;
         }
         let now = now_secs();
         let mut out: HashMap<String, Value> = HashMap::new();
@@ -1628,18 +1579,18 @@ impl DhanState {
             } else {
                 0.0
             };
-            let bid = q
+            let (bid, bid_qty) = q
                 .depth
                 .as_ref()
                 .and_then(|d| d.buy.first())
-                .map(|l| l.price)
-                .unwrap_or(0.0);
-            let ask = q
+                .map(|l| (l.price, l.quantity))
+                .unwrap_or((0.0, 0));
+            let (ask, ask_qty) = q
                 .depth
                 .as_ref()
                 .and_then(|d| d.sell.first())
-                .map(|l| l.price)
-                .unwrap_or(0.0);
+                .map(|l| (l.price, l.quantity))
+                .unwrap_or((0.0, 0));
             let mut v = json!({
                 "ltp": round2(ltp),
                 "change": round2(change),
@@ -1657,13 +1608,15 @@ impl DhanState {
             if q.oi > 0.0 {
                 v["oi"] = json!(round2(q.oi));
             }
-            if bid > 0.0 {
+            if bid > 0.0 && bid_qty > 0 {
                 v["bid"] = json!(round2(bid));
+                v["bid_qty"] = json!(bid_qty);
             }
-            if ask > 0.0 {
+            if ask > 0.0 && ask_qty > 0 {
                 v["ask"] = json!(round2(ask));
+                v["ask_qty"] = json!(ask_qty);
             }
-            let book_ok = bid > 0.0 && ask > 0.0 && ask >= bid;
+            let book_ok = bid > 0.0 && ask > 0.0 && ask >= bid && bid_qty > 0 && ask_qty > 0;
             if require_book && !book_ok {
                 // Never hand back a depthless row to an execution caller: drop
                 // any stale carried-forward book on the cache entry so a later
@@ -1673,15 +1626,6 @@ impl DhanState {
             }
             out.insert(quote_key(*sid, exch), v);
         }
-        if require_book {
-            // Cached rows were checked for a finite book above; drop any that
-            // still have none (e.g. a book that expired between check and use).
-            cached.retain(|_, v| {
-                v.get("bid").and_then(|b| b.as_f64()).unwrap_or(0.0) > 0.0
-                    && v.get("ask").and_then(|a| a.as_f64()).unwrap_or(0.0) > 0.0
-            });
-        }
-        out.extend(cached);
         if out.is_empty() {
             None
         } else {
@@ -1697,8 +1641,8 @@ impl DhanState {
     /// delta/theta/gamma/vega. It also resolves the underlying's real spot (the
     /// client never sends one) which both centres the ATM window and feeds the
     /// greeks. Crucially it writes the derived previous close into the live
-    /// feed's [`Self::closes`] map, so the websocket tick path computes a real
-    /// change instead of zeroing it. Without this the chain only populated via
+    /// shared quote record (`set_quote`), so the websocket tick path computes a
+    /// real change instead of zeroing it. Without this the chain only populated via
     /// the shared 1-call/second seed loops, which is why the live columns were
     /// missing / very slow to appear.
     pub async fn seed_chain_quotes(&self, secs: Vec<(i64, String)>, under: i64, under_exch: &str) {
@@ -1740,12 +1684,6 @@ impl DhanState {
                             }
                         }
                     }
-                }
-            }
-            let close = v.get("close").and_then(|c| c.as_f64()).unwrap_or(0.0);
-            if close > 0.0 {
-                if let Ok(mut c) = self.closes.lock() {
-                    c.insert(key.clone(), close);
                 }
             }
             self.market.set_quote(key.clone(), v.clone());
@@ -2026,18 +1964,12 @@ impl DhanState {
                         .and_then(|c| c.as_f64())
                         .filter(|v| *v > 0.0)
                         .unwrap_or(last);
-                    let chg = ltp - prev;
-                    let pct = if prev != 0.0 { chg / prev * 100.0 } else { 0.0 };
-                    // Feed the live loop's prev-close map too, otherwise the next
-                    // tick would republish close = 0 and undo this backfill.
-                    if let Ok(mut c) = self.closes.lock() {
-                        c.insert(key.clone(), prev);
-                    }
+                    // `set_quote` owns close / change / change_pct derivation, so
+                    // the record's authoritative previous close is written once
+                    // and reused by every later live tick.
                     let q = json!({
                         "ltp": round2(ltp),
-                        "change": round2(chg),
                         "close": round2(prev),
-                        "change_pct": round2(pct),
                         "at": now_secs(),
                         "live": 1,
                     });
@@ -2126,32 +2058,12 @@ impl DhanState {
                 if let Some(real) = self.fetch_rest_quotes(&list).await {
                     let mut accepted: HashMap<String, Value> = HashMap::new();
                     for (k, v) in &real {
-                        let close = v.get("close").and_then(|c| c.as_f64()).unwrap_or(0.0);
-                        if close > 0.0 {
-                            if let Ok(mut c) = self.closes.lock() {
-                                c.insert(k.clone(), close);
-                            }
-                        }
-                    }
-                    for (k, v) in &real {
                         // A row with no derived close must never overwrite a good
-                        // value already seeded from the daily-candle backfill.
+                        // value already seeded from the daily-candle backfill, and
+                        // `set_quote` keeps the stored authoritative close anyway.
                         let close = v.get("close").and_then(|c| c.as_f64()).unwrap_or(0.0);
-                        if close <= 0.0 {
-                            let existing_close = self
-                                .market
-                                .quotes
-                                .lock()
-                                .ok()
-                                .and_then(|g| {
-                                    g.get(k)
-                                        .and_then(|e| e.get("close"))
-                                        .and_then(|c| c.as_f64())
-                                })
-                                .unwrap_or(0.0);
-                            if existing_close > 0.0 {
-                                continue;
-                            }
+                        if close <= 0.0 && self.market.prev_close_of(k).is_none() {
+                            continue;
                         }
                         self.market.set_quote(k.clone(), v.clone());
                         accepted.insert(k.clone(), v.clone());
@@ -2279,64 +2191,14 @@ impl DhanState {
         if let Some(prev) = self.take_feed_task() {
             reap_feed_task(prev).await;
         }
-        // The new socket starts with only the bounded initial set, so both
-        // dedup books must forget the previous socket's instruments; otherwise
-        // the scanner and the option hot path would believe their strikes are
-        // still streaming and never re-subscribe them on the fresh connection.
-        if let Ok(mut g) = self.scanner_subs.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.option_subs.lock() {
-            g.clear();
-        }
-        // Bound the initial subscribe set. A reconnect used to replay the whole
-        // accumulated option-strike set (it grew to ~4k over a session), which
-        // Dhan resets as an oversized/abusive subscribe burst. Start with the
-        // base catalog plus only the most recent strikes; the scanner and the
-        // option-chain tab re-register the rest over the live command channel as
-        // they are needed (same path the healthy first connect always used).
-        const MAX_INITIAL_EXTRA: usize = 120;
-        let mut subs = feed_subscriptions();
-        let mut extras = self.market.extra_secs();
-        // Held-position legs are the highest priority and MUST survive the cap:
-        // an open trade's own contract has to be in the fresh socket's initial
-        // set, or its premium never streams after a reconnect and the
-        // executed-trade PnL freezes. Take every open leg first (guaranteed),
-        // then fill the remaining cap with the most-recent non-held strikes.
-        let held = self.held_legs();
-        if !held.is_empty() {
-            let held_set: std::collections::HashSet<(i64, String)> = held.iter().cloned().collect();
-            let recent: Vec<(i64, String)> = {
-                let mut r: Vec<(i64, String)> = extras
-                    .drain(..)
-                    .filter(|e| !held_set.contains(e))
-                    .collect();
-                // Most recent extras sit at the tail; keep the newest tail.
-                let budget = MAX_INITIAL_EXTRA.saturating_sub(held.len());
-                if r.len() > budget {
-                    r.drain(0..r.len() - budget);
-                }
-                r
-            };
-            let mut merged: Vec<(i64, String)> = held;
-            merged.extend(recent);
-            extras = merged;
-        } else if extras.len() > MAX_INITIAL_EXTRA {
-            extras.drain(0..extras.len() - MAX_INITIAL_EXTRA);
-        }
-        // Option strikes registered by the option-chain tab ride along with the
-        // static catalog so they get real websocket ticks too. Only actual
-        // options take Full mode; scanner/underlying ids ride Ticker.
-        for (sid, exch) in extras {
-            if let Some(seg) = exchange_segment(&exch) {
-                if !subs.iter().any(|s| s.security_id == sid.to_string()) {
-                    subs.push(FeedSubscription::with_mode(seg, sid, feed_mode_for(sid)));
-                }
-            }
-        }
+        // Replay the canonical subscription registry for the fresh socket:
+        // every held-position leg first in Full mode (never trimmed), then the
+        // registered catalog/scanner/option set in its current mode. The
+        // registry is the one source of truth, so there are no per-path dedup
+        // books to forget or clear between sockets.
+        let subs = self.feed_subscription_plan();
         let market = self.market.clone();
         let health = self.health.clone();
-        let closes = self.closes.clone();
         let client_id = creds.client_id.clone();
         let token = creds.client.access_token().to_string();
         let token_for_health = token.clone();
@@ -2347,7 +2209,7 @@ impl DhanState {
         }
 
         let task = tokio::spawn(async move {
-            run_feed(client_id, token, subs, market, health, closes, cmd_rx).await;
+            run_feed(client_id, token, subs, market, health, cmd_rx).await;
         });
         if let Ok(mut g) = self.health.lock() {
             g.ws_task = Some(task);
@@ -2534,15 +2396,9 @@ impl DhanState {
                     .filter(|c| c.len() >= 2)
                     .map(|c| c[c.len() - 2].close)
                     .filter(|v| *v > 0.0)
-                    .or_else(|| {
-                        st.closes
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.get(KEY).copied())
-                            .filter(|v| *v > 0.0)
-                    })
+                    .or_else(|| st.market.prev_close_of(KEY))
                     .unwrap_or(0.0);
-                let q = feed_quote(ltp, prev, now_secs() + 19800, 0.0, 0.0, 0.0, 0.0);
+                let q = feed_quote(ltp, prev, now_secs() + 19800, 0.0, 0.0, 0.0, 0.0, 0, 0);
                 let mut batch = HashMap::new();
                 batch.insert(KEY.to_string(), q.clone());
                 st.market.set_quote_owned(KEY.to_string(), q);
@@ -3357,19 +3213,18 @@ fn is_gift_nifty(sec_id: i64, exch: &str) -> bool {
     sec_id == 5024 && exch == "IDX_I"
 }
 
-fn feed_subscriptions() -> Vec<FeedSubscription> {
-    securities()
-        .into_iter()
-        .filter_map(|(sid, exch)| {
-            // Watchlist symbols and indices ride on Ticker mode; Dhan delivers
-            // IDX_I as an Index Packet (response code 1) only in this mode.
-            let mode = FeedMode::Ticker;
-            exchange_segment(&exch).map(|s| FeedSubscription::with_mode(s, sid, mode))
-        })
-        .collect()
-}
-
-fn feed_quote(ltp: f64, close: f64, at: i64, volume: f64, oi: f64, bid: f64, ask: f64) -> Value {
+#[allow(clippy::too_many_arguments)]
+fn feed_quote(
+    ltp: f64,
+    close: f64,
+    at: i64,
+    volume: f64,
+    oi: f64,
+    bid: f64,
+    ask: f64,
+    bid_qty: i32,
+    ask_qty: i32,
+) -> Value {
     let change = if close != 0.0 { ltp - close } else { 0.0 };
     let pct = if close != 0.0 { change / close * 100.0 } else { 0.0 };
     let mut v = json!({
@@ -3388,52 +3243,47 @@ fn feed_quote(ltp: f64, close: f64, at: i64, volume: f64, oi: f64, bid: f64, ask
     if oi > 0.0 {
         v["oi"] = json!(round2(oi));
     }
-    if bid > 0.0 {
+    // A price alone is not a tradeable book: an option quote with a 0 bid/ask
+    // quantity is a stale or empty side at Dhan and must not be published as a
+    // valid two-sided touch. `set_quote` requires bid_qty/ask_qty > 0 to stamp
+    // `book_at`, so a qty-less depth leaves the entry/exit paths refusing to
+    // price off it.
+    if bid > 0.0 && bid_qty > 0 {
         v["bid"] = json!(round2(bid));
+        v["bid_qty"] = json!(bid_qty);
     }
-    if ask > 0.0 {
+    if ask > 0.0 && ask_qty > 0 {
         v["ask"] = json!(round2(ask));
+        v["ask_qty"] = json!(ask_qty);
     }
     v
 }
 
-/// Build a live quote for one tick, merging the accumulated Volume / OI / Bid /
-/// Ask extras and inferring IV + delta + vega for option strikes (Dhan's feed
-/// carries no IV, so the old app inverted Black-Scholes from the live premium on
-/// every tick, throttled to ~4/sec per strike).
+/// Build a live quote for one tick. Previous close comes only from the record's
+/// authoritative close (`market.prev_close_of`); `set_quote` then derives
+/// change / change_pct as `ltp - close`. Volume / OI / a valid two-sided book
+/// ride on this tick only - there is no cross-packet carry of depth. IV / greeks
+/// are inferred for option strikes (Dhan's feed carries no IV, throttled).
+#[allow(clippy::too_many_arguments)]
 fn live_quote(
     key: &str,
     sid: i64,
     ltp: f64,
     now: i64,
-    closes: &HashMap<String, f64>,
     market: &MarketState,
-    extras: &HashMap<String, (f64, f64, f64, f64)>,
+    volume: f64,
+    oi: f64,
+    bid: f64,
+    ask: f64,
+    bid_qty: i32,
+    ask_qty: i32,
     iv_at: &mut HashMap<String, Instant>,
     oi_base: &mut HashMap<String, f64>,
 ) -> Value {
-    // Dhan's feed never sends a PrevClose packet, so the authoritative previous
-    // close comes from the REST / daily-candle seed map. When a symbol is missing
-    // there, fall back to the last cached close so a live tick can never zero out
-    // an already-good change / change_pct.
-    let mut close = closes.get(key).copied().unwrap_or(0.0);
-    if close <= 0.0 {
-        close = market
-            .quotes
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.get(key)
-                    .and_then(|e| e.get("close"))
-                    .and_then(|c| c.as_f64())
-            })
-            .unwrap_or(0.0);
-    }
-    let (vol, oi, bid, ask) = extras.get(key).copied().unwrap_or((0.0, 0.0, 0.0, 0.0));
-    let mut q = feed_quote(ltp, close, now, vol, oi, bid, ask);
+    let close = market.prev_close_of(key).unwrap_or(0.0);
+    let mut q = feed_quote(ltp, close, now, volume, oi, bid, ask, bid_qty, ask_qty);
     // Dhan's feed carries no previous-OI packet, so seed the OI baseline from the
-    // first OI seen this session and derive the live change against it. This keeps
-    // "Chg OI" ticking on the websocket instead of polling the REST chain.
+    // first OI seen this session and derive the live change against it.
     if oi > 0.0 {
         let base = *oi_base.entry(key.to_string()).or_insert(oi);
         if base > 0.0 {
@@ -3459,31 +3309,12 @@ fn live_quote(
     q
 }
 
-/// [`live_quote`] with the shared previous-close map locked for the duration of
-/// the call (the REST seeder writes the same map from another task).
-#[allow(clippy::too_many_arguments)]
-fn live_quote_locked(
-    closes: &Arc<Mutex<HashMap<String, f64>>>,
-    key: &str,
-    sid: i64,
-    ltp: f64,
-    now: i64,
-    market: &MarketState,
-    extras: &HashMap<String, (f64, f64, f64, f64)>,
-    iv_at: &mut HashMap<String, Instant>,
-    oi_base: &mut HashMap<String, f64>,
-) -> Value {
-    let guard = closes.lock().unwrap_or_else(|e| e.into_inner());
-    live_quote(key, sid, ltp, now, &guard, market, extras, iv_at, oi_base)
-}
-
 async fn run_feed(
     client_id: String,
     token: String,
     subs: Vec<FeedSubscription>,
     market: MarketState,
     health: Arc<Mutex<FeedHealth>>,
-    closes: Arc<Mutex<HashMap<String, f64>>>,
     cmd_rx: mpsc::UnboundedReceiver<FeedCommand>,
 ) {
     let count = subs.len();
@@ -3503,9 +3334,6 @@ async fn run_feed(
         g.subscribed = count;
     }
 
-    // Accumulated (volume, oi, bid, ask) per quote key so a Ticker/Quote packet
-    // keeps the Full-mode extras already received for the same strike.
-    let mut extras: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
     let mut iv_at: HashMap<String, Instant> = HashMap::new();
     let mut oi_base: HashMap<String, f64> = HashMap::new();
     let mut pending: HashMap<String, Value> = HashMap::new();
@@ -3587,16 +3415,23 @@ async fn run_feed(
                 }
                 match pkt {
                     FeedPacket::PrevClose { segment, security_id, prev_close, .. } => {
-                        if let Some(exch) = segment_exchange(segment) {
-                            if let Ok(mut g) = closes.lock() {
-                                g.insert(quote_key(security_id as i64, exch), prev_close as f64);
+                        if (prev_close as f64) > 0.0 {
+                            if let Some(exch) = segment_exchange(segment) {
+                                market.set_prev_close(
+                                    &quote_key(security_id as i64, exch),
+                                    prev_close as f64,
+                                );
                             }
                         }
                     }
                     FeedPacket::Oi { segment, security_id, oi } => {
                         if let Some(exch) = segment_exchange(segment) {
                             let key = quote_key(security_id as i64, exch);
-                            extras.entry(key).or_insert((0.0, 0.0, 0.0, 0.0)).1 = oi as f64;
+                            let oi = oi as f64;
+                            if oi > 0.0 {
+                                let base = *oi_base.entry(key.clone()).or_insert(oi);
+                                market.patch_oi(&key, oi, oi - base);
+                            }
                         }
                     }
                     FeedPacket::Ticker { segment, security_id, ltp, .. } => {
@@ -3605,7 +3440,7 @@ async fn run_feed(
                                 continue;
                             }
                             let key = quote_key(security_id as i64, exch);
-                            let q = live_quote_locked(&closes, &key, security_id as i64, ltp as f64, now, &market, &extras, &mut iv_at, &mut oi_base);
+                            let q = live_quote(&key, security_id as i64, ltp as f64, now, &market, 0.0, 0.0, 0.0, 0.0, 0, 0, &mut iv_at, &mut oi_base);
                             if key.starts_with("IDX_I:") {
                                 crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
                             }
@@ -3614,14 +3449,18 @@ async fn run_feed(
                             pending.insert(key, q);
                         }
                     }
-                    FeedPacket::Quote { segment, security_id, ltp, volume, .. } => {
+                    FeedPacket::Quote { segment, security_id, ltp, volume, day_close, .. } => {
                         if let Some(exch) = segment_exchange(segment) {
                             if is_gift_nifty(security_id as i64, exch) {
                                 continue;
                             }
                             let key = quote_key(security_id as i64, exch);
-                            extras.entry(key.clone()).or_insert((0.0, 0.0, 0.0, 0.0)).0 = volume as f64;
-                            let q = live_quote_locked(&closes, &key, security_id as i64, ltp as f64, now, &market, &extras, &mut iv_at, &mut oi_base);
+                            // Dhan's `day_close` on the quote packet is the
+                            // previous session close (their "Close" field).
+                            if (day_close as f64) > 0.0 {
+                                market.set_prev_close(&key, day_close as f64);
+                            }
+                            let q = live_quote(&key, security_id as i64, ltp as f64, now, &market, volume as f64, 0.0, 0.0, 0.0, 0, 0, &mut iv_at, &mut oi_base);
                             if key.starts_with("IDX_I:") {
                                 crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
                             }
@@ -3630,26 +3469,34 @@ async fn run_feed(
                             pending.insert(key, q);
                         }
                     }
-                    FeedPacket::Full { segment, security_id, ltp, volume, oi, depth, .. } => {
+                    FeedPacket::Full { segment, security_id, ltp, volume, oi, day_close, depth, .. } => {
                         if let Some(exch) = segment_exchange(segment) {
                             if is_gift_nifty(security_id as i64, exch) {
                                 continue;
                             }
                             let key = quote_key(security_id as i64, exch);
-                            let (bid, ask) = depth
+                            if (day_close as f64) > 0.0 {
+                                market.set_prev_close(&key, day_close as f64);
+                            }
+                            let (bid, ask, bid_qty, ask_qty) = depth
                                 .first()
-                                .map(|d| (d.bid_price as f64, d.ask_price as f64))
-                                .unwrap_or((0.0, 0.0));
-                            let e = extras.entry(key.clone()).or_insert((0.0, 0.0, 0.0, 0.0));
-                            e.0 = volume as f64;
-                            e.1 = oi as f64;
-                            if bid > 0.0 {
-                                e.2 = bid;
+                                .map(|d| {
+                                    (
+                                        d.bid_price as f64,
+                                        d.ask_price as f64,
+                                        d.bid_qty,
+                                        d.ask_qty,
+                                    )
+                                })
+                                .filter(|(b, a, bq, aq)| {
+                                    *b > 0.0 && *a > 0.0 && a >= b && *bq > 0 && *aq > 0
+                                })
+                                .unwrap_or((0.0, 0.0, 0, 0));
+                            if (oi as f64) > 0.0 {
+                                let base = *oi_base.entry(key.clone()).or_insert(oi as f64);
+                                market.patch_oi(&key, oi as f64, oi as f64 - base);
                             }
-                            if ask > 0.0 {
-                                e.3 = ask;
-                            }
-                            let q = live_quote_locked(&closes, &key, security_id as i64, ltp as f64, now, &market, &extras, &mut iv_at, &mut oi_base);
+                            let q = live_quote(&key, security_id as i64, ltp as f64, now, &market, volume as f64, oi as f64, bid, ask, bid_qty, ask_qty, &mut iv_at, &mut oi_base);
                             if key.starts_with("IDX_I:") {
                                 crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
                             }
@@ -3802,28 +3649,6 @@ fn exchange_segment(s: &str) -> Option<ExchangeSegment> {
     })
 }
 
-/// Feed depth for a security: only real OPTION contracts need the full packet
-/// (IV from depth, OI, volume, greeks). Everything else - indices, cash
-/// equities, underlying spot ids and commodity futures - is priced from the LTP
-/// alone, so subscribing it in Ticker mode is enough.
-///
-/// This is the single biggest CPU saver on the 2-core host: the option hot path
-/// used to push its entire window (spot underlying + every strike + scanner
-/// ids) through Full mode, so every one of the ~900 live instruments arrived as
-/// a 60+ byte multi-field packet that `live_quote` then turned into JSON (plus
-/// Black-Scholes greeks) on each tick. Restricting Full to actual options cuts
-/// both the parse volume and the per-tick JSON/greeks work for the underlying
-/// and scanner universe, which is what was saturating both tokio workers.
-fn feed_mode_for(sid: i64) -> FeedMode {
-    let is_option = crate::optionchain::known_option_sid(sid)
-        || crate::scrip::get().map(|s| s.is_option(sid)).unwrap_or(false);
-    if is_option {
-        FeedMode::Full
-    } else {
-        FeedMode::Ticker
-    }
-}
-
 /// The alternate option instrument type Dhan may accept when the scrip-master /
 /// resolved one returns no intraday bars: index options (OPTIDX) sometimes only
 /// answer as OPTSTK and vice versa. Returns `None` for non-option instruments.
@@ -3953,25 +3778,36 @@ mod live_quote_tests {
     #[test]
     fn live_quote_derives_chg_oi_from_first_seen_baseline() {
         let market = MarketState::new();
-        let mut closes: HashMap<String, f64> = HashMap::new();
-        closes.insert("IDX_I:13".to_string(), 100.0);
-        let mut extras: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
-        extras.insert("IDX_I:13".to_string(), (0.0, 1200.0, 0.0, 0.0));
+        market.set_prev_close("IDX_I:13", 100.0);
         let mut iv_at: HashMap<String, Instant> = HashMap::new();
         let mut oi_base: HashMap<String, f64> = HashMap::new();
 
         // First OI seen seeds the baseline, so the change starts at zero.
         let q = live_quote(
-            "IDX_I:13", 13, 101.0, 0, &closes, &market, &extras, &mut iv_at, &mut oi_base,
+            "IDX_I:13", 13, 101.0, 0, &market, 0.0, 1200.0, 0.0, 0.0, 0, 0, &mut iv_at, &mut oi_base,
         );
         assert_eq!(q.get("chg_oi").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(q.get("close").and_then(|v| v.as_f64()), Some(100.0));
+        assert_eq!(q.get("change").and_then(|v| v.as_f64()), Some(1.0));
 
         // A later tick measures against the seeded baseline, not the last tick.
-        extras.insert("IDX_I:13".to_string(), (0.0, 1500.0, 0.0, 0.0));
         let q2 = live_quote(
-            "IDX_I:13", 13, 101.0, 0, &closes, &market, &extras, &mut iv_at, &mut oi_base,
+            "IDX_I:13", 13, 101.0, 0, &market, 0.0, 1500.0, 0.0, 0.0, 0, 0, &mut iv_at, &mut oi_base,
         );
         assert_eq!(q2.get("chg_oi").and_then(|v| v.as_f64()), Some(300.0));
+    }
+
+    #[test]
+    fn live_quote_without_an_authoritative_close_never_fabricates_one() {
+        let market = MarketState::new();
+        let mut iv_at: HashMap<String, Instant> = HashMap::new();
+        let mut oi_base: HashMap<String, f64> = HashMap::new();
+        let q = live_quote(
+            "NSE_FNO:999", 999, 42.0, 0, &market, 0.0, 0.0, 0.0, 0.0, 0, 0, &mut iv_at, &mut oi_base,
+        );
+        assert_eq!(q.get("close").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(q.get("change").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(q.get("change_pct").and_then(|v| v.as_f64()), Some(0.0));
     }
 }
 
@@ -4215,21 +4051,21 @@ mod rate_hold_tests {
         if let Ok(mut g) = st.feed_tx.lock() {
             *g = Some(tx);
         }
+        // 11536 is in the static catalog, so the canonical registry already
+        // holds it in Ticker mode: a scanner pass is a pure no-op.
         st.watch_scanner_now(&[(11536, "NSE_EQ".to_string())]);
-        let first = rx.try_recv().expect("scanner subscribe must be sent");
-        let FeedCommand::Subscribe(first) = first else { panic!("expected subscribe") };
-        assert_eq!(first[0].mode, FeedMode::Ticker);
-        // Re-running the scanner pass is deduplicated (no socket churn).
-        st.watch_scanner_now(&[(11536, "NSE_EQ".to_string())]);
-        assert!(rx.try_recv().is_err(), "repeat scanner pass must not resubscribe");
-        // The strike path must still promote the same id to Full.
+        assert!(rx.try_recv().is_err(), "catalog Ticker registration must not resend");
+        // A strike path promoting the same id must emit exactly one Full
+        // subscribe, and repeating it must be deduplicated.
         st.watch_options_now(&[(11536, "NSE_EQ".to_string())]);
         let promote = rx.try_recv().expect("Full promotion must be sent");
         let FeedCommand::Subscribe(promote) = promote else { panic!("expected subscribe") };
         assert_eq!(promote[0].mode, FeedMode::Full);
-        // ...and its own dedup keeps it from re-sending on the next tick.
         st.watch_options_now(&[(11536, "NSE_EQ".to_string())]);
         assert!(rx.try_recv().is_err(), "repeat strike pass must not resubscribe");
+        // A later shallower request must never downgrade the Full contract.
+        st.watch_scanner_now(&[(11536, "NSE_EQ".to_string())]);
+        assert!(rx.try_recv().is_err(), "scanner pass must never downgrade Full");
     }
 }
 

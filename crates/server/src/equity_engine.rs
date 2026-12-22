@@ -60,24 +60,21 @@ pub struct Settings {
     /// running profit. `0` disables it (only the fixed stop applies).
     pub trail_sl_on: bool,
     pub trail_sl_pct: f64,
-    /// Net Take-Profit switch. When ON, a trade arms the moment its NET profit
-    /// peak crosses `net_tp_min` rupees, then books the position once the net
-    /// profit gives back `net_tp_giveback_pct` percent of that peak.
+    /// Net Take-Profit switch. When ON, a trade exits the moment its GROSS
+    /// running P&L (pre-charges) reaches `net_tp_min` rupees; charges are
+    /// deducted after the exit. Give-back % is ignored (hard target).
     pub net_tp_on: bool,
-    /// Net-TP activation floor (rupees). The give-back exit only arms after the
-    /// net-profit peak has reached this many rupees. `0` disables the exit.
+    /// Net-TP hard target in rupees (gross running P&L). `0` disables it.
     pub net_tp_min: f64,
-    /// Percent of the net-profit peak to give back before booking. `0` (or a
-    /// blank field) means the automatic 25% default.
+    /// Legacy give-back percentage. Accepted for compatibility but ignored:
+    /// Net TP is a hard target now.
     pub net_tp_giveback_pct: f64,
-    /// Charge-based Net-TP (per trade). When ON, every executed trade's Net-TP
-    /// activation floor is set to `net_tp_charges_mult` x that trade's OWN
-    /// round-trip delivery charges (computed at entry for its qty), instead of
-    /// the global `net_tp_min`. The rest of Net TP is unchanged and judged on
-    /// the LIVE running net profit. OFF keeps the normal Net TP exactly as-is.
+    /// Charge-based Net-TP (per trade). When ON, every executed trade gets a
+    /// hard target = `net_tp_charges_mult` x that trade's OWN estimated
+    /// round-trip delivery charges (frozen at entry for its qty). Whichever
+    /// enabled target (global / per-trade) is lower fires first.
     pub net_tp_charges_on: bool,
-    /// Multiplier for `net_tp_charges_on`. `0` (or blank) means the automatic 5x
-    /// default. Target = multiplier x round-trip charges (charges NOT added again).
+    /// Multiplier for `net_tp_charges_on`. `0` = automatic 5x default.
     pub net_tp_charges_mult: f64,
     /// Daily square-off: exit EVERY open position at a fixed IST time each day
     /// so the freed margin is redeployed into the freshest, highest-probability
@@ -195,15 +192,17 @@ pub struct Trade {
     /// Live percentage trail stop level (0 = not armed yet). Ratchets only
     /// upward behind the peak profit, so it is safe to persist.
     pub trail_stop: f64,
-    /// Peak NET rupee profit seen so far, for the Net Take-Profit give-back.
+    /// Peak GROSS rupee profit seen so far, for the Trail SL / Net TP hard
+    /// target. Trail SL gives back a % of this peak.
     pub net_peak: f64,
     /// Current net rupee profit at the last mark (gross minus round-trip
-    /// delivery charges), shown in the UI so the operator can see the number
-    /// Net TP is watching.
+    /// delivery charges), shown in the UI. Display-only for exit rules: all
+    /// exits evaluate GROSS running P&L (the number the row displays) and
+    /// charges are deducted at close.
     pub net_now: f64,
-    /// Charge-based Net-TP per-trade target (multiplier x this trade's own
-    /// round-trip charges), frozen at entry. `0` = feature off / not stamped,
-    /// so the global `net_tp_min` Net TP applies exactly as before.
+    /// Charge-based Net-TP hard target (multiplier x this trade's own
+    /// round-trip charges), frozen at entry in rupees of GROSS running P&L.
+    /// `0` = feature off / not stamped, so the global `net_tp_min` applies.
     pub net_tp_target: f64,
     /// The round-trip charge total the target was derived from (UI display).
     pub net_tp_charges: f64,
@@ -410,8 +409,7 @@ fn load(mode: &str) -> EngineState {
         if st.settings.trail_sl_pct <= 0.0 || st.settings.trail_sl_pct > 40.0 {
             st.settings.trail_sl_pct = 20.0;
         }
-        // Net take-profit only makes sense against a rupee target; arm it only
-        // when the book already carries a positive one.
+        // Net take-profit only makes sense against a positive rupee target.
         if st.settings.net_tp_min > 0.0 {
             st.settings.net_tp_on = true;
         }
@@ -533,40 +531,34 @@ fn breadth_pct(rows: &[Value]) -> f64 {
 /// Percentage trailing stop: give back `pct` percent of the RUNNING profit.
 /// Only meaningful once `peak` is positive, so the stop never arms off entry.
 /// Delivery equity is long-only here, so the formula only needs the buy side.
-/// Percentage Trail SL give-back (net-profit based, like Net TP but with no
-/// rupee floor): arms the moment the trade is in net profit, then books once the
-/// live net gives back `pct` percent of its peak. Never acts in a loss.
-fn equity_trail_sl_giveback_hit(net_now: f64, net_peak: f64, pct: f64) -> bool {
-    if net_peak <= 0.0 || pct <= 0.0 || pct >= 100.0 {
+/// Both inputs are GROSS rupee P&L (pre-charges), the same number the
+/// executed-trade row displays; charges are deducted once the exit fills.
+fn equity_trail_sl_giveback_hit(gross_now: f64, gross_peak: f64, pct: f64) -> bool {
+    if gross_peak <= 0.0 || pct <= 0.0 || pct >= 100.0 {
         return false;
     }
-    net_now <= net_peak * (1.0 - pct / 100.0)
+    gross_now <= gross_peak * (1.0 - pct / 100.0)
 }
 
-/// Net Take-Profit give-back exit. The trade arms once its NET-profit peak has
-/// reached `floor` rupees, then books the moment the live net profit gives back
-/// `giveback_pct` percent of that peak (e.g. floor 500, peak 600, 20% -> exit at
-/// 480). A non-positive or out-of-range percent falls back to the 25% default.
-fn equity_net_tp_giveback_hit(
-    net_now: f64,
-    net_peak: f64,
-    floor: f64,
-    giveback_pct: f64,
-) -> bool {
-    if floor <= 0.0 || net_peak < floor {
-        return false;
+/// Charge-based Net-TP hard target for a fresh long equity trade: `mult` times
+/// the trade's OWN estimated round-trip delivery charges (entry+exit at `entry`
+/// for `qty`). Returns `(target, charges)` when the feature is ON and charges
+/// resolve; `mult <= 0` means the automatic 5x default. Target is in rupees of
+/// GROSS running P&L and is frozen at entry.
+fn equity_net_tp_charges_target(settings: &Settings, entry: f64, qty: i64) -> Option<(f64, f64)> {
+    if !settings.net_tp_charges_on {
+        return None;
     }
-    let pct = if giveback_pct > 0.0 && giveback_pct < 100.0 {
-        giveback_pct
+    let mult = if settings.net_tp_charges_mult > 0.0 {
+        settings.net_tp_charges_mult
     } else {
-        25.0
+        5.0
     };
-    // Give-back line floored at the activation floor: once armed the exit never
-    // realises below the operator's minimum. A peak barely above the floor exits
-    // AT the floor, not 25% under it; only a peak well above the floor trails at
-    // peak*(1-pct).
-    let give = net_peak * (1.0 - pct / 100.0);
-    net_now <= give.max(floor)
+    let charges = equity_charges(entry, entry, qty);
+    if charges <= 0.0 {
+        return None;
+    }
+    Some((round2((mult * charges).max(0.0)), round2(charges)))
 }
 
 /// Round-trip delivery charges for a long equity trade. Reuses the realtime
@@ -750,9 +742,10 @@ fn view(mode: &str) -> Value {
     let effective_capital = engine_capital(mode, st.settings.capital);
     let shared_cap = crate::shared_margin::cap_for(if mode == "live" { "equitylive" } else { "equitypaper" });
     // Per-trade charges are recomputed on read so the UI can show exactly what a
-    // trade paid. Closed trades already store a NET pnl (charges deducted at
-    // close), so netPnl there is just pnl; open trades mark the round trip at the
-    // live price, which is the same number Net TP watches.
+    // trade paid. Closed trades already store a NET pnl (gross minus the real
+    // round-trip charges deducted at close), so netPnl there is just pnl; open
+    // trades mark the round trip at the live price for display only - all exit
+    // rules evaluate GROSS running P&L (pre-charges).
     let trades: Vec<Value> = trades
         .iter()
         .map(|t| {
@@ -1521,20 +1514,14 @@ async fn enter_one(
         trade.target,
         trade.stop
     );
-    // Charge-based Net TP: freeze THIS trade's target (multiplier x its own
-    // round-trip delivery charges) at entry so it stays fixed for the life of
-    // the trade. Until stamped it is 0 and the normal Net TP applies.
-    if s.settings.net_tp_charges_on {
-        let mult = if s.settings.net_tp_charges_mult > 0.0 {
-            s.settings.net_tp_charges_mult
-        } else {
-            5.0
-        };
-        let charges = equity_charges(trade.entry_price, trade.entry_price, trade.qty);
-        if charges > 0.0 {
-            trade.net_tp_target = round2((mult * charges).max(0.0));
-            trade.net_tp_charges = round2(charges);
-        }
+    // Charge-based Net TP: freeze THIS trade's hard target (multiplier x its
+    // own round-trip delivery charges) at entry so it stays fixed for the life
+    // of the trade. Zero until stamped -> normal global Net TP applies.
+    if let Some((target, charges)) =
+        equity_net_tp_charges_target(&s.settings, trade.entry_price, trade.qty)
+    {
+        trade.net_tp_target = target;
+        trade.net_tp_charges = charges;
     }
     s.trades.push(trade);
     log(&mut s, msg.clone());
@@ -1664,16 +1651,18 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
                     t.peak_price = round2(px);
                 }
                 // Net P&L is always computed so the UI can show it even when
-                // Net TP is off; the peak feeds both Net TP and the Trail SL
-                // give-back, so it is tracked when either switch is on.
-                let net = round2(
-                    (px - t.entry_price) * t.qty as f64 - equity_charges(t.entry_price, px, t.qty),
-                );
+                // Net TP is off; the peak feeds the Net TP hard target and the
+                // Trail SL give-back, so it tracks the GROSS running P&L (the
+                // displayed number) when any of those switches is on.
+                let gross = round2((px - t.entry_price) * t.qty as f64);
+                let net = round2(gross - equity_charges(t.entry_price, px, t.qty));
                 t.net_now = net;
-                if (settings.net_tp_on || settings.net_tp_charges_on || settings.trail_sl_on)
-                    && net > t.net_peak
+                if (settings.net_tp_on
+                    || settings.net_tp_charges_on
+                    || settings.trail_sl_on)
+                    && gross > t.net_peak
                 {
-                    t.net_peak = net;
+                    t.net_peak = gross;
                 }
             }
         }
@@ -1719,30 +1708,26 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
             .and_then(|x| x.as_str())
             .unwrap_or("");
         let days = (today_ist() - (t.opened_at + 19_800) / 86_400).max(0);
-        // Net Take-Profit give-back: armed once the net peak crosses the rupee
-        // floor, exits when the live net gives back the set percentage of peak.
-        let net_now = round2(
-            (px - t.entry_price) * t.qty as f64 - equity_charges(t.entry_price, px, t.qty),
-        );
-        // Charge-based Net TP: a trade stamped at entry with its own charges x
-        // multiplier target uses that per-trade floor and is armed even when the
-        // global Net TP switch is off. Otherwise the normal global Net TP applies
-        // exactly as before (judged on the live running net profit).
-        let (net_tp_armed, net_tp_floor) = crate::realtime::resolve_net_tp_floor(
+        // Every exit rule below evaluates against the GROSS rupee running P&L
+        // (pre-charges) of the executed-trade row; charges are deducted only
+        // once the exit fills and is booked in the closed ledger.
+        let gross_now = round2((px - t.entry_price) * t.qty as f64);
+        let net_now = round2(gross_now - equity_charges(t.entry_price, px, t.qty));
+        // Net Take-Profit (hard target): every enabled target (global
+        // `net_tp_min`, per-trade charge-based) is a rupee target on GROSS
+        // running P&L; the lowest enabled target fires first and the trade
+        // exits the moment gross P&L touches it. No give-back.
+        let (net_tp_armed, net_tp_target) = crate::realtime::resolve_net_tp_floor(
             settings.net_tp_charges_on && t.net_tp_target > 0.0,
             t.net_tp_target,
             settings.net_tp_on,
             settings.net_tp_min,
         );
-        let hit_net_tp = net_tp_armed
-            && equity_net_tp_giveback_hit(
-                net_now,
-                t.net_peak,
-                net_tp_floor,
-                settings.net_tp_giveback_pct,
-            );
+        let hit_net_tp = net_tp_armed && crate::realtime::net_tp_target_hit(gross_now, net_tp_target);
+        // Trail SL give-back: arms once the trade is in gross profit, exits
+        // when the live gross gives back the set percentage of its peak.
         let hit_trail = settings.trail_sl_on
-            && equity_trail_sl_giveback_hit(net_now, t.net_peak, settings.trail_sl_pct);
+            && equity_trail_sl_giveback_hit(gross_now, t.net_peak, settings.trail_sl_pct);
         let reason = if daily_due && t.opened_date != today {
             Some("Daily square-off (scheduled)")
         } else if px <= t.stop {
@@ -1753,7 +1738,7 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
             Some("Trailing stop hit")
         } else if hit_net_tp {
             Some("Net take-profit")
-        } else if settings.auto_exit && status == "Avoid" && net_now < 0.0 {
+        } else if settings.auto_exit && status == "Avoid" && gross_now < 0.0 {
             // Only cut a LOSING name on a research downgrade. A trade that is
             // already in profit is managed by its own target/trail, so a
             // 12-month research wobble must not book a winner out early.
@@ -2301,7 +2286,7 @@ mod tests {
 
     #[test]
     fn trail_sl_giveback_arms_in_profit_only() {
-        // No net profit / in loss -> never armed.
+        // No gross profit / in loss -> never armed.
         assert!(!equity_trail_sl_giveback_hit(-50.0, -10.0, 20.0));
         assert!(!equity_trail_sl_giveback_hit(0.0, 0.0, 20.0));
         // In profit: 10% off a 100 peak is inside the 20% band -> hold.
@@ -2314,30 +2299,53 @@ mod tests {
     }
 
     #[test]
-    fn net_tp_arms_at_floor_then_exits_on_giveback() {
-        // Below the floor the exit never arms.
-        assert!(!equity_net_tp_giveback_hit(0.0, 400.0, 500.0, 20.0));
-        // Peak crossed 500. Give-back line (600 - 20% = 480) is floored at the
-        // activation floor, so the exit never realises below ₹500: a dip to 500
-        // already triggers (it does not ride down to 480).
-        assert!(equity_net_tp_giveback_hit(500.0, 600.0, 500.0, 20.0));
-        assert!(equity_net_tp_giveback_hit(480.0, 600.0, 500.0, 20.0));
-        assert!(equity_net_tp_giveback_hit(400.0, 600.0, 500.0, 20.0));
-        // Floor far below -> pure 20% give-back trails above it: line 480 honoured.
-        assert!(!equity_net_tp_giveback_hit(500.0, 600.0, 100.0, 20.0));
-        assert!(equity_net_tp_giveback_hit(480.0, 600.0, 100.0, 20.0));
-        // Floor 0 disables the exit entirely.
-        assert!(!equity_net_tp_giveback_hit(0.0, 600.0, 0.0, 20.0));
+    fn net_tp_is_a_hard_target_on_gross_pnl() {
+        // Touching the target exits; there is no give-back to ride past it.
+        assert!(!crate::realtime::net_tp_target_hit(99.99, 100.0));
+        assert!(crate::realtime::net_tp_target_hit(100.0, 100.0));
+        assert!(crate::realtime::net_tp_target_hit(150.0, 100.0));
+        // Zero / negative target disables the exit.
+        assert!(!crate::realtime::net_tp_target_hit(150.0, 0.0));
+        assert!(!crate::realtime::net_tp_target_hit(150.0, -5.0));
+        // The lowest ENABLED target fires first (global vs per-trade).
+        assert_eq!(
+            crate::realtime::resolve_net_tp_floor(true, 500.0, true, 900.0),
+            (true, 500.0)
+        );
+        assert_eq!(
+            crate::realtime::resolve_net_tp_floor(true, 500.0, true, 300.0),
+            (true, 300.0)
+        );
+        assert_eq!(
+            crate::realtime::resolve_net_tp_floor(false, 0.0, false, 900.0),
+            (false, 0.0)
+        );
     }
 
     #[test]
-    fn net_tp_giveback_zero_means_auto_25() {
-        // Floor far below the band so 0 -> auto-25% shows through (600-25%=450).
-        assert!(!equity_net_tp_giveback_hit(460.0, 600.0, 100.0, 0.0));
-        assert!(equity_net_tp_giveback_hit(450.0, 600.0, 100.0, 0.0));
-        // Floor above the 25% line (500 > 450) floors the exit at 500, never 450.
-        assert!(equity_net_tp_giveback_hit(450.0, 600.0, 500.0, 0.0));
-        assert!(!equity_net_tp_giveback_hit(520.0, 600.0, 500.0, 0.0));
+    fn charge_based_net_tp_target_freezes_at_entry() {
+        let mut s = Settings::default();
+        let charges = equity_charges(100.0, 100.0, 100);
+        assert!(charges > 0.0);
+        // Switch OFF -> no per-trade target stamped.
+        assert!(equity_net_tp_charges_target(&s, 100.0, 100).is_none());
+        s.net_tp_charges_on = true;
+        // Blank/0 multiplier means the automatic 5x.
+        assert_eq!(
+            equity_net_tp_charges_target(&s, 100.0, 100),
+            Some((round2(5.0 * charges), round2(charges)))
+        );
+        s.net_tp_charges_mult = 3.0;
+        assert_eq!(
+            equity_net_tp_charges_target(&s, 100.0, 100),
+            Some((round2(3.0 * charges), round2(charges)))
+        );
+        // Qty-scaled: double the quantity doubles the target.
+        let big = equity_net_tp_charges_target(&s, 100.0, 200).unwrap();
+        let small = equity_net_tp_charges_target(&s, 100.0, 100).unwrap();
+        assert!(big.0 > small.0);
+        // No usable inputs -> None rather than a bogus zero target.
+        assert!(equity_net_tp_charges_target(&s, 0.0, 100).is_none());
     }
 
     #[test]
@@ -2352,13 +2360,15 @@ mod tests {
     }
 
     #[test]
-    fn trail_and_net_tp_defaults_are_off() {
+    fn trail_sl_defaults_are_off() {
         let s = Settings::default();
         assert!(!s.trail_sl_on);
         assert_eq!(s.trail_sl_pct, 25.0);
         assert!(!s.net_tp_on);
         assert_eq!(s.net_tp_min, 0.0);
         assert_eq!(s.net_tp_giveback_pct, 25.0);
+        assert!(!s.net_tp_charges_on);
+        assert_eq!(s.net_tp_charges_mult, 0.0);
     }
 
     #[test]

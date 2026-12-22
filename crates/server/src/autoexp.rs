@@ -283,10 +283,6 @@ fn settings_for(keys: &[String], v: ExitVariant) -> Settings {
     for k in keys {
         s.filters.insert(k.clone(), true);
     }
-    s.manual_sl = true;
-    s.manual_sl_pct = v.sl_pct;
-    s.rr_enabled = true;
-    s.rr_value = v.rr;
     if v.trail_pct > 0.0 {
         s.manual_trail_sl = true;
         s.manual_trail_sl_pct = v.trail_pct;
@@ -330,7 +326,13 @@ struct SimResult {
 /// trail evaluated intraday on each following bar (gap-aware: an open beyond the
 /// level fills at the open). This mirrors the live position manager's rules
 /// without any of the live-only concerns (margin, slices, broker routing).
-fn simulate(candles: &[Candle], settings: &Settings, strat: &Strategy, is_buy: bool) -> SimResult {
+fn simulate(
+    candles: &[Candle],
+    settings: &Settings,
+    strat: &Strategy,
+    is_buy: bool,
+    variant: ExitVariant,
+) -> SimResult {
     let n = candles.len();
     let mut r = SimResult::default();
     if n <= WARMUP + 5 {
@@ -401,13 +403,13 @@ fn simulate(candles: &[Candle], settings: &Settings, strat: &Strategy, is_buy: b
                 continue;
             }
             let sl = if is_buy {
-                entry * (1.0 - settings.manual_sl_pct / 100.0)
+                entry * (1.0 - variant.sl_pct / 100.0)
             } else {
-                entry * (1.0 + settings.manual_sl_pct / 100.0)
+                entry * (1.0 + variant.sl_pct / 100.0)
             };
             let risk = (entry - sl).abs();
-            let tp = if settings.rr_enabled && risk > 0.0 {
-                if is_buy { entry + risk * settings.rr_value } else { entry - risk * settings.rr_value }
+            let tp = if risk > 0.0 {
+                if is_buy { entry + risk * variant.rr } else { entry - risk * variant.rr }
             } else {
                 0.0
             };
@@ -465,7 +467,7 @@ fn best_for_side(
         }
         let settings = settings_for(keys, baseline);
         let strat = strategy_for(inst, bull, "");
-        let res = simulate(candles, &settings, &strat, bull);
+        let res = simulate(candles, &settings, &strat, bull, baseline);
         if res.trades < min_trades {
             continue;
         }
@@ -483,7 +485,7 @@ fn best_for_side(
         let settings = settings_for(keys, *v);
         let strat_name = format!("{} {}", inst.name, short);
         let strat = strategy_for(inst, bull, &strat_name);
-        let res = simulate(candles, &settings, &strat, bull);
+        let res = simulate(candles, &settings, &strat, bull, *v);
         if res.trades < min_trades {
             continue;
         }
@@ -909,7 +911,7 @@ mod tests {
         let keys = vec!["IncUp".to_string()];
         let s = settings_for(&keys, EXIT_VARIANTS[0]);
         let st = strategy_for(&inst("INDICES"), true, "NIFTY IncUp");
-        let r = simulate(&candles, &s, &st, true);
+        let r = simulate(&candles, &s, &st, true, EXIT_VARIANTS[0]);
         assert!(r.trades > 0, "uptrend must produce trades");
         assert!(r.pnl > 0.0, "an always-up series must be profitable long");
     }
@@ -920,7 +922,7 @@ mod tests {
         let keys = vec!["IncUp".to_string()];
         let s = settings_for(&keys, EXIT_VARIANTS[0]);
         let st = strategy_for(&inst("INDICES"), true, "x");
-        let r = simulate(&candles, &s, &st, true);
+        let r = simulate(&candles, &s, &st, true, EXIT_VARIANTS[0]);
         assert_eq!(r.trades, 0);
     }
 
