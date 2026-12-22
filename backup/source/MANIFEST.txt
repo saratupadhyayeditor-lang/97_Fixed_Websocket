@@ -1,19 +1,26 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : a7f6243 (backup: Windows build + source zip for session/PnL sync fix)
+Source commit : 80982a3 (fix(realtime): Dhan tick units, qty-valid book, SL grid filter and strike SL cooldown)
 Version       : 0.1.32
-Created       : 2026-12-21
-Archive       : algodhan-rust-source-a7f6243.zip
+Created       : 2026-12-22
+Archive       : algodhan-rust-source-80982a3.zip
 
-What this snapshot adds (on top of 3067ad9)
+What this snapshot adds (on top of 741b057)
 -------------------------------------------
-- Fresh source archive of the complete repository at commit a7f6243.
-- Rebuilt Windows x86_64 release binaries from this exact source
-  (x86_64-pc-windows-gnu): algo-server.exe, algo-desktop.exe,
-  algo-client.exe, algo-client-generator.exe (embedded client refreshed),
-  WebView2Loader.dll, NSIS installer, portable launcher and bundles.
-- Full workspace test suite: 520 server tests + core/web/dhan tests pass
+- Fresh source archive of the complete repository at commit 80982a3.
+- Dhan tick-unit fix: master_tick_to_rupees converts INDEX ticks as rupees and
+  everything else from paise (/100); effective_tick clamped to 0.0001..=10.0.
+- Duplicate security_id rows in the scrip master: first row wins, later
+  collisions skipped (15978 retained pairs).
+- Fresh qty-valid two-sided book requirement for entries and exits (bid_qty
+  and ask_qty > 0, ask >= bid, price > 0) across broker/market/optionchain.
+- Entry grid filter (entry_grid_reject): rejects entries whose SL% * premium
+  is under 1 tick or whose spread% exceeds SL%, on paper and live paths.
+- Strike SL cooldown (strike_sl_cooldown_on, 300s default): arms on full
+  close via SL/TRAIL reasons and gates both scan picking and new entries.
+- Rust source backup only (no Windows .exe/desktop build artifacts, no data/).
+- Full workspace test suite: 531 server tests + all crate tests pass
   (0 failed; 3 ignored).
 - Backup includes complete Rust app (server, client, client-generator,
   desktop, core, web, dhan) and static frontend.
