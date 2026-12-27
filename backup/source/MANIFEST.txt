@@ -1,26 +1,32 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : 80982a3 (fix(realtime): Dhan tick units, qty-valid book, SL grid filter and strike SL cooldown)
+Source commit : 8aab2d0 (fix(realtime): faster premium candle warming + seed queue priority and rate-hold retry)
+Base commit   : 8dd9157 (backup: complete Rust source zip for tick/grid/SL-cooldown fixes (source 80982a3))
 Version       : 0.1.32
-Created       : 2026-12-22
-Archive       : algodhan-rust-source-80982a3.zip
+Created       : 2026-12-27
+Archive       : algodhan-rust-source-8aab2d0.zip
 
-What this snapshot adds (on top of 741b057)
+What this snapshot adds (on top of 8dd9157)
 -------------------------------------------
-- Fresh source archive of the complete repository at commit 80982a3.
-- Dhan tick-unit fix: master_tick_to_rupees converts INDEX ticks as rupees and
-  everything else from paise (/100); effective_tick clamped to 0.0001..=10.0.
-- Duplicate security_id rows in the scrip master: first row wins, later
-  collisions skipped (15978 retained pairs).
-- Fresh qty-valid two-sided book requirement for entries and exits (bid_qty
-  and ask_qty > 0, ask >= bid, price > 0) across broker/market/optionchain.
-- Entry grid filter (entry_grid_reject): rejects entries whose SL% * premium
-  is under 1 tick or whose spread% exceeds SL%, on paper and live paths.
-- Strike SL cooldown (strike_sl_cooldown_on, 300s default): arms on full
-  close via SL/TRAIL reasons and gates both scan picking and new entries.
-- Rust source backup only (no Windows .exe/desktop build artifacts, no data/).
-- Full workspace test suite: 531 server tests + all crate tests pass
-  (0 failed; 3 ignored).
-- Backup includes complete Rust app (server, client, client-generator,
-  desktop, core, web, dhan) and static frontend.
+- Timeframe-aware intraday history (intraday_lookback_secs) so 1min/5min warm
+  fetches only the bars needed (60 bars, 30-day cap) instead of a flat 30 days.
+- Background seed pump with ordered queue (urgent entry-path/armed/selected/AI
+  picked seeds jump ahead of scanner seeds), bounded retry on Dhan rate-limit
+  holds instead of silently dropping cold series.
+- Broadened premium pre-warm: whole ATM +/- window (CE and PE) seeded for warm
+  underlyings, centre strike urgent; armed/selected underlyings promoted first.
+- Rate-limit accounting added to intraday_rows, daily_rows, fetch_daily_history,
+  fetch_option_expiries, fetch_option_chain (note_rate_limited / note_data_ok),
+  plus early exit on 429 in daily fallback.
+- Seed pump re-queues rate-limited seeds at front (preserving urgent priority).
+- New seed_queue_tests (priority, dedupe, promotion, invalid id).
+- Removed paper slippage bps & risk_slippage_bps UI/settings, Net-TP/exit suite
+  adjustments and static frontend updates included.
+- Full workspace test suite passes: 612 tests total (server 523 passed +
+  3 ignored, dhan 11, core 59, web 8, client/client-generator 5+5, doctest 1),
+  0 failed; cargo build --workspace --release succeeds.
+- Rust source backup only (no Windows .exe / desktop build artifacts, no build
+  target, no runtime data/).
+- Backup includes complete Rust app (server, client, client-generator, desktop,
+  core, web, dhan), static frontend, Cargo manifests/lock, ci, README.
