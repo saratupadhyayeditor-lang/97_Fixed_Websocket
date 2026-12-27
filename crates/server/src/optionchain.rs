@@ -418,7 +418,7 @@ fn option_seg(exch: &str) -> &'static str {
 async fn register_chain(
     st: &DhanState,
     rows: &[bs::ChainRow],
-    _under_exch: &str,
+    under_exch: &str,
     opt_seg: &str,
     under: i64,
     expiry: &str,
@@ -440,10 +440,20 @@ async fn register_chain(
     if spot > 0.0 {
         set_index_spot(under, spot);
     }
-    // Websocket-only: subscribe the whole chain in Full mode and let the live
-    // feed publish LTP / change / OI / bid-ask. No REST quote seed - rows fill
-    // as their ticks land on the socket.
+    // Subscribe the whole chain in Full mode so live ticks stream immediately.
     st.subscribe_options(&secs).await;
+    // Seed previous close / LTP / OI over REST in the background so a strike's
+    // change is correct from the first render instead of staying 0 until the
+    // feed delivers a PrevClose packet. Runs after the subscribe so the socket
+    // stays the primary live path.
+    if !secs.is_empty() && st.is_connected().await {
+        let st_bg = st.clone();
+        let secs_bg = secs.clone();
+        let exch_bg = under_exch.to_string();
+        tokio::spawn(async move {
+            st_bg.seed_chain_quotes(secs_bg, under, &exch_bg).await;
+        });
+    }
 }
 
 /// True when `sid` is a strike of a chain that has been registered, so the live
@@ -474,16 +484,13 @@ fn known_spot(st: &DhanState, under: i64, exch: &str, given: f64) -> f64 {
         return cached;
     }
     let key = market::quote_key(under, exch);
+    if !st.market.is_tick_sourced(&key) {
+        return 0.0;
+    }
     let ltp = st
         .market
-        .quotes
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.get(&key)
-                .and_then(|v| v.get("ltp"))
-                .and_then(|v| v.as_f64())
-        })
+        .container_get(&key)
+        .and_then(|v| v.get("ltp").and_then(|v| v.as_f64()))
         .unwrap_or(0.0);
     if ltp > 0.0 {
         set_index_spot(under, ltp);
@@ -569,7 +576,10 @@ fn quote_leg(mkt: &market::MarketState, sid: i64, seg: &str) -> bs::ChainLeg {
         return leg;
     }
     let key = market::quote_key(sid, seg);
-    let q = mkt.quotes.lock().ok().and_then(|g| g.get(&key).cloned());
+    if !mkt.is_tick_sourced(&key) {
+        return leg;
+    }
+    let q = mkt.container_get(&key);
     if let Some(q) = q {
         let f = |k: &str| q.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         leg.ltp = f("ltp");

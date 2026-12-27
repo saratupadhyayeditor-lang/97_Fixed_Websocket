@@ -457,11 +457,14 @@ pub(crate) const INDIA: &[(i64, &str, &str)] = &[
 /// is up every one of these indices is streamed, so the block renders without
 /// touching Dhan's shared REST data gate at all.
 fn india_from_quote_cache(dhan: &DhanState) -> Option<Vec<Value>> {
-    let Ok(q) = dhan.market.quotes.lock() else { return None };
     let mut rows: Vec<Value> = Vec::with_capacity(INDIA.len());
     let mut hits = 0;
     for (id, name, seg) in INDIA {
-        let Some(v) = q.get(&crate::market::quote_key(*id, seg)) else { continue };
+        let key = crate::market::quote_key(*id, seg);
+        if !dhan.market.is_tick_sourced(&key) {
+            continue;
+        }
+        let Some(v) = dhan.market.container_get(&key) else { continue };
         let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
         if ltp <= 0.0 {
             continue;

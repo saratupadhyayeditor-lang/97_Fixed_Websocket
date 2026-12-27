@@ -147,8 +147,6 @@ struct Settings {
     iv_max_pct: f64,
     /// On expiry day, halve size, raise the bar and stop taking new option legs after noon.
     expiry_guard: bool,
-    /// Slippage modelled per side, in venue ticks.
-    slippage_ticks: f64,
     /// Charge brokerage/exchange/STT/GST in the paper P&L and backtest.
     costs_on: bool,
 }
@@ -182,7 +180,6 @@ impl Default for Settings {
             max_hold_min: 240,
             iv_max_pct: 45.0,
             expiry_guard: true,
-            slippage_ticks: 1.0,
             costs_on: true,
         }
     }
@@ -361,52 +358,25 @@ impl PaState {
 // Price / candle helpers
 // ---------------------------------------------------------------------------
 
-fn feed_ltp(dhan: &DhanState, sid: i64, exch: &str) -> f64 {
-    if let Ok(q) = dhan.market.quotes.lock() {
-        if let Some(v) = q.get(&crate::market::quote_key(sid, exch)) {
-            if let Some(p) = v.get("ltp").and_then(|x| x.as_f64()) {
-                if p > 0.0 {
-                    return p;
-                }
-            }
-        }
-    }
-    0.0
-}
-
-async fn ensure_ltp(dhan: &DhanState, sid: i64, exch: &str) -> f64 {
-    let first = feed_ltp(dhan, sid, exch);
-    if first > 0.0 {
-        return first;
-    }
-    dhan.subscribe_options(&[(sid, exch.to_string())]).await;
-    // The feed usually pushes the first tick within a couple of hundred ms. Poll
-    // briefly (0.6s worst case) instead of stalling a fixed 1.5s before entry.
-    // The warmer pre-subscribes the ATM window, so this normally hits cache.
-    for _ in 0..6 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let p = feed_ltp(dhan, sid, exch);
-        if p > 0.0 {
-            return p;
-        }
-    }
-    0.0
-}
-
-async fn candles_for(dhan: &DhanState, sid: i64, exch: &str, inst: &str, tf: &str) -> Vec<Candle> {
-    if let Some(bars) = dhan
+/// Analysis series for the scan: ONLY the tick-built live series. A cold series
+/// returns empty so the scan waits for its first websocket tick instead of
+/// acting on REST history.
+async fn candles_for(_dhan: &DhanState, sid: i64, exch: &str, tf: &str) -> Vec<Candle> {
+    _dhan
         .market
-        .live_bars_for(sid, exch, tf, Duration::from_secs(900))
-    {
-        if bars.len() >= 40 {
-            return bars;
-        }
+        .live_bars_for(sid, exch, tf)
+        .unwrap_or_default()
+}
+
+/// Bootstrap seed for the background warmer: fetch history once and put it in
+/// the tick store so websocket ticks can advance it. The series only becomes
+/// readable by `candles_for` after the first tick marks it live.
+async fn seed_candles_for(dhan: &DhanState, sid: i64, exch: &str, inst: &str, tf: &str) -> Vec<Candle> {
+    if dhan.market.bars_seeded(sid, exch, tf) {
+        return Vec::new();
     }
     match dhan.fetch_candles(sid, exch, inst, tf).await {
         Ok(c) => {
-            // Seed the live series so websocket ticks advance it and the next
-            // scan - including a sub-second, tick-driven one - reads it from
-            // memory instead of re-spending the single global REST data slot.
             if c.len() >= 3 {
                 dhan.market.seed_bars(sid, exch, tf, c.clone());
             }
@@ -500,34 +470,25 @@ fn reduce_swings(pv: &[(usize, f64)], eps: f64, high: bool) -> Vec<(usize, f64)>
 // Costs, session context and backtest
 // ---------------------------------------------------------------------------
 
-/// Approximate price slippage per side, in venue ticks.
-fn slip_price(tradable: &str, ticks: f64) -> f64 {
-    let tick = if tradable == "OPTION" { 0.05 } else { 0.05 };
-    (ticks.max(0.0) * tick).max(0.0)
-}
-
 /// Gross / cost / net P&L. `dir` is the exposure direction used for the gross
-/// leg (+1 long premium/future, -1 short future). Costs are slippage on both
-/// sides plus a flat turnover charge (brokerage + exchange + STT + GST + stamp,
-/// blended): ~0.06% for options, ~0.02% for futures.
+/// leg (+1 long premium/future, -1 short future). Costs are a flat turnover
+/// charge (brokerage + exchange + STT + GST + stamp, blended): ~0.06% for
+/// options, ~0.02% for futures.
 fn net_pnl(
     tradable: &str,
     dir: i64,
     entry: f64,
     exit: f64,
     qty: f64,
-    slip: f64,
     costs_on: bool,
 ) -> (f64, f64, f64) {
     let gross = round2(dir as f64 * (exit - entry) * qty);
     if !costs_on {
         return (gross, 0.0, gross);
     }
-    let slip_cost = slip * 2.0 * qty;
     let turnover = (entry + exit).abs() * qty;
     let rate = if tradable == "OPTION" { 0.0006 } else { 0.0002 };
-    let fees = turnover * rate;
-    let costs = round2(slip_cost + fees);
+    let costs = round2(turnover * rate);
     (gross, costs, round2(gross - costs))
 }
 
@@ -670,13 +631,32 @@ fn quote_metrics(mkt: &crate::market::MarketState, sid: i64, seg: &str) -> (f64,
     if sid <= 0 {
         return (0.0, 0.0, 0.0);
     }
-    if let Ok(g) = mkt.quotes.lock() {
-        if let Some(q) = g.get(&crate::market::quote_key(sid, seg)) {
-            let f = |k: &str| q.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            return (f("oi"), f("volume"), f("iv"));
-        }
+    let key = crate::market::quote_key(sid, seg);
+    if !mkt.is_tick_sourced(&key) {
+        return (0.0, 0.0, 0.0);
+    }
+    if let Some(q) = mkt.container_get(&key) {
+        let f = |k: &str| q.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        return (f("oi"), f("volume"), f("iv"));
     }
     (0.0, 0.0, 0.0)
+}
+
+/// Live LTP for a security: only a recent live-tick-sourced container quote
+/// counts. A REST seed / stored value is not live, so the caller waits for
+/// the next websocket tick (returns 0.0).
+fn live_ltp(mkt: &crate::market::MarketState, sid: i64, exch: &str) -> f64 {
+    if sid <= 0 || exch.is_empty() {
+        return 0.0;
+    }
+    let key = crate::market::quote_key(sid, exch);
+    if !mkt.is_tick_sourced(&key) {
+        return 0.0;
+    }
+    mkt.container_get(&key)
+        .and_then(|v| v.get("ltp").and_then(|x| x.as_f64()))
+        .filter(|p| *p > 0.0)
+        .unwrap_or(0.0)
 }
 
 /// Pick the most liquid ATM-near strike for the requested side, plus chain
@@ -838,7 +818,6 @@ fn backtest_bars(bars: &[Candle], s: &Settings, weights: &HashMap<String, f64>) 
             let stop = setup.stop + shift;
             let target = setup.target + shift;
             let open_day = day_of(bars[i + 1].time);
-            let slip = slip_price("FUTURE", s.slippage_ticks);
             let mut exit_price: Option<f64> = None;
             let mut closed_t = bars[i + 1].time;
             let end = (i + 1 + hold_bars).min(bars.len());
@@ -870,7 +849,7 @@ fn backtest_bars(bars: &[Candle], s: &Settings, weights: &HashMap<String, f64>) 
                 closed_t = bars[j].time;
             }
             let ex = exit_price.unwrap_or(entry);
-            let (gross, costs, net) = net_pnl("FUTURE", dir, entry, ex, 1.0, slip, s.costs_on);
+            let (gross, costs, net) = net_pnl("FUTURE", dir, entry, ex, 1.0, s.costs_on);
             out.push(BtTrade {
                 scenario: setup.scenario,
                 dir,
@@ -1525,7 +1504,6 @@ async fn settings_post(State(st): State<PaState>, Json(mut v): Json<Value>) -> i
             ("maxHoldMin", "max_hold_min"),
             ("ivMaxPct", "iv_max_pct"),
             ("expiryGuard", "expiry_guard"),
-            ("slippageTicks", "slippage_ticks"),
             ("costsOn", "costs_on"),
             ("commodityNames", "commodity_names"),
         ];
@@ -1614,9 +1592,6 @@ async fn settings_post(State(st): State<PaState>, Json(mut v): Json<Value>) -> i
         if let Some(x) = v.get("expiry_guard").and_then(|x| x.as_bool()) {
             s.expiry_guard = x;
         }
-        if let Some(x) = v.get("slippage_ticks").and_then(|x| x.as_f64()) {
-            s.slippage_ticks = x.clamp(0.0, 10.0);
-        }
         if let Some(x) = v.get("costs_on").and_then(|x| x.as_bool()) {
             s.costs_on = x;
         }
@@ -1703,7 +1678,11 @@ async fn backtest(State(st): State<PaState>, Json(v): Json<Value>) -> impl IntoR
     let mut per_inst: Vec<Value> = Vec::new();
     let mut total_bars = 0usize;
     for inst in universe {
-        let bars = candles_for(&st.dhan, inst.sid, &inst.exch, &inst.inst_type, &s.timeframe).await;
+        let bars = st
+            .dhan
+            .fetch_candles(inst.sid, &inst.exch, &inst.inst_type, &s.timeframe)
+            .await
+            .unwrap_or_default();
         total_bars += bars.len();
         let trades = backtest_bars(&bars, &s, &weights);
         let sum = bt_summary(&trades);
@@ -1791,7 +1770,7 @@ pub fn spawn(st: PaState) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
-            if !in_session(&settings) {
+            if !in_session(&settings) || !crate::market::session_open_now() {
                 // Outside the session there is nothing to scan; still wake often
                 // enough for the EOD square-off and the next day's open.
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1836,7 +1815,7 @@ async fn warm_loop(st: PaState) {
             let Ok(d) = st.inner.lock() else { continue };
             (d.on, d.settings.clone())
         };
-        if !on || !in_session(&s) {
+        if !on || !in_session(&s) || !crate::market::session_open_now() {
             continue;
         }
         let now = now_secs();
@@ -1844,7 +1823,7 @@ async fn warm_loop(st: PaState) {
             let fresh = st
                 .dhan
                 .market
-                .live_bars_for(inst.sid, &inst.exch, &s.timeframe, Duration::from_secs(900))
+                .live_bars_for(inst.sid, &inst.exch, &s.timeframe)
                 .map(|b| b.len() >= 40)
                 .unwrap_or(false);
             if fresh {
@@ -1856,11 +1835,11 @@ async fn warm_loop(st: PaState) {
                 }
             }
             attempts.insert(inst.sid, now);
-            let bars = candles_for(&st.dhan, inst.sid, &inst.exch, &inst.inst_type, &s.timeframe).await;
+            let bars = seed_candles_for(&st.dhan, inst.sid, &inst.exch, &inst.inst_type, &s.timeframe).await;
             if !bars.is_empty() {
                 st.log(
                     "info",
-                    &format!("warm: {} series ready ({} bars)", inst.name, bars.len()),
+                    &format!("warm: {} series seeded ({} bars)", inst.name, bars.len()),
                 );
             }
         }
@@ -1930,7 +1909,7 @@ async fn prewarm_options(st: &PaState, s: &Settings) {
     }
     let mut subs: Vec<(i64, String)> = Vec::new();
     for inst in index_universe() {
-        let spot = feed_ltp(&st.dhan, inst.sid, &inst.exch);
+        let spot = live_ltp(&st.dhan.market, inst.sid, &inst.exch);
         if spot <= 0.0 {
             continue;
         }
@@ -1944,11 +1923,7 @@ async fn prewarm_options(st: &PaState, s: &Settings) {
 async fn manage_positions(st: &PaState, positions: &[Pos], exit_requests: &[String], s: &Settings) {
     let trail = s.trail;
     for p in positions {
-        let ltp = if p.security_id > 0 {
-            ensure_ltp(&st.dhan, p.security_id, &p.exchange).await
-        } else {
-            0.0
-        };
+        let ltp = live_ltp(&st.dhan.market, p.security_id, &p.exchange);
         if ltp <= 0.0 {
             continue;
         }
@@ -2020,8 +1995,7 @@ async fn manage_positions(st: &PaState, positions: &[Pos], exit_requests: &[Stri
 }
 
 fn close_position(st: &PaState, p: &Pos, exit: f64, reason: &str, s: &Settings) {
-    let slip = slip_price(&p.tradable, s.slippage_ticks);
-    let (gross, costs, pnl) = net_pnl(&p.tradable, p.dir, p.entry, exit, p.qty, slip, s.costs_on);
+    let (gross, costs, pnl) = net_pnl(&p.tradable, p.dir, p.entry, exit, p.qty, s.costs_on);
     let _ = gross;
     let c = Closed {
         id: p.id.clone(),
@@ -2089,6 +2063,9 @@ fn close_position(st: &PaState, p: &Pos, exit: f64, reason: &str, s: &Settings) 
 }
 
 async fn run_scan(st: &PaState, s: &Settings, live: bool) {
+    if !crate::market::session_open_now() {
+        return;
+    }
     // Scan throttle first: a websocket tick allows a fast (>=1s) re-check while
     // the feed is active; a quiet feed still honours the operator's cadence.
     {
@@ -2148,7 +2125,7 @@ async fn run_scan(st: &PaState, s: &Settings, live: bool) {
     let mut watch: Vec<Value> = Vec::new();
 
     for inst in universe {
-        let bars = candles_for(&st.dhan, inst.sid, &inst.exch, &inst.inst_type, &s.timeframe).await;
+        let bars = candles_for(&st.dhan, inst.sid, &inst.exch, &s.timeframe).await;
         if bars.len() < 46 {
             watch.push(json!({
                 "name": inst.name, "kind": inst.kind, "symbol": inst.symbol,
@@ -2305,7 +2282,7 @@ async fn open_trade(st: &PaState, inst: &Inst, setup: &Setup, s: &Settings) -> R
             };
             expiry_day = oc.expiry_day;
 
-            let ltp = ensure_ltp(&st.dhan, oc.sid, "NSE_FNO").await;
+            let ltp = live_ltp(&st.dhan.market, oc.sid, "NSE_FNO");
             if ltp <= 0.0 {
                 return Err(format!("no live premium for {} yet", oc.symbol));
             }
@@ -2319,7 +2296,7 @@ async fn open_trade(st: &PaState, inst: &Inst, setup: &Setup, s: &Settings) -> R
                 "OPTION".to_string(),
             )
         } else {
-            let ltp = ensure_ltp(&st.dhan, inst.sid, &inst.exch).await;
+            let ltp = live_ltp(&st.dhan.market, inst.sid, &inst.exch);
             if ltp <= 0.0 {
                 return Err("no live LTP for future".into());
             }
@@ -2335,7 +2312,7 @@ async fn open_trade(st: &PaState, inst: &Inst, setup: &Setup, s: &Settings) -> R
             )
         };
 
-    let entry = ensure_ltp(&st.dhan, security_id, &exchange).await;
+    let entry = live_ltp(&st.dhan.market, security_id, &exchange);
     if entry <= 0.0 {
         return Err("no fill price available".into());
     }
@@ -2511,8 +2488,7 @@ mod tests {
 
     #[test]
     fn cost_model_nets_less_than_gross() {
-        let slip = slip_price("OPTION", 1.0);
-        let (gross, costs, net) = net_pnl("OPTION", 1, 100.0, 120.0, 75.0, slip, true);
+        let (gross, costs, net) = net_pnl("OPTION", 1, 100.0, 120.0, 75.0, true);
         assert!(gross > 0.0);
         assert!(costs > 0.0);
         assert!(net < gross);

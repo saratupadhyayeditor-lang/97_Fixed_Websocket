@@ -71,6 +71,12 @@ const WATCH: &[Watch] = &[
 // Cache
 // ---------------------------------------------------------------------------
 
+/// Legs the Target Lab tracks, exposed so live endpoints can pull their spot
+/// straight from the live container without a stored LTP snapshot.
+pub fn watch_legs() -> Vec<(i64, String)> {
+    WATCH.iter().map(|w| (w.sid, w.seg.to_string())).collect()
+}
+
 fn cache() -> &'static Mutex<Vec<Value>> {
     static CACHE: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
@@ -307,9 +313,9 @@ async fn refresh_cycle(st: DhanState) -> usize {
     ok
 }
 
-/// Live-first candle series for the target plan: read the tick-built websocket
-/// series when it is warm, and only fall back to one REST fetch (which also
-/// seeds the live store, so later refreshes are tick-native and REST-free).
+/// Live series for the target plan. Analysis only ever reads the tick-built
+/// websocket series: when it is cold, one REST fetch bootstraps history into the
+/// tick store and the plan waits for the first websocket tick to mark it live.
 async fn live_first_candles(
     st: &DhanState,
     sid: i64,
@@ -317,20 +323,19 @@ async fn live_first_candles(
     inst: &str,
     tf: &str,
 ) -> Result<Vec<Candle>, String> {
-    if let Some(bars) = st.market.live_bars_for(sid, seg, tf, Duration::from_secs(900)) {
+    if let Some(bars) = st.market.live_bars_for(sid, seg, tf) {
         if bars.len() >= 40 {
             return Ok(bars);
         }
     }
-    match st.fetch_candles(sid, seg, inst, tf).await {
-        Ok(c) => {
+    if !st.market.bars_seeded(sid, seg, tf) {
+        if let Ok(c) = st.fetch_candles(sid, seg, inst, tf).await {
             if c.len() >= 3 {
-                st.market.seed_bars(sid, seg, tf, c.clone());
+                st.market.seed_bars(sid, seg, tf, c);
             }
-            Ok(c)
         }
-        Err(e) => Err(e.to_string()),
     }
+    Err("waiting for the first live tick on the seeded series".to_string())
 }
 
 async fn build_row(
@@ -1000,29 +1005,31 @@ fn tick_source_ready() -> bool {
 /// is registered once; ticks then land in `TICKS` without extra REST calls.
 async fn sample_heavies(st: DhanState) {
     loop {
-        if let Ok(q) = st.market.quotes.lock() {
-            if let Ok(mut g) = tick_store().lock() {
-                for (_, sid) in NIFTY_HEAVIES {
-                    let Some(v) = q.get(&market::quote_key(sid, "NSE_EQ")) else { continue };
-                    let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                    let vol = v.get("volume").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                    if ltp <= 0.0 {
-                        continue;
-                    }
-                    let q1 = g.entry(sid).or_default();
-                    let same = q1
-                        .back()
-                        .map(|t| (t.ltp - ltp).abs() < 1e-9 && (t.volume - vol).abs() < 1e-6)
-                        .unwrap_or(false);
-                    if same {
-                        continue;
-                    }
-                    q1.push_back(TickSample { at_ms: now_ms(), ltp, volume: vol });
-                    // 10 minutes of 1-second samples is enough for a 5-minute
-                    // momentum read and keeps memory bounded.
-                    while q1.len() > 700 {
-                        q1.pop_front();
-                    }
+        if let Ok(mut g) = tick_store().lock() {
+            for (_, sid) in NIFTY_HEAVIES {
+                let key = market::quote_key(sid, "NSE_EQ");
+                if !st.market.is_tick_sourced(&key) {
+                    continue;
+                }
+                let Some(v) = st.market.container_get(&key) else { continue };
+                let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let vol = v.get("volume").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                if ltp <= 0.0 {
+                    continue;
+                }
+                let q1 = g.entry(sid).or_default();
+                let same = q1
+                    .back()
+                    .map(|t| (t.ltp - ltp).abs() < 1e-9 && (t.volume - vol).abs() < 1e-6)
+                    .unwrap_or(false);
+                if same {
+                    continue;
+                }
+                q1.push_back(TickSample { at_ms: now_ms(), ltp, volume: vol });
+                // 10 minutes of 1-second samples is enough for a 5-minute
+                // momentum read and keeps memory bounded.
+                while q1.len() > 700 {
+                    q1.pop_front();
                 }
             }
         }

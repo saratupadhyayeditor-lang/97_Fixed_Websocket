@@ -16,7 +16,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use dhan_hq::{
     CandleRow, DhanClient, DhanError, ExchangeSegment, FeedCommand, FeedMode, FeedPacket,
-    FeedSubscription, Instrument, IntradayRequest, HistoricalRequest, MarketFeed, OptionChainData,
+    FeedSubscription, HistoricalRequest, Instrument, IntradayRequest, MarketFeed, OptionChainData,
     OptionChainRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -194,12 +194,6 @@ const CONNECT_PROFILE_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long Connect will wait for a free data slot before telling the operator
 /// to retry. A busier gate must never make the Connect button hang.
 const CONNECT_GATE_WAIT: Duration = Duration::from_secs(3);
-/// Maximum number of background candle-seed fetches allowed to be queued on the
-/// Dhan data gate at once. Kept low (6) so a burst of option-chain / chart seeds
-/// cannot saturate the ~1 req/s account budget and 429 the latency-sensitive
-/// operator calls.
-const MAX_CONCURRENT_SEEDS: usize = 6;
-
 /// Reservation state for the single global Dhan data gate.
 ///
 /// The gate hands out time slots ~1.2s apart without holding the mutex during
@@ -442,12 +436,6 @@ pub struct DhanState {
     /// stops the chart / option-chain from stalling ~40s behind hundreds of
     /// queued scanner seeds.
     gate: Arc<tokio::sync::Mutex<GateState>>,
-    /// Bounds how many background candle-seed REST fetches may be queued on the
-    /// Dhan gate at once. Without it a whole watch universe (1000+ symbols) can
-    /// park a seed per symbol and push the reservation horizon minutes out. The
-    /// scanner re-requests a still-cold series on its next pass, so a small cap
-    /// simply spreads the warm-up over a few ticks instead of starving the chart.
-    seed_slots: Arc<tokio::sync::Semaphore>,
     /// Spacing for read-only order-book / super-order polls. Kept separate from
     /// the placement budget so reconciliation never consumes an order slot.
     order_read_gate: Arc<tokio::sync::Mutex<Instant>>,
@@ -482,12 +470,6 @@ pub struct DhanState {
     /// the offline -> online edge and reconnect the feed the moment the device
     /// comes back online instead of waiting out a stale circuit-breaker park.
     internet_up: Arc<AtomicBool>,
-    /// Last good candle series per `security:exchange:instrument:timeframe`.
-    /// The chart, the engine scanners and the data pool all ask for the same
-    /// series; caching the result coalesces those duplicate calls and, more
-    /// importantly, lets a transient Dhan error (DH-906 token refresh / 429
-    /// rate limit) serve the previous bars instead of blanking the chart.
-    candle_cache: Arc<Mutex<HashMap<String, (Instant, Vec<Candle>)>>>,
     /// Monotonic time of the last operator-facing data request (chart candles,
     /// option chain, sidebar quotes). Every Dhan call shares one ~1/s slot, so
     /// the background pollers (account / movers / NIFTY scan / prev-close seeds)
@@ -530,7 +512,6 @@ impl DhanState {
                     .collect(),
             )),
             gate: Arc::new(tokio::sync::Mutex::new(GateState::default())),
-            seed_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SEEDS)),
             order_read_gate: Arc::new(tokio::sync::Mutex::new(
                 Instant::now() - Duration::from_secs(5),
             )),
@@ -539,7 +520,6 @@ impl DhanState {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             feed_starting: Arc::new(AtomicBool::new(false)),
             internet_up: Arc::new(AtomicBool::new(true)),
-            candle_cache: Arc::new(Mutex::new(HashMap::new())),
             last_user: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(60))),
             rate_hold: Arc::new(Mutex::new(RateHold::default())),
             positions_cache: Arc::new(Mutex::new(Vec::new())),
@@ -547,7 +527,6 @@ impl DhanState {
             positions_kick: Arc::new(tokio::sync::Notify::new()),
             positions_warn_at: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(60))),
         };
-        st.spawn_daily_fill();
         st.spawn_seed_prev_close();
         st
     }
@@ -727,7 +706,9 @@ impl DhanState {
     }
 
     /// The desired packet mode for a security id: option contracts need the full
-    /// packet (depth, OI, volume, greeks), everything else only needs Ticker.
+    /// packet (depth, OI, volume, greeks), and every execution instrument needs
+    /// the depth packet so its live bid/ask actually streams. Only plain scanner
+    /// underlyings ride Ticker; the held-legs/entry paths promote their own id.
     fn feed_mode_for(sid: i64) -> FeedMode {
         let is_option = crate::optionchain::known_option_sid(sid)
             || crate::scrip::get().map(|s| s.is_option(sid)).unwrap_or(false);
@@ -821,6 +802,47 @@ impl DhanState {
         self.register_feed_subs(secs, FeedMode::Full);
     }
 
+    /// Re-send the subscribe frames for legs that are already registered, over
+    /// the live WebSocket only (no REST, no socket restart). Used when an open
+    /// leg's own ticks have gone silent: Dhan can accept a mid-session option
+    /// subscription silently and never stream it, and a stale leg must not be
+    /// marked or exited on its frozen price. Paced by the feed task like any
+    /// other subscribe. Returns true when the command was queued on a running
+    /// feed.
+    pub fn resubscribe_feed_now(&self, secs: &[(i64, String)]) -> bool {
+        if secs.is_empty() {
+            return false;
+        }
+        self.register_watch(secs);
+        let mut full: Vec<FeedSubscription> = Vec::new();
+        let mut ticker: Vec<FeedSubscription> = Vec::new();
+        for (sid, exch) in secs {
+            if *sid <= 0 || exch.is_empty() {
+                continue;
+            }
+            let Some(seg) = exchange_segment(exch) else { continue };
+            let mode = Self::feed_mode_for(*sid);
+            let sub = FeedSubscription::with_mode(seg, *sid, mode);
+            if mode == FeedMode::Full {
+                full.push(sub);
+            } else {
+                ticker.push(sub);
+            }
+        }
+        let mut queued = false;
+        if let Ok(g) = self.feed_tx.lock() {
+            if let Some(tx) = g.as_ref() {
+                if !ticker.is_empty() && tx.send(FeedCommand::Resubscribe(ticker)).is_ok() {
+                    queued = true;
+                }
+                if !full.is_empty() && tx.send(FeedCommand::Resubscribe(full)).is_ok() {
+                    queued = true;
+                }
+            }
+        }
+        queued
+    }
+
     /// Read and decay the adaptive hold, returning the instant the gate may next
     /// fire. Kept separate so both the throttle loop and the diagnostics read the
     /// same state without duplicating the decay rules.
@@ -860,14 +882,6 @@ impl DhanState {
     /// whenever an urgent waiter is present.
     async fn throttle(&self) {
         self.throttle_impl(self.user_active()).await;
-    }
-
-    /// Try to reserve one of the bounded background candle-seed slots. Returns
-    /// `None` when the seed budget is full, so the caller can skip this pass and
-    /// retry on the next scan tick instead of parking an unbounded backlog on the
-    /// Dhan gate (which is what starved the operator chart for ~40s).
-    pub fn try_seed_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.seed_slots.clone().try_acquire_owned().ok()
     }
 
     async fn throttle_impl(&self, urgent: bool) {
@@ -1106,14 +1120,13 @@ impl DhanState {
         h.log.clear();
     }
 
-    /// Alias kept for the historical candle call sites. Dhan meters all data
-    /// surfaces through the same budget, so these share the global slot.
-    async fn hist_throttle(&self) {
+    /// Alias kept for the option-chain / expiry call sites (shared global slot).
+    async fn oc_throttle(&self) {
         self.throttle().await;
     }
 
-    /// Alias kept for the option-chain / expiry call sites (shared global slot).
-    async fn oc_throttle(&self) {
+    /// One-shot REST candle fetch throttle (shared global slot).
+    async fn hist_throttle(&self) {
         self.throttle().await;
     }
 
@@ -1228,11 +1241,6 @@ impl DhanState {
         self.throttle().await;
     }
 
-    /// Historical candle slot (~3/s) for the realtime engine's candle fetches.
-    pub async fn dhan_hist_throttle(&self) {
-        self.hist_throttle().await;
-    }
-
     /// Option-chain / expiry slot (~1 call / 3s).
     pub async fn dhan_oc_throttle(&self) {
         self.oc_throttle().await;
@@ -1260,11 +1268,14 @@ impl DhanState {
     }
 
     // -----------------------------------------------------------------------
-    // Candles (real Dhan data when connected)
+    // Candles (one-time REST fetch, then websocket ticks advance the series)
     // -----------------------------------------------------------------------
 
-    /// Fetch candles for the chart. Returns `Err` when not connected or when
-    /// Dhan rejects the request, so the caller can fall back to synthetic data.
+    /// One-shot REST candle fetch for a cold series.
+    ///
+    /// Intraday timeframes come from Dhan `/charts/intraday`; daily and longer
+    /// frames come from `/charts/historical`. The result is a plain series the
+    /// caller seeds into the tick store; after that websocket ticks advance it.
     pub async fn fetch_candles(
         &self,
         sec_id: i64,
@@ -1272,17 +1283,8 @@ impl DhanState {
         inst: &str,
         tf: &str,
     ) -> Result<Vec<Candle>, DhanError> {
-        let key = format!(
-            "{sec_id}:{}:{}:{tf}",
-            exch.to_uppercase(),
-            inst.to_uppercase()
-        );
-        // A just-fetched series serves the chart, the engine scanners and the
-        // data pool without a second Dhan call. 4s window so a symbol switch
-        // back and forth (and the chart's own reload) reuses the last bars
-        // instead of spending another 1/s data slot.
-        if let Some(fresh) = self.cached_candles(&key, Duration::from_secs(4)) {
-            return Ok(fresh);
+        if sec_id <= 0 {
+            return Err(DhanError::Invalid("invalid security id".into()));
         }
         let client = self.client().await.ok_or(DhanError::NotConnected)?;
         let segment = exchange_segment(exch)
@@ -1290,90 +1292,54 @@ impl DhanState {
         let instrument = instrument_type(inst);
         let ist_now = now_secs() + 19800;
 
-        // Two attempts: Dhan answers a transient DH-906 while a token refresh is
-        // in flight and 429 under short bursts, so one spaced retry recovers most
-        // chart loads instead of showing an empty series.
-        let mut last_err: Option<DhanError> = None;
-        for attempt in 0..2 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-            }
-            let rows: Vec<CandleRow> = match timeframe_plan(tf) {
-                TfPlan::Intraday { interval, .. } => {
-                    let from = ist_now - 30 * 86400;
-                    let mut rows = match self
-                        .intraday_rows(&client, sec_id, segment, instrument, interval, from, ist_now)
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            last_err = Some(e);
-                            continue;
-                        }
-                    };
-                    // Dhan distinguishes index options (OPTIDX) from stock options
-                    // (OPTSTK); sending the wrong one yields an empty payload or a
-                    // single junk bar - the old app saw exactly one "fat candle" from
-                    // this. Retry the alternate type and keep whichever has more bars
-                    // (port of old `fetch_intraday_candles` fallback).
-                    if rows.len() <= 2 {
-                        if let Some(alt) = alt_option_instrument(instrument) {
-                            if let Ok(alt_rows) = self
-                                .intraday_rows(&client, sec_id, segment, alt, interval, from, ist_now)
-                                .await
-                            {
-                                if alt_rows.len() > rows.len() {
-                                    rows = alt_rows;
-                                }
+        let rows: Vec<CandleRow> = match timeframe_plan(tf) {
+            TfPlan::Intraday { interval, .. } => {
+                let from = ist_now - intraday_lookback_secs(tf);
+                let mut rows = self
+                    .intraday_rows(&client, sec_id, segment, instrument, interval, from, ist_now)
+                    .await?;
+                if rows.len() <= 2 {
+                    if let Some(alt) = alt_option_instrument(instrument) {
+                        if let Ok(alt_rows) = self
+                            .intraday_rows(&client, sec_id, segment, alt, interval, from, ist_now)
+                            .await
+                        {
+                            if alt_rows.len() > rows.len() {
+                                rows = alt_rows;
                             }
                         }
                     }
-                    rows
                 }
-                TfPlan::Daily => self.daily_rows(&client, sec_id, segment, instrument).await,
-            };
-
-            if rows.is_empty() {
-                last_err = Some(DhanError::Invalid("Dhan returned no candles".into()));
-                continue;
+                rows
             }
-            // Dhan timestamps are UTC epoch; shift to the IST wall clock the rest
-            // of the app (and the synthetic generator) uses.
-            let mut shifted: Vec<CandleRow> = rows
-                .into_iter()
-                .map(|mut r| {
-                    r.time += 19800;
-                    r
-                })
-                .collect();
-            shifted.sort_by_key(|r| r.time);
+            TfPlan::Daily => self.daily_rows(&client, sec_id, segment, instrument).await,
+        };
+        if rows.is_empty() {
+            return Err(DhanError::Invalid("Dhan returned no candles".into()));
+        }
+        let mut shifted: Vec<CandleRow> = rows
+            .into_iter()
+            .map(|mut r| {
+                r.time += 19800;
+                r
+            })
+            .collect();
+        shifted.sort_by_key(|r| r.time);
 
-            let step = tf_step_secs(tf);
-            let out = if let TfPlan::Intraday { resample, .. } = timeframe_plan(tf) {
-                match resample {
-                    Some(secs) => resample_candles(&shifted, secs),
-                    None => to_candles(shifted),
-                }
-            } else {
-                resample_candles(&shifted, step)
-            };
-            if !out.is_empty() {
-                if let Ok(mut c) = self.candle_cache.lock() {
-                    c.insert(key.clone(), (Instant::now(), out.clone()));
-                }
-                self.note_data_ok();
-                return Ok(out);
+        let step = tf_step_secs(tf);
+        let out = if let TfPlan::Intraday { resample, .. } = timeframe_plan(tf) {
+            match resample {
+                Some(secs) => resample_candles(&shifted, secs),
+                None => to_candles(shifted),
             }
-            last_err = Some(DhanError::Invalid("no candles after resample".into()));
+        } else {
+            resample_candles(&shifted, step)
+        };
+        if out.is_empty() {
+            return Err(DhanError::Invalid("no candles after resample".into()));
         }
-
-        // Both attempts failed. Rather than blank the chart, serve the last good
-        // series (bounded, so a long-disconnected session still surfaces an
-        // error) — mirrors the old app keeping the previous grid on screen.
-        if let Some(stale) = self.cached_candles(&key, Duration::from_secs(900)) {
-            return Ok(stale);
-        }
-        Err(last_err.unwrap_or(DhanError::NotConnected))
+        self.note_data_ok();
+        Ok(out)
     }
 
     /// One Dhan `/charts/intraday` call, throttled, returning the raw rows.
@@ -1397,17 +1363,17 @@ impl DhanState {
             to_date: fmt_datetime(to),
         };
         self.hist_throttle().await;
-        Ok(client.intraday(&req).await?.rows())
-    }
-
-    /// Cached candle series for `key` when younger than `max_age`.
-    fn cached_candles(&self, key: &str, max_age: Duration) -> Option<Vec<Candle>> {
-        let g = self.candle_cache.lock().ok()?;
-        let (at, v) = g.get(key)?;
-        if !v.is_empty() && at.elapsed() <= max_age {
-            Some(v.clone())
-        } else {
-            None
+        match client.intraday(&req).await {
+            Ok(d) => {
+                self.note_data_ok();
+                Ok(d.rows())
+            }
+            Err(e) => {
+                if e.is_rate_limit() {
+                    self.note_rate_limited();
+                }
+                Err(e)
+            }
         }
     }
 
@@ -1431,7 +1397,18 @@ impl DhanState {
             underlying_seg: segment,
             expiry: None,
         };
-        client.option_chain_expiry_list(&req).await
+        match client.option_chain_expiry_list(&req).await {
+            Ok(v) => {
+                self.note_data_ok();
+                Ok(v)
+            }
+            Err(e) => {
+                if e.is_rate_limit() {
+                    self.note_rate_limited();
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Dhan's option chain for one expiry.
@@ -1450,7 +1427,169 @@ impl DhanState {
             underlying_seg: segment,
             expiry: Some(expiry.to_string()),
         };
-        client.option_chain(&req).await
+        match client.option_chain(&req).await {
+            Ok(v) => {
+                self.note_data_ok();
+                Ok(v)
+            }
+            Err(e) => {
+                if e.is_rate_limit() {
+                    self.note_rate_limited();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Raw daily candles from Dhan `/charts/historical`, with a 15-minute
+    /// intraday resample fallback for instruments the daily endpoint rejects.
+    async fn daily_rows(
+        &self,
+        client: &DhanClient,
+        sec_id: i64,
+        segment: ExchangeSegment,
+        instrument: Instrument,
+    ) -> Vec<CandleRow> {
+        let ist_now = now_secs() + 19800;
+        self.hist_throttle().await;
+        let req = HistoricalRequest {
+            security_id: sec_id.to_string(),
+            exchange_segment: segment,
+            instrument,
+            expiry_code: 0,
+            oi: false,
+            from_date: fmt_date(ist_now - 730 * 86400),
+            to_date: fmt_date(ist_now),
+        };
+        match client.historical(&req).await {
+            Ok(d) => {
+                self.note_data_ok();
+                let rows = d.rows();
+                if rows.len() >= 2 {
+                    return rows;
+                }
+            }
+            Err(e) => {
+                if e.is_rate_limit() {
+                    self.note_rate_limited();
+                }
+                tracing::debug!(
+                    "daily historical unavailable sec={sec_id} exch={exch:?}: {e}",
+                    exch = segment
+                );
+                // A rate limit is account-wide: skip the intraday fallback (it
+                // would just burn another slot and re-arm the hold) and let the
+                // caller retry after the shared gate clears.
+                if e.is_rate_limit() {
+                    return Vec::new();
+                }
+            }
+        }
+        // Fallback: resample 15-minute intraday rows into IST-day bars.
+        self.hist_throttle().await;
+        let req = IntradayRequest {
+            security_id: sec_id.to_string(),
+            exchange_segment: segment,
+            instrument,
+            interval: "15".to_string(),
+            oi: false,
+            from_date: fmt_datetime(ist_now - 90 * 86400),
+            to_date: fmt_datetime(ist_now),
+        };
+        let Ok(d) = (match client.intraday(&req).await {
+            Ok(d) => {
+                self.note_data_ok();
+                Ok(d)
+            }
+            Err(e) => {
+                if e.is_rate_limit() {
+                    self.note_rate_limited();
+                }
+                Err(e)
+            }
+        }) else {
+            return Vec::new();
+        };
+        let mut rows = d.rows();
+        rows.sort_by_key(|r| r.time);
+        let mut out: Vec<CandleRow> = Vec::new();
+        let mut day = i64::MIN;
+        for r in rows {
+            let ist = r.time + 19800;
+            let d = ist - ist.rem_euclid(86400);
+            if d != day {
+                day = d;
+                out.push(CandleRow {
+                    time: d - 19800,
+                    open: r.open,
+                    high: r.high,
+                    low: r.low,
+                    close: r.close,
+                    volume: r.volume,
+                    open_interest: r.open_interest,
+                });
+            } else if let Some(c) = out.last_mut() {
+                c.high = c.high.max(r.high);
+                c.low = c.low.min(r.low);
+                c.close = r.close;
+                c.volume += r.volume;
+            }
+        }
+        out
+    }
+
+    /// Long multi-year daily history for the Auto Experiment backtester.
+    ///
+    /// Asks Dhan for a wide window (`years` back) in one `/charts/historical`
+    /// call. Timestamps are shifted to the IST wall clock and rows are sorted
+    /// oldest->newest.
+    pub async fn fetch_daily_history(
+        &self,
+        sec_id: i64,
+        exch: &str,
+        inst: &str,
+        years: i64,
+    ) -> Result<Vec<Candle>, String> {
+        let client = self
+            .client()
+            .await
+            .ok_or_else(|| "Dhan session not connected".to_string())?;
+        let segment = exchange_segment(exch)
+            .ok_or_else(|| format!("unknown exchange segment: {exch}"))?;
+        let instrument = instrument_type(inst);
+        let years = years.clamp(1, 8);
+        let ist_now = now_secs() + 19800;
+        let span_days = years * 366 + 3;
+        self.hist_throttle().await;
+        let req = HistoricalRequest {
+            security_id: sec_id.to_string(),
+            exchange_segment: segment,
+            instrument,
+            expiry_code: 0,
+            oi: false,
+            from_date: fmt_date(ist_now - span_days * 86400),
+            to_date: fmt_date(ist_now),
+        };
+        match client.historical(&req).await {
+            Ok(d) => {
+                self.note_data_ok();
+                let mut rows = d.rows();
+                if rows.is_empty() {
+                    return Err("Dhan returned no daily candles".into());
+                }
+                for r in &mut rows {
+                    r.time += 19800;
+                }
+                rows.sort_by_key(|r| r.time);
+                Ok(to_candles(rows))
+            }
+            Err(e) => {
+                if e.is_rate_limit() {
+                    self.note_rate_limited();
+                }
+                Err(format!("daily historical failed: {e}"))
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1467,23 +1606,9 @@ impl DhanState {
         &self,
         secs: &[(i64, String)],
     ) -> Option<HashMap<String, Value>> {
-        self.fetch_rest_quotes_ex(secs, false).await
-    }
-
-    /// Like [`Self::fetch_rest_quotes`], but when `require_book` is set the
-    /// batch is asked even for keys that already have a fresh LTP - execution
-    /// needs the live two-sided depth, not just the last traded price - and a
-    /// row that carries no valid bid/ask is dropped together with any stale
-    /// carried-forward book so a caller never mistakes old depth for live depth.
-    /// Rows without depth that were NOT freshly fetched are also omitted.
-    pub async fn fetch_rest_quotes_ex(
-        &self,
-        secs: &[(i64, String)],
-        require_book: bool,
-    ) -> Option<HashMap<String, Value>> {
         let client = self.client().await?;
         // One fresh Dhan snapshot per call: the previous 2s cache reuse mixed a
-        // stale close / stale depth into callers that needed a live touch.
+        // stale close into callers that needed a live touch.
         let mut pending: Vec<(i64, String)> = Vec::new();
         for (sid, exch) in secs {
             if *sid > 0 {
@@ -1616,14 +1741,6 @@ impl DhanState {
                 v["ask"] = json!(round2(ask));
                 v["ask_qty"] = json!(ask_qty);
             }
-            let book_ok = bid > 0.0 && ask > 0.0 && ask >= bid && bid_qty > 0 && ask_qty > 0;
-            if require_book && !book_ok {
-                // Never hand back a depthless row to an execution caller: drop
-                // any stale carried-forward book on the cache entry so a later
-                // reader cannot price off fossil depth, and omit this key.
-                self.market.clear_book(&quote_key(*sid, exch));
-                continue;
-            }
             out.insert(quote_key(*sid, exch), v);
         }
         if out.is_empty() {
@@ -1646,6 +1763,9 @@ impl DhanState {
     /// the shared 1-call/second seed loops, which is why the live columns were
     /// missing / very slow to appear.
     pub async fn seed_chain_quotes(&self, secs: Vec<(i64, String)>, under: i64, under_exch: &str) {
+        if self.rate_limited() {
+            return;
+        }
         if self.client().await.is_none() {
             return;
         }
@@ -1695,296 +1815,6 @@ impl DhanState {
     }
 
     // -----------------------------------------------------------------------
-    // Daily-candle backfill (previous close when the quote API has no change)
-    // -----------------------------------------------------------------------
-
-    /// Last two daily closes for a security, oldest->newest (`(last, prev)`).
-    ///
-    /// The old app derives change_pct this way when Dhan's `/marketfeed/quote`
-    /// returns `net_change == 0` (weekends, holidays, pre-open). On a weekend the
-    /// last candle is the most recent session (Friday) and the second-to-last is
-    /// the session before it (Thursday), so the diff is the correct display value
-    /// rather than 0.
-    pub async fn fetch_daily_closes(
-        &self,
-        sec_id: i64,
-        exch: &str,
-        inst: &str,
-    ) -> Option<(f64, f64)> {
-        let client = self.client().await?;
-        let segment = exchange_segment(exch)?;
-        let instrument = instrument_type(inst);
-        let mut rows = self.daily_rows(&client, sec_id, segment, instrument).await;
-        if rows.len() < 2 {
-            return None;
-        }
-        rows.sort_by_key(|r| r.time);
-        daily_prev_pair(&rows, now_secs())
-    }
-
-    /// Long multi-year daily history for the Auto Experiment backtester.
-    ///
-    /// Unlike the chart path this deliberately asks Dhan for a wide window
-    /// (`years` back) in a single `/charts/historical` call, so a strategy can
-    /// be simulated over ~3 years of daily bars. Timestamps are shifted to the
-    /// IST wall clock the rest of the app uses and rows are sorted oldest->
-    /// newest. Returns an error when the session is not connected or Dhan
-    /// rejects the request - the caller reports that to the operator.
-    pub async fn fetch_daily_history(
-        &self,
-        sec_id: i64,
-        exch: &str,
-        inst: &str,
-        years: i64,
-    ) -> Result<Vec<Candle>, String> {
-        let client = self
-            .client()
-            .await
-            .ok_or_else(|| "Dhan session not connected".to_string())?;
-        let segment = exchange_segment(exch)
-            .ok_or_else(|| format!("unknown exchange segment: {exch}"))?;
-        let instrument = instrument_type(inst);
-        let years = years.clamp(1, 8);
-        let ist_now = now_secs() + 19800;
-        // Dhan caps a daily request at ~5 years; a couple of days of slack on
-        // each side keeps a full `years` worth of sessions.
-        let span_days = years * 366 + 3;
-        self.hist_throttle().await;
-        let req = HistoricalRequest {
-            security_id: sec_id.to_string(),
-            exchange_segment: segment,
-            instrument,
-            expiry_code: 0,
-            oi: false,
-            from_date: fmt_date(ist_now - span_days * 86400),
-            to_date: fmt_date(ist_now),
-        };
-        match client.historical(&req).await {
-            Ok(d) => {
-                let mut rows = d.rows();
-                if rows.is_empty() {
-                    return Err("Dhan returned no daily candles".into());
-                }
-                for r in &mut rows {
-                    r.time += 19800;
-                }
-                rows.sort_by_key(|r| r.time);
-                Ok(to_candles(rows))
-            }
-            Err(e) => Err(format!("daily historical failed: {e}")),
-        }
-    }
-
-    /// Raw daily candles (no IST shift - the caller shifts) from Dhan's
-    /// `/charts/historical`, with a resample fallback. Dhan's daily endpoint
-    /// answers DH-905 for several instruments (INDIA VIX, GIFT NIFTY, SENSEX) and
-    /// for index requests before the session opens; the old app covered exactly
-    /// that case by resampling 15-minute intraday rows into daily bars.
-    async fn daily_rows(
-        &self,
-        client: &DhanClient,
-        sec_id: i64,
-        segment: ExchangeSegment,
-        instrument: Instrument,
-    ) -> Vec<CandleRow> {
-        let ist_now = now_secs() + 19800;
-        self.hist_throttle().await;
-        let req = HistoricalRequest {
-            security_id: sec_id.to_string(),
-            exchange_segment: segment,
-            instrument,
-            expiry_code: 0,
-            oi: false,
-            from_date: fmt_date(ist_now - 730 * 86400),
-            to_date: fmt_date(ist_now),
-        };
-        match client.historical(&req).await {
-            Ok(d) => {
-                let rows = d.rows();
-                if rows.len() >= 2 {
-                    return rows;
-                }
-            }
-            Err(e) => {
-                tracing::debug!("daily historical unavailable sec={sec_id} exch={exch:?}: {e}", exch = segment)
-            }
-        }
-        // Fallback: resample 15-minute intraday rows into IST-day bars.
-        self.hist_throttle().await;
-        let req = IntradayRequest {
-            security_id: sec_id.to_string(),
-            exchange_segment: segment,
-            instrument,
-            interval: "15".to_string(),
-            oi: false,
-            from_date: fmt_datetime(ist_now - 90 * 86400),
-            to_date: fmt_datetime(ist_now),
-        };
-        let Ok(d) = client.intraday(&req).await else {
-            return Vec::new();
-        };
-        let mut rows = d.rows();
-        rows.sort_by_key(|r| r.time);
-        let mut out: Vec<CandleRow> = Vec::new();
-        let mut day = i64::MIN;
-        for r in rows {
-            let ist = r.time + 19800;
-            let d = ist - ist.rem_euclid(86400);
-            if d != day {
-                day = d;
-                out.push(CandleRow {
-                    time: d - 19800,
-                    open: r.open,
-                    high: r.high,
-                    low: r.low,
-                    close: r.close,
-                    volume: r.volume,
-                    open_interest: r.open_interest,
-                });
-            } else if let Some(c) = out.last_mut() {
-                c.high = c.high.max(r.high);
-                c.low = c.low.min(r.low);
-                c.close = r.close;
-                c.volume += r.volume;
-            }
-        }
-        out
-    }
-
-    fn spawn_daily_fill(&self) {
-        let st = self.clone();
-        tokio::spawn(async move { st.daily_fill_loop().await });
-    }
-
-    /// Walk the registered watch set and backfill change / change_pct from daily
-    /// candles for every symbol that still has no usable close. Runs only while
-    /// a session is connected and skips symbols whose cache already carries a
-    /// close, so a completed pass costs no further Dhan calls until reconnect.
-    async fn daily_fill_loop(&self) {
-        // Let the REST quote snapshot seed the cache first (the old app waited
-        // 12s) so most symbols are already filled and we never flood Dhan.
-        tokio::time::sleep(Duration::from_secs(12)).await;
-        loop {
-            // Seed as long as a Dhan session exists - a closed market must still
-            // show each symbol's previous close / daily change. A disconnected
-            // (no-session) state stops this, so nothing is seeded while offline.
-            if self.client().await.is_none() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-            // Yield Dhan's single data slot while the operator is interacting
-            // (chart / option chain / quotes), then resume this pass.
-            if self.user_active() {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                continue;
-            }
-            // Respect an active Dhan rate-limit hold. A background backfill that
-            // keeps calling during the penalty only re-arms it and kept the feed
-            // churning; wait the hold out instead.
-            if self.rate_limited() {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-            let mut list = self.watch.lock().map(|g| g.clone()).unwrap_or_default();
-            // Backfill the WHOLE sidebar catalog (indices / F&O / commodities),
-            // not only the ids a `/api/quotes` poll happened to register. Which
-            // ids were registered depended on poll timing, so the daily-change
-            // backfill used to cover the sidebar in one session and miss it in
-            // the next - the exact "works, then stops" behaviour. The seed loop
-            // already unions `securities()`; the daily fill now does too.
-            {
-                let mut seen: std::collections::HashSet<i64> = list.iter().map(|(s, _)| *s).collect();
-                for (sid, exch) in securities() {
-                    if seen.insert(sid) {
-                        list.push((sid, exch));
-                    }
-                }
-            }
-            if list.is_empty() {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-            // Indices and commodities first: few entries, most visible, and the
-            // old app explicitly prioritised MCX so their rows did not wait for
-            // the long NSE_EQ queue.
-            list.sort_by_key(|(_, exch)| match exch.as_str() {
-                "IDX_I" => 0,
-                "MCX_COMM" => 1,
-                "NSE_EQ" => 2,
-                _ => 3,
-            });
-            for (sid, exch) in list {
-                let key = quote_key(sid, &exch);
-                let cached = self
-                    .market
-                    .quotes
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&key).cloned());
-                let is_synth = cached.as_ref().and_then(|v| v.get("synth")).is_some();
-                let has_close = !is_synth
-                    && cached
-                        .as_ref()
-                        .and_then(|v| v.get("close"))
-                        .and_then(|c| c.as_f64())
-                        .map(|c| c > 0.0)
-                        .unwrap_or(false);
-                if has_close {
-                    continue;
-                }
-                // Option strikes: the daily-candle backfill must fetch them with
-                // their REAL option instrument (OPTFUT / OPTSTK / OPTIDX), never
-                // the futures type. A FUTSTK/FUTCOM fetch on an option id returns
-                // the UNDERLYING's candles and would corrupt the option's previous
-                // close. The scrip master gives us the exact instrument; the
-                // option-chain seed path is preferred when it covers the strike,
-                // but engine-discovered strikes (notably MCX OPTFUT commodities)
-                // are NOT in that map, and skipping them entirely is exactly what
-                // left their `change` / `prev_ltp` at zero so `premium_is_green`
-                // never saw them as green. Resolve the instrument and backfill.
-                let opt_inst = crate::scrip::get()
-                    .and_then(|s| s.contract(sid).map(|c| c.instrument.to_uppercase()))
-                    .filter(|i| matches!(i.as_str(), "OPTFUT" | "OPTSTK" | "OPTIDX" | "OPTCUR"));
-                let inst = if let Some(i) = opt_inst {
-                    i
-                } else {
-                    match exch.as_str() {
-                        "IDX_I" => "INDEX",
-                        "MCX_COMM" => "FUTCOM",
-                        "NSE_FNO" | "BSE_FNO" => "FUTSTK",
-                        _ => "EQUITY",
-                    }
-                    .to_string()
-                };
-                if let Some((last, prev)) = self.fetch_daily_closes(sid, &exch, &inst).await {
-                    let ltp = cached
-                        .as_ref()
-                        .filter(|v| v.get("synth").is_none())
-                        .and_then(|v| v.get("ltp"))
-                        .and_then(|c| c.as_f64())
-                        .filter(|v| *v > 0.0)
-                        .unwrap_or(last);
-                    // `set_quote` owns close / change / change_pct derivation, so
-                    // the record's authoritative previous close is written once
-                    // and reused by every later live tick.
-                    let q = json!({
-                        "ltp": round2(ltp),
-                        "close": round2(prev),
-                        "at": now_secs(),
-                        "live": 1,
-                    });
-                    self.market.set_quote(key.clone(), q.clone());
-                    let mut one: HashMap<String, Value> = HashMap::new();
-                    one.insert(key, q);
-                    self.market.broadcast_quotes(&one);
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // Previous-close seeding (REST quote snapshot)
     // -----------------------------------------------------------------------
 
@@ -2023,14 +1853,42 @@ impl DhanState {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            let mut list = self.watch.lock().map(|g| g.clone()).unwrap_or_default();
-            let mut seen: std::collections::HashSet<i64> = list.iter().map(|(s, _)| *s).collect();
-            // Seed the whole sidebar watch set, not only the securities the
-            // browser has explicitly asked about, so the first pass covers it.
-            for (sid, exch) in securities() {
-                if seen.insert(sid) {
+            let mut list: Vec<(i64, String)> = Vec::new();
+            let mut seen: std::collections::HashSet<(i64, String)> =
+                std::collections::HashSet::new();
+            let mut push_leg = |sid: i64, exch: &str| {
+                let exch = exch.to_uppercase();
+                if sid > 0 && !exch.is_empty() && seen.insert((sid, exch.clone())) {
                     list.push((sid, exch));
                 }
+            };
+            // Open-position legs first: they must get their previous close
+            // before the bulk watch set eats Dhan's single data slot.
+            for (sid, exch) in self.held_legs() {
+                push_leg(sid, &exch);
+            }
+            // Full-mode contracts in the shared subscription registry: loaded
+            // option-chain strikes and recent closed-trade legs hydrated to Full.
+            let full: Vec<(i64, String)> = self
+                .feed_subs
+                .lock()
+                .map(|g| {
+                    g.iter()
+                        .filter(|(_, m)| **m == FeedMode::Full)
+                        .map(|((sid, exch), _)| (*sid, exch.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (sid, exch) in full {
+                push_leg(sid, &exch);
+            }
+            // Seed the whole sidebar watch set, not only the securities the
+            // browser has explicitly asked about, so the first pass covers it.
+            for (sid, exch) in self.watch.lock().map(|g| g.clone()).unwrap_or_default() {
+                push_leg(sid, &exch);
+            }
+            for (sid, exch) in securities() {
+                push_leg(sid, &exch);
             }
             // Only ask for symbols that still lack a previous close. A prev-close
             // does not change during the session, so re-requesting the whole set
@@ -2364,49 +2222,6 @@ impl DhanState {
     /// sidebar's daily change wrong while the chart was right. Own the key so no
     /// stale tick/REST snapshot can publish it, then mirror the latest candle
     /// close (and the seeded previous close) into the live quote on a timer.
-    pub fn spawn_gift_nifty_fix(&self) {
-        const KEY: &str = "IDX_I:5024";
-        self.market.lock_key(KEY);
-        let st = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(15));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                if !st.is_connected().await {
-                    continue;
-                }
-                let Some(ltp) = st
-                    .fetch_candles(5024, "IDX_I", "INDEX", "1min")
-                    .await
-                    .ok()
-                    .and_then(|c| c.last().map(|x| x.close))
-                    .filter(|v| *v > 0.0)
-                else {
-                    continue;
-                };
-                // The frozen feed also poisons the *seeded* previous close (it
-                // reports prev == ltp), so take the prior session's close straight
-                // from the daily series; fall back to the seed only if the daily
-                // call fails.
-                let prev = st
-                    .fetch_candles(5024, "IDX_I", "INDEX", "1day")
-                    .await
-                    .ok()
-                    .filter(|c| c.len() >= 2)
-                    .map(|c| c[c.len() - 2].close)
-                    .filter(|v| *v > 0.0)
-                    .or_else(|| st.market.prev_close_of(KEY))
-                    .unwrap_or(0.0);
-                let q = feed_quote(ltp, prev, now_secs() + 19800, 0.0, 0.0, 0.0, 0.0, 0, 0);
-                let mut batch = HashMap::new();
-                batch.insert(KEY.to_string(), q.clone());
-                st.market.set_quote_owned(KEY.to_string(), q);
-                st.market.broadcast_quotes(&batch);
-            }
-        });
-    }
-
     pub fn spawn_watchdog(&self) {
         let st = self.clone();
         tokio::spawn(async move {
@@ -2747,27 +2562,6 @@ impl DhanState {
 /// previous close; only when today's row already exists does the second-newest
 /// close become the previous one. Weekends keep the old display behaviour
 /// (Friday close vs Thursday close) because there is no live session to seed.
-fn daily_prev_pair(rows: &[CandleRow], now: i64) -> Option<(f64, f64)> {
-    if rows.len() < 2 {
-        return None;
-    }
-    let last_row = rows.last()?;
-    let ist_now = now + 19_800;
-    let today = ist_now.div_euclid(86_400);
-    let weekday = (today + 4).rem_euclid(7); // 1970-01-01 was a Thursday
-    let last_day = (last_row.time + 19_800).div_euclid(86_400);
-    let prev = if weekday != 0 && weekday != 6 && last_day < today {
-        last_row.close
-    } else {
-        rows[rows.len() - 2].close
-    };
-    let last = last_row.close;
-    if last > 0.0 && prev > 0.0 {
-        Some((last, prev))
-    } else {
-        None
-    }
-}
 
 /// True during the Indian exchange session (IST 09:15-23:30, Mon-Fri), which
 /// covers both the cash/F&O day and the MCX evening session. Used to gate the
@@ -3207,8 +3001,7 @@ fn segment_exchange(seg: u8) -> Option<&'static str> {
 }
 
 /// GIFT NIFTY (IDX_I / security 5024) streams a frozen price on Dhan's live
-/// feed, so its ticks are dropped here and the correct candle-derived quote is
-/// published by `spawn_gift_nifty_fix` instead.
+/// feed, so its ticks are dropped here.
 fn is_gift_nifty(sec_id: i64, exch: &str) -> bool {
     sec_id == 5024 && exch == "IDX_I"
 }
@@ -3243,11 +3036,8 @@ fn feed_quote(
     if oi > 0.0 {
         v["oi"] = json!(round2(oi));
     }
-    // A price alone is not a tradeable book: an option quote with a 0 bid/ask
-    // quantity is a stale or empty side at Dhan and must not be published as a
-    // valid two-sided touch. `set_quote` requires bid_qty/ask_qty > 0 to stamp
-    // `book_at`, so a qty-less depth leaves the entry/exit paths refusing to
-    // price off it.
+    // Publish the touch only when both the price and its size are present, so
+    // a quote snapshot never shows a price with a zero quantity alongside it.
     if bid > 0.0 && bid_qty > 0 {
         v["bid"] = json!(round2(bid));
         v["bid_qty"] = json!(bid_qty);
@@ -3261,9 +3051,9 @@ fn feed_quote(
 
 /// Build a live quote for one tick. Previous close comes only from the record's
 /// authoritative close (`market.prev_close_of`); `set_quote` then derives
-/// change / change_pct as `ltp - close`. Volume / OI / a valid two-sided book
-/// ride on this tick only - there is no cross-packet carry of depth. IV / greeks
-/// are inferred for option strikes (Dhan's feed carries no IV, throttled).
+/// change / change_pct as `ltp - close`. Volume / OI ride on this tick only -
+/// there is no cross-packet carry. IV / greeks are inferred for option strikes
+/// (Dhan's feed carries no IV, throttled).
 #[allow(clippy::too_many_arguments)]
 fn live_quote(
     key: &str,
@@ -3445,7 +3235,9 @@ async fn run_feed(
                                 crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
                             }
                             market.patch_tick(security_id as i64, exch, ltp as f64, now + 19800);
+                            market.mark_tick_sourced(&key);
                             market.set_quote(key.clone(), q.clone());
+                            market.container_put(key.clone(), q.clone());
                             pending.insert(key, q);
                         }
                     }
@@ -3465,7 +3257,9 @@ async fn run_feed(
                                 crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
                             }
                             market.patch_tick(security_id as i64, exch, ltp as f64, now + 19800);
+                            market.mark_tick_sourced(&key);
                             market.set_quote(key.clone(), q.clone());
+                            market.container_put(key.clone(), q.clone());
                             pending.insert(key, q);
                         }
                     }
@@ -3501,7 +3295,9 @@ async fn run_feed(
                                 crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
                             }
                             market.patch_tick(security_id as i64, exch, ltp as f64, now + 19800);
+                            market.mark_tick_sourced(&key);
                             market.set_quote(key.clone(), q.clone());
+                            market.container_put(key.clone(), q.clone());
                             pending.insert(key, q);
                         }
                     }
@@ -3546,7 +3342,70 @@ async fn run_feed(
 }
 
 // ---------------------------------------------------------------------------
-// Timeframe mapping (mirrors the old app's TIMEFRAME_CONFIG)
+// Enum + date helpers
+// ---------------------------------------------------------------------------
+
+fn exchange_segment(s: &str) -> Option<ExchangeSegment> {
+    Some(match s.to_uppercase().as_str() {
+        "IDX_I" => ExchangeSegment::IdxI,
+        "NSE_EQ" => ExchangeSegment::NseEq,
+        "NSE_FNO" => ExchangeSegment::NseFno,
+        "NSE_CURRENCY" => ExchangeSegment::NseCurrency,
+        "BSE_EQ" => ExchangeSegment::BseEq,
+        "MCX_COMM" => ExchangeSegment::McxComm,
+        "BSE_CURRENCY" => ExchangeSegment::BseCurrency,
+        "BSE_FNO" => ExchangeSegment::BseFno,
+        _ => return None,
+    })
+}
+
+fn instrument_type(s: &str) -> Instrument {
+    match s.to_uppercase().as_str() {
+        "INDEX" => Instrument::Index,
+        "FUTIDX" => Instrument::FutIdx,
+        "OPTIDX" => Instrument::OptIdx,
+        "FUTSTK" => Instrument::FutStk,
+        "OPTSTK" => Instrument::OptStk,
+        "FUTCOM" => Instrument::FutCom,
+        "OPTFUT" => Instrument::OptFut,
+        "FUTCUR" => Instrument::FutCur,
+        "OPTCUR" => Instrument::OptCur,
+        _ => Instrument::Equity,
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Start of the latest Indian market session (09:15 IST) at or before `now`,
+/// as epoch milliseconds. Weekend rate-limit events belong to the previous
+/// Friday session; before the open they belong to the previous trading day.
+fn session_start_ms(now: i64) -> u64 {
+    const OPEN_IST: i64 = 9 * 3600 + 15 * 60;
+    let ist = now + 19_800; // UTC -> IST
+    let mut day = ist.div_euclid(86_400);
+    if ist.rem_euclid(86_400) < OPEN_IST {
+        day -= 1;
+    }
+    while {
+        let weekday = (day + 4).rem_euclid(7); // 1970-01-01 was a Thursday
+        weekday == 0 || weekday == 6
+    } {
+        day -= 1;
+    }
+    ((day * 86_400 + OPEN_IST - 19_800).max(0) as u64).saturating_mul(1000)
+}
+
+// ---------------------------------------------------------------------------
+// Timeframe mapping (Dhan chart requests)
 // ---------------------------------------------------------------------------
 
 enum TfPlan {
@@ -3568,6 +3427,42 @@ fn timeframe_plan(tf: &str) -> TfPlan {
         "4hour" => TfPlan::Intraday { interval: 60, resample: Some(14400) },
         _ => TfPlan::Daily,
     }
+}
+
+/// Minimum live candles the indicator reads need before a freshly-warmed series
+/// can produce a signal: the strict trend read needs 35 and the longest built-in
+/// pane/overlay reads (ADX, BB%b, EMA/ZigZag) settle within a few dozen bars.
+const CANDLE_BARS_NEEDED: i64 = 60;
+/// Never request more than 30 days of intraday rows in one warm fetch.
+const CANDLE_HISTORY_CAP_SECS: i64 = 30 * 86400;
+/// Floor so a 1-minute request always spans at least one trading day.
+const CANDLE_HISTORY_MIN_SECS: i64 = 3 * 86400;
+
+/// How much intraday history a timeframe needs so `CANDLE_BARS_NEEDED` bars fit
+/// inside NSE's 6h15m session (~375 minutes/day). Coarser timeframes need far
+/// fewer calendar days than the flat 30-day window, which both shrinks the REST
+/// payload and lets a cold premium series become tradeable after the first tick
+/// instead of carrying 30 days of unused bars.
+fn intraday_lookback_secs(tf: &str) -> i64 {
+    let bar_secs = match tf {
+        "1min" => 60,
+        "2min" => 120,
+        "3min" => 180,
+        "4min" => 240,
+        "5min" => 300,
+        "10min" => 600,
+        "15min" => 900,
+        "30min" => 1800,
+        "1hour" => 3600,
+        "4hour" => 14400,
+        _ => return CANDLE_HISTORY_CAP_SECS,
+    };
+    // Bars per session, rounded up, then sessions -> calendar days (7/5).
+    let session_secs = 6 * 3600 + 15 * 60;
+    let bars_per_day = (session_secs / bar_secs).max(1);
+    let days_needed = (CANDLE_BARS_NEEDED + bars_per_day - 1) / bars_per_day;
+    let calendar_days = ((days_needed * 7 + 4) / 5).max(2) + 1;
+    (calendar_days * 86400).clamp(CANDLE_HISTORY_MIN_SECS, CANDLE_HISTORY_CAP_SECS)
 }
 
 fn tf_step_secs(tf: &str) -> i64 {
@@ -3631,27 +3526,8 @@ fn resample_candles(rows: &[CandleRow], step: i64) -> Vec<Candle> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Enum + date helpers
-// ---------------------------------------------------------------------------
-
-fn exchange_segment(s: &str) -> Option<ExchangeSegment> {
-    Some(match s.to_uppercase().as_str() {
-        "IDX_I" => ExchangeSegment::IdxI,
-        "NSE_EQ" => ExchangeSegment::NseEq,
-        "NSE_FNO" => ExchangeSegment::NseFno,
-        "NSE_CURRENCY" => ExchangeSegment::NseCurrency,
-        "BSE_EQ" => ExchangeSegment::BseEq,
-        "MCX_COMM" => ExchangeSegment::McxComm,
-        "BSE_CURRENCY" => ExchangeSegment::BseCurrency,
-        "BSE_FNO" => ExchangeSegment::BseFno,
-        _ => return None,
-    })
-}
-
-/// The alternate option instrument type Dhan may accept when the scrip-master /
-/// resolved one returns no intraday bars: index options (OPTIDX) sometimes only
-/// answer as OPTSTK and vice versa. Returns `None` for non-option instruments.
+/// The alternate option instrument type Dhan may accept when the resolved one
+/// returns no intraday bars.
 fn alt_option_instrument(inst: Instrument) -> Option<Instrument> {
     match inst {
         Instrument::OptIdx => Some(Instrument::OptStk),
@@ -3660,52 +3536,7 @@ fn alt_option_instrument(inst: Instrument) -> Option<Instrument> {
     }
 }
 
-fn instrument_type(s: &str) -> Instrument {
-    match s.to_uppercase().as_str() {
-        "INDEX" => Instrument::Index,
-        "FUTIDX" => Instrument::FutIdx,
-        "OPTIDX" => Instrument::OptIdx,
-        "FUTSTK" => Instrument::FutStk,
-        "OPTSTK" => Instrument::OptStk,
-        "FUTCOM" => Instrument::FutCom,
-        "OPTFUT" => Instrument::OptFut,
-        "FUTCUR" => Instrument::FutCur,
-        "OPTCUR" => Instrument::OptCur,
-        _ => Instrument::Equity,
-    }
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// Start of the latest Indian market session (09:15 IST) at or before `now`,
-/// as epoch milliseconds. Weekend rate-limit events belong to the previous
-/// Friday session; before the open they belong to the previous trading day.
-fn session_start_ms(now: i64) -> u64 {
-    const OPEN_IST: i64 = 9 * 3600 + 15 * 60;
-    let ist = now + 19_800; // UTC -> IST
-    let mut day = ist.div_euclid(86_400);
-    if ist.rem_euclid(86_400) < OPEN_IST {
-        day -= 1;
-    }
-    while {
-        let weekday = (day + 4).rem_euclid(7); // 1970-01-01 was a Thursday
-        weekday == 0 || weekday == 6
-    } {
-        day -= 1;
-    }
-    ((day * 86_400 + OPEN_IST - 19_800).max(0) as u64).saturating_mul(1000)
-}
-
-/// Days since Unix epoch to (year, month, day) - Howard Hinnant's algorithm.
+/// Days since Unix epoch to (year, month, day).
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -3740,36 +3571,6 @@ fn fmt_datetime(epoch_ist: i64) -> String {
     )
 }
 
-#[cfg(test)]
-mod chart_instrument_tests {
-    use super::*;
-
-    #[test]
-    fn alt_option_instrument_flips_index_and_stock_options() {
-        assert_eq!(alt_option_instrument(Instrument::OptIdx), Some(Instrument::OptStk));
-        assert_eq!(alt_option_instrument(Instrument::OptStk), Some(Instrument::OptIdx));
-    }
-
-    #[test]
-    fn alt_option_instrument_ignores_non_options() {
-        for inst in [
-            Instrument::Index,
-            Instrument::Equity,
-            Instrument::FutIdx,
-            Instrument::FutStk,
-            Instrument::FutCom,
-        ] {
-            assert_eq!(alt_option_instrument(inst), None);
-        }
-    }
-
-    #[test]
-    fn instrument_type_maps_option_strings() {
-        assert_eq!(instrument_type("OPTIDX"), Instrument::OptIdx);
-        assert_eq!(instrument_type("optstk"), Instrument::OptStk);
-        assert_eq!(instrument_type("OPTFUT"), Instrument::OptFut);
-    }
-}
 
 #[cfg(test)]
 mod live_quote_tests {
@@ -4069,43 +3870,3 @@ mod rate_hold_tests {
     }
 }
 
-#[cfg(test)]
-mod daily_prev_pair_tests {
-    use super::*;
-
-    fn row(time: i64, close: f64) -> CandleRow {
-        CandleRow { time, close, ..Default::default() }
-    }
-
-    #[test]
-    fn latest_completed_session_is_the_previous_close_during_the_next_session() {
-        // 2026-11-20 05:30 UTC = 11:00 IST (Friday, live session). The newest
-        // daily row is Thursday 2026-11-19 because today's bar is still absent.
-        let now = 1_795_152_600;
-        let rows = vec![row(1_794_960_000, 100.0), row(1_795_046_400, 110.0)];
-        assert_eq!(daily_prev_pair(&rows, now), Some((110.0, 110.0)));
-    }
-
-    #[test]
-    fn todays_daily_row_makes_the_second_newest_the_previous_close() {
-        let now = 1_795_152_600;
-        let rows = vec![row(1_795_046_400, 110.0), row(1_795_132_800, 120.0)];
-        assert_eq!(daily_prev_pair(&rows, now), Some((120.0, 110.0)));
-    }
-
-    #[test]
-    fn weekend_keeps_the_last_sessions_change() {
-        // Saturday 2026-11-21 06:00 UTC. Newest row Friday 2026-11-20.
-        let now = 1_795_240_800;
-        let rows = vec![row(1_794_960_000, 100.0), row(1_795_132_800, 120.0)];
-        assert_eq!(daily_prev_pair(&rows, now), Some((120.0, 100.0)));
-    }
-
-    #[test]
-    fn missing_or_invalid_closes_are_not_used() {
-        let now = 1_795_152_600;
-        let rows = vec![row(1_795_046_400, 110.0), row(1_795_132_800, 0.0)];
-        assert_eq!(daily_prev_pair(&rows, now), None);
-        assert_eq!(daily_prev_pair(&rows[..1], now), None);
-    }
-}

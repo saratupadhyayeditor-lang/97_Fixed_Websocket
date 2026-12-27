@@ -117,16 +117,12 @@ async fn candles_post(
     State(st): State<DhanState>,
     Json(req): Json<CandleReq>,
 ) -> impl IntoResponse {
-    // Operator-facing request: let the background pollers stand down so the
-    // chart gets Dhan's single ~1/s data slot immediately.
     st.mark_user_activity();
     let tf = if req.timeframe.is_empty() {
         "5min"
     } else {
         &req.timeframe
     };
-    // Only real Dhan candles are served. Without a live session (or when Dhan
-    // returns nothing) the chart gets an empty series instead of synthetic data.
     if req.exchange_segment.is_empty() {
         return Json(json!({
             "ok": false,
@@ -134,16 +130,12 @@ async fn candles_post(
             "error": "not connected to Dhan",
         }));
     }
-    // Intraday charts: serve the tick-built websocket series when it is warm
-    // (chart's own /ws feed keeps it current), so a reload does not queue behind
-    // Dhan's shared REST data slot. Daily history still comes from REST.
     let intraday = !matches!(tf, "1day" | "day" | "daily");
     if intraday {
         if let Some(bars) = st.market.live_bars_for(
             req.security_id,
             &req.exchange_segment,
             tf,
-            std::time::Duration::from_secs(3),
         ) {
             if bars.len() >= 40 {
                 return Json(json!({ "ok": true, "data": bars, "source": "live" }));
@@ -160,7 +152,6 @@ async fn candles_post(
         .await
     {
         Ok(data) if !data.is_empty() => {
-            // Seed the live store so the next chart/engine read is tick-native.
             if intraday && data.len() >= 3 {
                 st.market.seed_bars(
                     req.security_id,
@@ -324,7 +315,6 @@ async fn async_main() {
     dhan.spawn_watchdog();
     dhan.spawn_api_reconnect();
     dhan.spawn_internet_watchdog();
-    dhan.spawn_gift_nifty_fix();
     target::spawn_refresher(dhan.clone());
     research::spawn_refresher();
     equity::spawn_refresher(dhan.clone());
@@ -420,8 +410,8 @@ async fn async_main() {
         .route("/api/experiment/clear", post(autoexp_clear))
         .route("/api/experiment/save", post(autoexp_save))
         .route("/api/indicators", get(indicators))
-        .route("/api/timeframes", get(timeframes))
         .route("/api/candles", get(candles_get).post(candles_post))
+        .route("/api/timeframes", get(timeframes))
         .route("/api/symbols", get(market::symbols))
         .route("/api/watchlists", get(market::symbols))
         .route("/api/commodities", get(market::commodities))

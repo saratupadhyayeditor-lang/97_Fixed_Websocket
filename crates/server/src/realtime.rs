@@ -454,9 +454,8 @@ pub struct Settings {
     pub net_tp_charges_on: bool,
     /// Multiplier for `net_tp_charges_on`. `0` = automatic 5x default.
     pub net_tp_charges_mult: f64,
-    /// "Net TP from SL": when ON, every executed trade gets a hard target =
-    /// its own stop distance x Target RR (rupees), frozen at entry. Falls back
-    /// to 1:1 when RR is blank/0. Whichever enabled target is lower fires first.
+    /// "Net TP from SL": when ON, every trade's gross Net-TP target =
+    /// stop distance x Target RR x qty (rupees). Blank/0 RR falls back to 1:1.
     pub net_tp_from_sl: bool,
     /// Target Lab auto-exit: when ON, a new entry attaches the cached research
     /// target for its underlying (index / commodity) and the position is cut as
@@ -480,7 +479,8 @@ pub struct Settings {
     /// operator sets a single % and the per-strike point jump follows. Forced
     /// OFF on Paper Trade 3.
     pub trail_points_from_pct: bool,
-    /// "Set TP by Risk:Reward": fixed take-profit at SL distance x `rr_value`.
+    /// "Set TP by Risk:Reward": take-profit target = SL distance x `rr_value`
+    /// anchored to the executed entry price; triggers on screen gross LTP.
     pub rr_enabled: bool,
     pub rr_value: f64,
     pub trade_limit: bool,
@@ -998,10 +998,6 @@ pub struct Settings {
     /// Maximum total open risk in rupees across all positions on this engine.
     /// 0 = off.
     pub risk_max_open: f64,
-    /// Per-trade cost model inputs are derived from the instrument; these are
-    /// the operator overrides for the slippage/spread assumption in basis
-    /// points. 0 = use the built-in conservative defaults.
-    pub risk_slippage_bps: f64,
     /// "No-trade" volatility band. Entries are blocked when ATR% sits below the
     /// quiet percentile or above the wild percentile. 0 = band disabled.
     pub vol_quiet_pct: f64,
@@ -1230,9 +1226,6 @@ pub struct Settings {
     pub ai_pick_n: i64,
     pub ai_pick_bull: bool,
     pub ai_pick_bear: bool,
-    /// Paper fills: adverse slippage applied to every simulated fill, in basis
-    /// points of the traded price (e.g. 5 = 0.05%). 0 disables slippage.
-    pub paper_slippage_bps: f64,
     /// Paper fills: probability (0-100) that a simulated entry order is rejected
     /// instead of filled. 0 disables simulated rejections.
     pub paper_reject_pct: f64,
@@ -1481,7 +1474,6 @@ impl Default for Settings {
             risk_daily_loss_cap: 0.0,
             risk_per_trade: 0.0,
             risk_max_open: 0.0,
-            risk_slippage_bps: 0.0,
             vol_quiet_pct: 20.0,
             vol_wild_pct: 90.0,
             exit_suite_on: false,
@@ -1556,7 +1548,6 @@ impl Default for Settings {
             ai_pick_n: 5,
             ai_pick_bull: true,
             ai_pick_bear: true,
-            paper_slippage_bps: 5.0,
             paper_reject_pct: 0.0,
             paper_exec_delay_on: false,
             paper_exec_delay_ms: 500.0,
@@ -2309,36 +2300,6 @@ fn compute_charges_for_trade(
     })
 }
 
-/// Charge-based Net-TP hard target for a freshly executed trade: `mult` times
-/// the trade's OWN read-only estimated round-trip charges (entry+exit at
-/// `entry` for `qty`). Returns `(target, charges, mult)` when the feature is ON
-/// and the charges resolve, or `None` (feature off / no charges). `mult <= 0`
-/// means the automatic 5x default. The charges are NOT added on top of the
-/// target - target IS mult x charges. The target is in rupees of GROSS running
-/// P&L; it is frozen at entry and fires the moment gross P&L reaches it.
-fn net_tp_charges_target(
-    settings: &Settings,
-    entry: f64,
-    qty: f64,
-    side: &str,
-    instrument: &str,
-    symbol: &str,
-) -> Option<(f64, f64, f64)> {
-    if !settings.net_tp_charges_on {
-        return None;
-    }
-    let mult = if settings.net_tp_charges_mult > 0.0 {
-        settings.net_tp_charges_mult
-    } else {
-        5.0
-    };
-    let total = round_trip_charges(entry, entry, qty, side, instrument, symbol, 0.0)?;
-    if total <= 0.0 {
-        return None;
-    }
-    Some((round2(mult * total), round2(total), mult))
-}
-
 /// Effective Net-TP hard target (rupees of gross running P&L). Each ENABLED
 /// target is an independent candidate: the earliest (lowest) one fires first.
 /// A per-trade target (Charge-based / From-SL) does not swallow an enabled
@@ -2399,50 +2360,6 @@ fn is_sl_exit_reason(reason: &str) -> bool {
     )
 }
 
-/// Entry-grid reject reason for ONE contract at its live touch. Returns `Some`
-/// when the percentage stop loss cannot be honoured on this venue tick grid or
-/// the live spread eats the stop:
-///   * `sl_pct * premium / 100 < tick`  - the SL distance is smaller than one
-///     tick, so the stop sits off-grid and a single tick jump realises a much
-///     larger loss than configured;
-///   * `spread / premium * 100 > sl_pct` - the entry->exit spread alone is wider
-///     than the whole stop, so even a flat premium books a full stop loss.
-/// `None` when the contract is tradable on this grid (or `sl_pct <= 0`, i.e.
-/// no percentage stop configured).
-fn entry_grid_reject(
-    is_buy: bool,
-    bid: f64,
-    ask: f64,
-    tick: f64,
-    sl_pct: f64,
-) -> Option<String> {
-    if !(sl_pct > 0.0) || !(tick > 0.0) || !(bid > 0.0 && ask > 0.0 && ask >= bid) {
-        return None;
-    }
-    // The entry lifts the ASK (buy) / hits the BID (sell); the percentage stop
-    // is measured off that fill premium.
-    let premium = if is_buy { ask } else { bid };
-    if !(premium > 0.0) {
-        return None;
-    }
-    let sl_points = premium * sl_pct / 100.0;
-    if sl_points + 1e-9 < tick {
-        return Some(format!(
-            "SL {:.2}% of premium {:.2} = {:.4} pts < tick {:.4} (grid mismatch)",
-            sl_pct, premium, sl_points, tick
-        ));
-    }
-    let spread = ask - bid;
-    let spread_pct = spread / premium * 100.0;
-    if spread_pct > sl_pct + 1e-9 {
-        return Some(format!(
-            "spread {:.4} ({:.2}% of premium {:.2}) > SL {:.2}%",
-            spread, spread_pct, premium, sl_pct
-        ));
-    }
-    None
-}
-
 /// Percentage Trail SL give-back (gross-profit based): arms the moment the
 /// trade is in gross profit, then books once the live gross gives back `pct`
 /// percent of its peak. Never acts in a loss because the peak must be positive
@@ -2469,50 +2386,10 @@ fn paper_seed(extra: i64) -> u64 {
     (now_ms() as u64) ^ (extra as u64).rotate_left(17)
 }
 
-/// Maximum age of a two-sided quote (bid AND ask) that execution is willing to
-/// price off. Mirrors `EXIT_FEED_STALE_MS`: beyond this the book is treated as
-/// missing and NO entry / exit / mark is allowed to use it. Sized just above
-/// one shared Dhan data-gate cycle (`DATA_GATE_MS` = 2.2s): a leg that relies
-/// on REST refreshes is allowed to miss one cycle before it is refused, while a
-/// frozen touch is still rejected within seconds instead of marking/filling on
-/// a 15s-old price.
-const BOOK_FRESH_MS: i64 = 5_000;
-
-/// Applied adverse slippage on top of the touch price: a BUY pays up, a SELL
-/// receives down, by `bps` basis points of the touch. Used by paper execution
-/// on top of the fresh best ask (buy) / best bid (sell).
-fn slipped_price(touch: f64, is_buy: bool, bps: f64) -> f64 {
-    let slip = (touch * bps / 10_000.0).abs();
-    if is_buy {
-        touch + slip
-    } else {
-        (touch - slip).max(0.05)
-    }
-}
-
-/// Realised paper fill against a real two-sided book: a BUY lifts the best
-/// ASK, a SELL hits the best BID, then adverse slippage is applied and the
-/// price is snapped to the venue tick. `None` when the book is missing/stale
-/// or garbage, so callers can refuse to fill instead of inventing a price.
-fn execute_at_book(
-    bid: f64,
-    ask: f64,
-    is_buy: bool,
-    slip_bps: f64,
-    tick: f64,
-) -> Option<f64> {
-    if !(bid > 0.0 && ask > 0.0 && ask >= bid) {
-        return None;
-    }
-    let touch = if is_buy { ask } else { bid };
-    Some(round_to_tick_size(slipped_price(touch, is_buy, slip_bps), tick))
-}
-
 /// Paper-only F&O limit price for a BUY: a marketable price placed above the
 /// market (never below it) so the order is certain to fill, exactly like a Dhan
 /// market order. Sized generously enough (0.5% or one tick, whichever is
-/// larger) that it is always marketable. This is only the protective CAP on a
-/// paper BUY fill - the fill itself still comes from the live ask book.
+/// larger) that it is always marketable.
 fn fno_limit_buy_price(ltp: f64) -> f64 {
     let protect = (ltp * 0.005).max(0.05);
     round2(ltp + protect)
@@ -3610,18 +3487,8 @@ pub struct RealtimeState {
     doc: Arc<Mutex<RtDoc>>,
     /// Append-only full closed-trade ledger + cached running aggregates.
     closed_store: ClosedStore,
-    /// Fully-rendered snapshot JSON plus the instant it was built, so the 1s UI
-    /// poll and every extra tab share ONE build instead of each blocking a tokio
-    /// worker for seconds (which starved the feed task and froze every tab).
-    /// Served stale-while-revalidate: a stale copy is returned immediately while
-    /// a single background build refreshes it.
-    snap_cache: Arc<Mutex<Option<(std::time::Instant, Arc<Value>)>>>,
-    /// Single-flight guard: at most one snapshot build runs per engine at a time,
-    /// so N open tabs never fan out into N concurrent heavy builds.
-    snap_building: Arc<std::sync::atomic::AtomicBool>,
     /// Universal saved-template pool shared by all engine tabs.
     template_pool: TemplatePool,
-    ltp: Arc<Mutex<HashMap<i64, f64>>>,
     broker_positions: Arc<Mutex<Vec<Value>>>,
     broker_holdings: Arc<Mutex<Vec<Value>>>,
     funds: Arc<Mutex<Value>>,
@@ -3629,21 +3496,13 @@ pub struct RealtimeState {
     /// Last broker fill-reconciliation poll (ms), so the order book is not
     /// fetched every 100ms loop tick.
     last_fills: Arc<AtomicI64>,
-    /// Last stale-feed exit probe (ms). When a position's own quote is frozen
-    /// the exit manager pulls ONE fresh REST LTP at most this often, so a
-    /// stale tick can never book an SL/TP and the frozen leg cannot hammer the
-    /// REST feed every loop pass.
-    last_stale_probe: Arc<AtomicI64>,
-    /// Last held-position REST mark refresh (ms). Dhan's websocket does not
-    /// reliably deliver dynamically-subscribed option legs, so an open
-    /// position's premium can freeze on the WS cache while REST still quotes
-    /// it. Every pass throttles to this interval and batch-pulls a fresh mark
-    /// for every open leg into the quote cache, so the executed-trade LTP /
-    /// PnL (and the SL/TP it is evaluated against) always advances even when
-    /// the WS tick for that leg never lands.
-    last_held_refresh: Arc<AtomicI64>,
     /// Last broker Super-Order poll (ms), kept at 1s like the order book.
     last_super: Arc<AtomicI64>,
+    /// Last silent-subscription resubscribe attempt (ms). The running-trade
+    /// path is WebSocket-only, so a leg whose subscription landed silently and
+    /// stopped streaming is re-subscribed over the live socket (paced, no REST)
+    /// instead of freezing forever.
+    last_silent_resub: Arc<AtomicI64>,
     /// Last post-reconnect broker resync (ms), so a websocket that flaps does
     /// not re-issue the order-book / positions fetch on every blip.
     last_reconnect: Arc<AtomicI64>,
@@ -3710,7 +3569,6 @@ pub struct RealtimeState {
     /// Cached ATR per `security:segment:instrument:timeframe` `(at_ms, atr)`.
     /// AI SL/TP/trail reuse a recent ATR instead of paying a throttled Dhan
     /// candle round-trip on every entry (that fetch was a 3-10s entry lag).
-    atr_cache: Arc<Mutex<HashMap<String, (i64, f64)>>>,
     /// Cached Live Data Pool readout `(at_ms, payload)`; short TTL so the 2s UI
     /// poll never hammers Dhan and starves the chart's candle fetches.
     pool_cache: Arc<Mutex<(i64, Value)>>,
@@ -3974,17 +3832,6 @@ pub struct RealtimeState {
     /// Guard so two background scanner passes can never overlap (the previous
     /// pass may still be waiting out a Dhan hold).
     scanner_busy: Arc<AtomicBool>,
-    /// Candle series currently warming from a background REST seed, keyed by
-    /// `"{exch}:{sec}:{tf}"`. The evaluation loop never blocks on that seed: it
-    /// reads the live series and, when cold, asks for a background fetch and
-    /// evaluates on the next pass instead. A synchronous seed inside the scan was
-    /// one of the ways a slow / rate-limited Dhan call froze the whole engine.
-    seed_inflight: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// Last background resync attempt per candle series, keyed like
-    /// `seed_inflight`. Only used when a series exists in the live store but has
-    /// gone quiet: the tick store stays the primary source and REST is consulted
-    /// at most once per [`RESYNC_SECS`] just to heal a feed gap.
-    seed_resync: Arc<Mutex<HashMap<String, i64>>>,
     /// Negative cache for option-leg resolution: `"{security_id}:{side}"` -> the
     /// epoch ms at which a resolve last came back with no contract (missing
     /// expiry / empty strike bucket / all strikes red). Without it a stock whose
@@ -3992,13 +3839,28 @@ pub struct RealtimeState {
     /// which is what produced hundreds of `no-premium` blocker hits and kept the
     /// option chain / quote surface busy.
     no_premium_until: Arc<Mutex<HashMap<String, i64>>>,
-    /// Epoch-ms of the last REST refresh of the open-position option legs. The
-    /// Dhan websocket does not reliably push ticks for every option strike
-    /// (illiquid legs / Full-mode gaps), so the executed-trade LTP/PnL would sit
-    /// frozen and then jump when a stale row landed. This throttles a bounded
-    /// background REST quote fetch of just the open legs into the same quote
-    /// cache `ltp_of` reads, so PnL advances smoothly without blocking the engine.
-    leg_refresh_at: Arc<AtomicI64>,
+    /// Candle series currently warming from a one-time REST seed, keyed by
+    /// `"{exch}:{sec}:{tf}"`. A cold series queues one background fetch and the
+    /// scanner retries on its next pass instead of blocking the engine loop.
+    seed_inflight: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Ordered background seed queue drained by the seed pump. Urgent seeds
+    /// (entry-path / armed underlyings) jump ahead of scanner seeds, and a seed
+    /// that hits an active Dhan rate-limit hold is retried after the hold clears
+    /// instead of being silently dropped and leaving the series cold.
+    seed_queue: Arc<Mutex<std::collections::VecDeque<SeedRequest>>>,
+    /// Wakes the seed pump the instant a new seed request is queued.
+    seed_notify: Arc<tokio::sync::Notify>,
+}
+
+/// One pending REST candle-seed request for the background seed pump.
+#[derive(Clone)]
+struct SeedRequest {
+    sec_id: i64,
+    exch: String,
+    inst: String,
+    tf: String,
+    key: String,
+    urgent: bool,
 }
 
 /// One row of the per-instrument trend readout. `prev` is the instrument's last
@@ -4786,18 +4648,15 @@ fn anti_fake_read(c: &[Candle], bull: bool, s: &Settings) -> FakeMoveRead {
 /// single JSON endpoint instead of one route per engine.
 static ENGINES: OnceLock<Mutex<HashMap<&'static str, RealtimeState>>> = OnceLock::new();
 
-/// Process-wide gate for CPU-heavy engine work (scans AND snapshot builds).
+/// Process-wide gate for CPU-heavy engine work (scans).
 ///
 /// Every armed engine wants to scan every loop (~100ms when "Engine Scan" is
-/// OFF), and the dashboard snapshot rebuild (`snap_of`) is itself a multi-second
-/// CPU-heavy pass. On a 2-core box, letting a scan and a rebuild (or several of
-/// either) run at the same time pegs BOTH cores, so the feed reader and HTTP
-/// handlers wait for a worker and every tab freezes then jumps. This single
-/// shared gate admits at most `nproc-1` such tasks at once (one on a 2-core box),
-/// leaving a core free for the feed/HTTP. An engine that cannot get the permit
-/// skips THIS pass and retries on its next tick; a snapshot rebuild that cannot
-/// get it is simply served the existing cached copy - nothing is ever queued
-/// behind a slow task.
+/// OFF). On a 2-core box, letting several scans run at the same time pegs BOTH
+/// cores, so the feed reader and HTTP handlers wait for a worker and every tab
+/// freezes then jumps. This single shared gate admits at most `nproc-1` such
+/// tasks at once (one on a 2-core box), leaving a core free for the feed/HTTP.
+/// An engine that cannot get the permit skips THIS pass and retries on its next
+/// tick - nothing is ever queued behind a slow task.
 static HEAVY_GATE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 fn heavy_gate() -> Arc<tokio::sync::Semaphore> {
@@ -4811,39 +4670,9 @@ fn heavy_gate() -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
-/// Number of snapshot rebuilds currently queued for (or building on) the heavy
-/// gate. Scan/brain passes yield while this is non-zero so a fair-queued
-/// snapshot rebuild gets the next free permit immediately instead of losing to
-/// continuous scans - the starvation that left paper2's open-position PnL and
-/// marks frozen for 15+ minutes while the engine and feed were healthy.
-static SNAPSHOT_PENDING: AtomicI64 = AtomicI64::new(0);
-
-/// RAII guard for `SNAPSHOT_PENDING`: decrements on normal drop, panic and task
-/// cancellation, so a cancelled snapshot task can never wedge scans paused.
-struct SnapshotPendingGuard;
-impl SnapshotPendingGuard {
-    fn acquire() -> Self {
-        SNAPSHOT_PENDING.fetch_add(1, Ordering::AcqRel);
-        Self
-    }
-}
-impl Drop for SnapshotPendingGuard {
-    fn drop(&mut self) {
-        SNAPSHOT_PENDING.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn snapshot_pending() -> bool {
-    SNAPSHOT_PENDING.load(Ordering::Acquire) > 0
-}
-
 /// Take the shared heavy gate for a scan/brain pass. Returns `None` (skip this
-/// pass, retry next tick) while a snapshot rebuild is waiting, so the snapshot
-/// never starves behind continuous scans on a 2-core box.
+/// pass, retry next tick) when every permit is busy.
 fn try_heavy_gate_for_scan() -> Option<tokio::sync::OwnedSemaphorePermit> {
-    if snapshot_pending() {
-        return None;
-    }
     heavy_gate().try_acquire_owned().ok()
 }
 
@@ -5292,18 +5121,14 @@ impl RealtimeState {
             state_file,
             doc: Arc::new(Mutex::new(doc)),
             closed_store,
-            snap_cache: Arc::new(Mutex::new(None)),
-            snap_building: Arc::new(AtomicBool::new(false)),
             template_pool: Arc::new(Mutex::new(BTreeMap::new())),
-            ltp: Arc::new(Mutex::new(HashMap::new())),
             broker_positions: Arc::new(Mutex::new(Vec::new())),
             broker_holdings: Arc::new(Mutex::new(Vec::new())),
             funds: Arc::new(Mutex::new(json!({}))),
             last_funds: Arc::new(AtomicI64::new(0)),
             last_fills: Arc::new(AtomicI64::new(0)),
-            last_stale_probe: Arc::new(AtomicI64::new(0)),
-            last_held_refresh: Arc::new(AtomicI64::new(0)),
             last_super: Arc::new(AtomicI64::new(0)),
+            last_silent_resub: Arc::new(AtomicI64::new(0)),
             last_reconnect: Arc::new(AtomicI64::new(0)),
             was_conn: Arc::new(AtomicBool::new(false)),
             was_feed: Arc::new(AtomicBool::new(false)),
@@ -5319,7 +5144,6 @@ impl RealtimeState {
             strike_sl_cooldown_until: Arc::new(Mutex::new(HashMap::new())),
             reversal_cache: Arc::new(Mutex::new(HashMap::new())),
             reversal_side_memory: Arc::new(Mutex::new(HashMap::new())),
-            atr_cache: Arc::new(Mutex::new(HashMap::new())),
             pool_cache: Arc::new(Mutex::new((0, Value::Null))),
             pool_busy: Arc::new(AtomicBool::new(false)),
             mover_bias: Arc::new(AtomicI64::new(0)),
@@ -5400,9 +5224,9 @@ impl RealtimeState {
             scanner_heartbeat: Arc::new(AtomicI64::new(0)),
             scanner_busy: Arc::new(AtomicBool::new(false)),
             no_premium_until: Arc::new(Mutex::new(HashMap::new())),
-            leg_refresh_at: Arc::new(AtomicI64::new(0)),
             seed_inflight: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            seed_resync: Arc::new(Mutex::new(HashMap::new())),
+            seed_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            seed_notify: Arc::new(tokio::sync::Notify::new()),
         };
         // Resume the operator's saved master-switch state: ON stays ON (armed
         // unless today's auto square-off already ran), OFF stays OFF.
@@ -5412,6 +5236,7 @@ impl RealtimeState {
         st.clone().spawn_scanners();
         st.clone().spawn_guard();
         st.clone().spawn_nifty_watch();
+        st.clone().spawn_seed_pump();
         st
     }
 
@@ -5687,185 +5512,12 @@ impl RealtimeState {
         self.closed_store.with_rows(f)
     }
 
-    fn ltp_of(&self, sec_id: i64, exch: &str) -> f64 {
-        // Segment-aware quote cache FIRST. The sid-only `self.ltp` map below is
-        // ambiguous: security ids are only unique per segment, and this app's
-        // catalog has real collisions (13 = NIFTY 50 IDX_I *and* ABB NSE_EQ,
-        // 25 = BANK NIFTY IDX_I *and* ADANIENT NSE_EQ). Reading the sid-only map
-        // first let an equity LTP seed the index spot, so ATM/strike/premium
-        // resolved off a stock price. On the live path it was also a 3s+ REST
-        // poll while paper read the fresh tick, which is exactly the
-        // desktop-loses / preview-profits divergence. The keyed cache is written
-        // by every tick and REST row, so it is both correct and fresh.
-        if let Ok(q) = self.dhan.market.quotes.lock() {
-            if let Some(v) = q.get(&crate::market::quote_key(sec_id, exch)) {
-                if let Some(p) = v.get("ltp").and_then(|x| x.as_f64()) {
-                    if p > 0.0 {
-                        return p;
-                    }
-                }
-            }
-        }
-        // Fallback only when the keyed quote is absent (cold feed / unsubscribed
-        // leg). Kept for the REST-refreshed position cache.
-        if let Some(v) = self.ltp.lock().ok().and_then(|m| m.get(&sec_id).copied()) {
-            if v > 0.0 {
-                return v;
-            }
-        }
-        0.0
-    }
-
-    /// Refresh the engine LTP cache from a set of scanner quote rows. Called on
-    /// every `quote_rows` return path so the entry path resolves option strikes
-    /// against the current underlying price. Skipping this on the all-from-feed
-    /// fast path left `ltp` pinned to its startup/pre-open value, which resolved
-    /// far-from-ATM strikes (e.g. a -20% mover's deep-ITM 1900-PE instead of the
-    /// near-ATM leg the readout showed).
-    fn seed_ltp_from_rows(&self, rows: &[Value]) {
-        if let Ok(mut m) = self.ltp.lock() {
-            for r in rows {
-                let id = r.get("securityId").and_then(|x| x.as_i64()).unwrap_or(0);
-                let l = r.get("last").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                if id > 0 && l > 0.0 {
-                    m.insert(id, l);
-                }
-            }
-        }
-    }
-
-    /// Paper entries are REST-free, so a freshly subscribed leg's first tick can
-    /// lag the subscription by a few hundred ms. Poll the live feed over a short
-    /// bounded window instead of failing the entry, so a signal is not lost
-    /// merely because the quote had not landed yet.
-    async fn wait_feed_ltp(&self, sec_id: i64, exch: &str, timeout_ms: u64) -> f64 {
-        let first = self.ltp_of(sec_id, exch);
-        if first > 0.0 {
-            return first;
-        }
-        let mut waited = 0u64;
-        while waited < timeout_ms {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            waited += 60;
-            let ltp = self.ltp_of(sec_id, exch);
-            if ltp > 0.0 {
-                return ltp;
-            }
-        }
-        0.0
-    }
-
-    /// Last close from the tick-built (or background-seeded) candle series.
-    ///
-    /// Used as the final paper-entry fallback when neither the live websocket
-    /// tick nor a REST LTP is available for a leg. Tries the strategy's own
-    /// timeframe first, then the engine's default scan timeframes, so a
-    /// synthetic scanner leg (whose `timeframe` is blank) still resolves.
-    fn last_series_close(&self, sec_id: i64, exch: &str, tf: &str) -> f64 {
-        if sec_id <= 0 {
-            return 0.0;
-        }
-        let mut tfs: Vec<String> = Vec::new();
-        if !tf.trim().is_empty() {
-            tfs.push(tf.trim().to_string());
-        }
-        for d in ["1min", "5min", "15min"] {
-            if !tfs.iter().any(|t| t == d) {
-                tfs.push(d.to_string());
-            }
-        }
-        for t in tfs {
-            if let Some(c) = self
-                .dhan
-                .market
-                .live_bars_for(sec_id, exch, &t, Duration::from_secs(900))
-            {
-                if let Some(last) = c.last() {
-                    if last.close > 0.0 {
-                        return last.close;
-                    }
-                }
-            }
-        }
-        0.0
-    }
-
-    /// Underlying spot for strike resolution with the same graceful fallback the
-    /// paper entry path uses: live tick first, then a bounded feed wait, then a
-    /// REST LTP (when the data gate is not holding), and finally the last candle
-    /// close. Previously paper stopped at the feed wait, so a desktop whose
-    /// websocket was not streaming the scanner's cash legs resolved `spot = 0`
-    /// and every strike lookup failed with "No CE/PE option premium".
-    async fn resolve_spot_ltp(&self, sec_id: i64, exch: &str, tf: &str) -> f64 {
-        let mut px = self.ltp_of(sec_id, exch);
-        if px > 0.0 {
-            return px;
-        }
-        if self.dhan.is_connected().await {
-            self.dhan
-                .subscribe_options(&[(sec_id, exch.to_string())])
-                .await;
-            px = self.wait_feed_ltp(sec_id, exch, FEED_LTP_WAIT_MS).await;
-            if px <= 0.0 && !self.dhan.rate_limited() {
-                if let Ok(v) = tokio::time::timeout(
-                    Duration::from_millis(2500),
-                    self.fetch_ltp(sec_id, exch),
-                )
-                .await
-                {
-                    px = v;
-                }
-            }
-        }
-        if px <= 0.0 {
-            px = self.last_series_close(sec_id, exch, tf);
-        }
-        px
-    }
-
-    /// Paper-only: are none of the option strikes near ATM present in the live
-    /// quote cache? When true the feed is not streaming this contract ladder, so
-    /// the +green / fastest-rising filter (and the Leg Book that depends on it)
-    /// cannot resolve a strike. The paper path then falls back to the operator's
-    /// explicit strike mode (nearest ATM by default) and fills at REST LTP, so a
-    /// cold websocket never leaves Paper Trade 1 with zero trades.
-    fn paper_option_quotes_cold(
-        &self,
-        strat: &Strategy,
-        exch: &str,
-        expiry: &str,
-        strikes: &[f64],
-        atm_idx: usize,
-        ot: &str,
-    ) -> bool {
-        if !self.paper || strikes.is_empty() {
-            return false;
-        }
-        let Some(sc) = scrip::get() else { return false };
-        let seg = fno_segment(exch);
-        let lo = atm_idx.saturating_sub(15);
-        let hi = (atm_idx + 16).min(strikes.len());
-        let Ok(q) = self.dhan.market.quotes.lock() else { return false };
-        for s in &strikes[lo..hi] {
-            if let Some(r) = sc.resolve(&strat.trading_symbol, expiry, *s, ot, &strat.exchange_segment) {
-                if r.security_id > 0 {
-                    if let Some(v) = q.get(&crate::market::quote_key(r.security_id, seg)) {
-                        if v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0) > 0.0 {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    /// Ask a background task to REST-seed one candle series. Deduplicated by
-    /// `"{exch}:{sec}:{tf}"`, so a scan that finds the series still cold every
-    /// 100ms queues exactly one fetch instead of one per pass. The fetch itself
-    /// waits on the shared Dhan gate, which is why it must never run inline in
-    /// the evaluation loop.
-    fn request_candle_seed(&self, sec_id: i64, exch: &str, inst: &str, tf: &str) {
+    /// Ask the background seed pump to REST-seed one candle series. Deduplicated
+    /// by `"{exch}:{sec}:{tf}"`, so a scan that finds the series still cold every
+    /// pass queues exactly one fetch. `urgent` seeds (entry path, armed
+    /// underlyings) jump ahead of ordinary scanner seeds so premium warming is
+    /// not stuck behind lower-value series.
+    fn request_candle_seed_prio(&self, sec_id: i64, exch: &str, inst: &str, tf: &str, urgent: bool) {
         if sec_id <= 0 {
             return;
         }
@@ -5873,75 +5525,168 @@ impl RealtimeState {
         {
             let Ok(mut g) = self.seed_inflight.lock() else { return };
             if !g.insert(key.clone()) {
+                // Already queued/inflight for this series. An urgent caller
+                // (entry path, armed underlying) still promotes the pending
+                // request so it is not stuck behind lower-value scanner seeds.
+                if urgent {
+                    drop(g);
+                    let promoted = {
+                        let Ok(mut q) = self.seed_queue.lock() else { return };
+                        if let Some(pos) = q.iter().position(|r| r.key == key) {
+                            let mut req = q.remove(pos).expect("index from position");
+                            req.urgent = true;
+                            let at = q.iter().position(|r| !r.urgent).unwrap_or(q.len());
+                            q.insert(at, req);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if promoted {
+                        self.seed_notify.notify_one();
+                    }
+                }
                 return;
             }
         }
-        let this = self.clone();
-        let (inst, tf) = (inst.to_string(), tf.to_string());
-        let (exch, key2) = (exch.to_string(), key);
-        // Bound the number of seeds queued on the Dhan data gate. When the budget
-        // is full this pass is skipped (the key is removed below) so the scanner
-        // retries on its next tick; that keeps the gate's reservation horizon
-        // short enough that an operator chart request never starves behind a wall
-        // of background seeds.
-        let slot = match this.dhan.try_seed_slot() {
-            Some(s) => s,
-            None => {
-                if let Ok(mut g) = this.seed_inflight.lock() {
-                    g.remove(&key2);
-                }
-                return;
-            }
+        let req = SeedRequest {
+            sec_id,
+            exch: exch.to_string(),
+            inst: inst.to_string(),
+            tf: tf.to_string(),
+            key,
+            urgent,
         };
-        tokio::spawn(async move {
-            let _slot = slot;
-            if !this.dhan.rate_limited() {
-                if let Ok(c) = this.dhan.fetch_candles(sec_id, &exch, &inst, &tf).await {
-                    this.dhan.market.seed_bars(sec_id, &exch, &tf, c);
+        {
+            let Ok(mut q) = self.seed_queue.lock() else { return };
+            const SEED_QUEUE_MAX: usize = 2_048;
+            if q.len() >= SEED_QUEUE_MAX {
+                if !urgent {
+                    q.pop_back();
+                } else if let Some(pos) = q.iter().position(|r| !r.urgent) {
+                    if let Some(dropped) = q.remove(pos) {
+                        if let Ok(mut g) = self.seed_inflight.lock() {
+                            g.remove(&dropped.key);
+                        }
+                    }
+                } else {
+                    drop(q);
+                    if let Ok(mut g) = self.seed_inflight.lock() {
+                        g.remove(&req.key);
+                    }
+                    return;
                 }
             }
-            if let Ok(mut g) = this.seed_inflight.lock() {
-                g.remove(&key2);
+            if urgent {
+                let pos = q.iter().position(|r| !r.urgent).unwrap_or(q.len());
+                q.insert(pos, req);
+            } else {
+                q.push_back(req);
+            }
+        }
+        self.seed_notify.notify_one();
+    }
+
+    /// Ordinary-priority seed request (scanner path).
+    fn request_candle_seed(&self, sec_id: i64, exch: &str, inst: &str, tf: &str) {
+        self.request_candle_seed_prio(sec_id, exch, inst, tf, false);
+    }
+
+    /// Entry-path / armed-underlying seed request, served ahead of scanner seeds.
+    fn request_candle_seed_urgent(&self, sec_id: i64, exch: &str, inst: &str, tf: &str) {
+        self.request_candle_seed_prio(sec_id, exch, inst, tf, true);
+    }
+
+    /// Background seed pump: pops one queued seed at a time (urgent first), waits
+    /// out any Dhan gate/rate-limit hold, then REST-fetches and seeds the series.
+    /// Seeded series are retained, so reconnect/reload never re-fetches them.
+    fn spawn_seed_pump(self) {
+        tokio::spawn(async move {
+            loop {
+                let req = {
+                    let Ok(mut q) = self.seed_queue.lock() else {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        continue;
+                    };
+                    q.pop_front()
+                };
+                let Some(req) = req else {
+                    self.seed_notify.notified().await;
+                    continue;
+                };
+                if self.dhan.market.bars_seeded(req.sec_id, &req.exch, &req.tf) {
+                    if let Ok(mut g) = self.seed_inflight.lock() {
+                        g.remove(&req.key);
+                    }
+                    continue;
+                }
+                // Wait out rate-limit holds / user-first gate before spending the
+                // shared REST budget. Bounded so a stalled socket never wedges
+                // the queue: after the wait we still attempt once.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+                while self.dhan.rate_limited() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+                if std::time::Instant::now() >= deadline {
+                    // Give up this attempt but leave seeding possible next pass.
+                    if let Ok(mut g) = self.seed_inflight.lock() {
+                        g.remove(&req.key);
+                    }
+                    continue;
+                }
+                match self
+                    .dhan
+                    .fetch_candles(req.sec_id, &req.exch, &req.inst, &req.tf)
+                    .await
+                {
+                    Ok(c) if !c.is_empty() => {
+                        self.dhan
+                            .market
+                            .seed_bars(req.sec_id, &req.exch, &req.tf, c);
+                        if let Ok(mut g) = self.seed_inflight.lock() {
+                            g.remove(&req.key);
+                        }
+                    }
+                    Err(e) if e.is_rate_limit() => {
+                        // Rate-limited mid-fetch: put it back at the FRONT (urgent
+                        // seeds stay urgent) and pause briefly so the hold can
+                        // settle instead of spinning on a cold series forever.
+                        let mut retry = req;
+                        if let Ok(mut q) = self.seed_queue.lock() {
+                            const SEED_QUEUE_MAX: usize = 2_048;
+                            if q.len() < SEED_QUEUE_MAX {
+                                let at = if retry.urgent {
+                                    q.iter().position(|r| !r.urgent).unwrap_or(q.len())
+                                } else {
+                                    0
+                                };
+                                q.insert(at, retry);
+                            } else {
+                                drop(q);
+                                if let Ok(mut g) = self.seed_inflight.lock() {
+                                    g.remove(&retry.key);
+                                }
+                            }
+                        } else if let Ok(mut g) = self.seed_inflight.lock() {
+                            g.remove(&retry.key);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    _ => {
+                        // Non-rate-limit failure (unknown symbol, no data). Stop
+                        // hammering; a later scan pass may re-request it.
+                        if let Ok(mut g) = self.seed_inflight.lock() {
+                            g.remove(&req.key);
+                        }
+                    }
+                }
             }
         });
     }
 
-    /// Throttled background REST resync for a series that already exists but has
-    /// gone quiet. The tick store stays primary: this fires at most once per
-    /// [`RESYNC_SECS`] per series, only to heal a long feed gap, and the fetch is
-    /// deduplicated by `seed_inflight`.
-    fn request_candle_resync(&self, sec_id: i64, exch: &str, inst: &str, tf: &str) {
-        if sec_id <= 0 || self.dhan.rate_limited() {
-            return;
-        }
-        let key = format!("{}:{}:{}", exch.to_uppercase(), sec_id, tf);
-        let now = now_ms();
-        {
-            let Ok(mut g) = self.seed_resync.lock() else { return };
-            if let Some(last) = g.get(&key) {
-                if now - *last < RESYNC_SECS * 1000 {
-                    return;
-                }
-            }
-            g.insert(key, now);
-        }
-        self.request_candle_seed(sec_id, exch, inst, tf);
-    }
-
-    /// Tick-native candle series.
-    ///
-    /// The live websocket store is PRIMARY: every series is seeded from REST
-    /// once, then advanced by ticks. A series that has gone quiet (no tick within
-    /// [`LIVE_BAR_TTL`]) is still served as-is instead of triggering an inline or
-    /// every-pass REST re-seed; a throttled background resync heals long gaps.
-    /// REST is therefore only paid when a series does not exist at all, or once
-    /// per [`RESYNC_SECS`] to refresh a quiet one.
-    ///
-    /// The raw series is transformed into the operator-selected chart type
-    /// (Candlestick / Heikin Ashi / Line / Renko) ONLY while the "Filters on
-    /// display chart" master switch is ON, so every indicator filter and
-    /// entry/exit the caller derives runs on the chart the operator chose. With
-    /// the switch OFF (default) the raw series is used unchanged.
+    /// Tick-native candle series: seeded from REST once, then advanced by
+    /// websocket ticks. Cold series queue a background seed and return an error
+    /// so the caller skips this pass instead of blocking on REST.
     async fn live_candles(
         &self,
         sec_id: i64,
@@ -5949,41 +5694,18 @@ impl RealtimeState {
         inst: &str,
         tf: &str,
     ) -> Result<Vec<Candle>, dhan_hq::DhanError> {
-        let raw = if let Some(c) = self.dhan.market.live_bars_for(sec_id, exch, tf, LIVE_BAR_TTL) {
+        let raw = if let Some(c) = self.dhan.market.live_bars_for(sec_id, exch, tf) {
             c
-        } else if let Some(stale) = self
-            .dhan
-            .market
-            .live_bars_for(sec_id, exch, tf, Duration::from_secs(900))
-        {
-            // Quiet but valid series: keep serving the tick-built bars and let a
-            // throttled background resync heal a long feed gap. No inline REST,
-            // and no per-pass re-seed just because the TTL lapsed.
-            self.request_candle_resync(sec_id, exch, inst, tf);
-            stale
         } else if self.dhan.rate_limited() {
-            // Dhan's data gate is holding after a 429 and there is no series yet.
             return Err(dhan_hq::DhanError::Message(
                 "Dhan data gate is holding after a rate limit; no live series yet".into(),
             ));
         } else {
-            // Cold series: queue a BACKGROUND seed and let the caller synthesize
-            // premium from the live/REST LTP this pass. The seed is NOT awaited
-            // inline: blocking the shared scan path on a multi-second REST fetch
-            // per cold series serialized the whole scanner and triggered Dhan 429s.
             self.request_candle_seed(sec_id, exch, inst, tf);
             return Err(dhan_hq::DhanError::Message(
                 "candle series is warming from a background seed".into(),
             ));
         };
-        // Hot path: `live_candles` is called several times per strategy per
-        // scan (base series, underlying, per-strike premium, filter re-checks),
-        // so a full `Settings` clone here (a ~400-entry filter BTreeMap plus
-        // every Vec/String field) multiplied into tens of thousands of
-        // allocations per second and starved the tokio workers. The chart
-        // transform is a no-op unless `filter_on_display_chart` is ON, so read
-        // that single flag under the lock and only clone Settings when the
-        // transform will actually run.
         let transform = self
             .doc()
             .map(|d| d.settings.filter_on_display_chart)
@@ -6000,38 +5722,114 @@ impl RealtimeState {
     /// live market data the engine trades on.
     fn quote_fields(&self, sec_id: i64, exch: &str) -> (f64, f64, f64) {
         let key = crate::market::quote_key(sec_id, exch);
-        if let Ok(q) = self.dhan.market.quotes.lock() {
-            if let Some(v) = q.get(&key) {
-                let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
-                return (f("ltp"), f("oi"), f("volume"));
-            }
+        if !self.dhan.market.is_tick_sourced(&key) {
+            return (0.0, 0.0, 0.0);
         }
-        (self.ltp_of(sec_id, exch), 0.0, 0.0)
+        if let Some(v) = self.dhan.market.container_get(&key) {
+            let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+            return (f("ltp"), f("oi"), f("volume"));
+        }
+        (0.0, 0.0, 0.0)
     }
 
-    /// `(change, change_pct)` for a security from the shared live-quote cache, with
-    /// a fallback to `ltp - prev_ltp` when the feed only published prices. `(0, 0)`
-    /// when unquoted. Surfaced on the trade lists so the option premium's
-    /// plus/minus sign - the whole point of the "+green premium" pick - is visible
-    /// next to the trade.
+    /// `(change, change_pct)` for a security derived from the live container's
+    /// `ltp - close`. `(0, 0)` when the leg has no live quote/close yet; there is
+    /// no stored-map fallback.
     fn quote_change(&self, sec_id: i64, exch: &str) -> (f64, f64) {
+        self.live_change_opt(sec_id, exch).unwrap_or((0.0, 0.0))
+    }
+
+    /// Live `(change, change_pct)` for a security taken only from the live
+    /// container (never the stored quote map).
+    fn live_change_opt(&self, sec_id: i64, exch: &str) -> Option<(f64, f64)> {
+        if sec_id <= 0 || exch.is_empty() {
+            return None;
+        }
         let key = crate::market::quote_key(sec_id, exch);
-        if let Ok(q) = self.dhan.market.quotes.lock() {
-            if let Some(v) = q.get(&key) {
-                let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
-                // change is always `ltp - authoritative close`; derive it here
-                // from the record's ltp/close so a stale stored field can never
-                // disagree with the option chain.
-                let ltp = f("ltp");
-                let close = f("close");
-                if ltp > 0.0 && close > 0.0 {
-                    let chg = ltp - close;
-                    return (round2(chg), round2(chg / close * 100.0));
-                }
-                return (0.0, 0.0);
+        if !self.dhan.market.is_tick_sourced(&key) {
+            return None;
+        }
+        let v = self.dhan.market.container_get(&key)?;
+        let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let close = v.get("close").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if ltp > 0.0 && close > 0.0 {
+            let chg = ltp - close;
+            return Some((round2(chg), round2(chg / close * 100.0)));
+        }
+        None
+    }
+
+    fn live_quote_change(&self, sec_id: i64, exch: &str) -> (f64, f64) {
+        self.live_change_opt(sec_id, exch).unwrap_or((0.0, 0.0))
+    }
+
+    /// Fresh `sid -> ltp` map derived straight from the live container for the
+    /// requested legs. Never carries entries forward from a stored snapshot.
+    fn container_ltp_map(&self, legs: &[(i64, String)]) -> HashMap<i64, f64> {
+        let mut m = HashMap::new();
+        for (sid, exch) in legs {
+            if *sid <= 0 || exch.is_empty() {
+                continue;
+            }
+            let key = crate::market::quote_key(*sid, exch);
+            if !self.dhan.market.is_tick_sourced(&key) {
+                continue;
+            }
+            if let Some(px) = self
+                .dhan
+                .market
+                .container_get(&key)
+                .and_then(|v| v.get("ltp").and_then(|x| x.as_f64()))
+                .filter(|p| *p > 0.0)
+            {
+                m.insert(*sid, px);
             }
         }
-        (0.0, 0.0)
+        m
+    }
+
+    /// Keep the recent closed-trade legs streaming in Full mode so their live
+    /// change keeps updating after the position leaves the open book. Bounded to
+    /// the newest rows so a long session cannot flood the subscription registry.
+    fn hydrate_closed_legs(&self, rows: &[Value]) {
+        const RECENT: usize = 40;
+        let legs: Vec<(i64, String)> = rows
+            .iter()
+            .take(RECENT)
+            .filter_map(|c| {
+                let sid = c.get("securityId").and_then(|v| v.as_i64()).unwrap_or(0);
+                let exch = c.get("exchangeSegment").and_then(|v| v.as_str()).unwrap_or("");
+                if sid > 0 && !exch.is_empty() {
+                    Some((sid, exch.to_uppercase()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !legs.is_empty() {
+            self.dhan.watch_options_now(&legs);
+        }
+    }
+
+    /// Re-mark a closed ledger row with the live change derived from the shared
+    /// container. `entryChange` / `entryChangePct` are the trade's own entry-time
+    /// properties (never re-derived); `ltpChange` / `ltpChangePct` are live only
+    /// and become null when the leg has no live quote - no stored fallback.
+    fn mark_closed_live(&self, mut v: Value) -> Value {
+        match self.live_change_opt(
+            v.get("securityId").and_then(|x| x.as_i64()).unwrap_or(0),
+            v.get("exchangeSegment").and_then(|x| x.as_str()).unwrap_or(""),
+        ) {
+            Some((chg, pct)) => {
+                v["ltpChange"] = json!(chg);
+                v["ltpChangePct"] = json!(pct);
+            }
+            None => {
+                v["ltpChange"] = Value::Null;
+                v["ltpChangePct"] = Value::Null;
+            }
+        }
+        v
     }
 
     /// Whether this engine books Dhan broker charges against realized P&L.
@@ -6180,9 +5978,22 @@ impl RealtimeState {
                 continue;
             }
             let entry = jf(p, "fillPrice").max(jf(p, "entry"));
-            let is_buy = js(p, "side") == "BUY";
-            let ltp = self.mark_price(ji(p, "securityId"), &js(p, "exchangeSegment"), is_buy);
-            let mark = if ltp > 0.0 { ltp } else { entry };
+            let key = crate::market::quote_key(ji(p, "securityId"), &js(p, "exchangeSegment"));
+            let live = if self.dhan.market.is_tick_sourced(&key) {
+                self.dhan
+                    .market
+                    .container_get(&key)
+                    .and_then(|v| v.get("ltp").and_then(|x| x.as_f64()))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if live <= 0.0 {
+                // No live mark: worst case the whole premium is at risk.
+                total += entry * qty;
+                continue;
+            }
+            let mark = live;
             let sl = {
                 let overall = jf(p, "overallSl");
                 if overall > 0.0 { overall } else { jf(p, "sl") }
@@ -7233,6 +7044,12 @@ impl RealtimeState {
     fn spawn_scanners(self) {
         tokio::spawn(async move {
             loop {
+                // Weekend / closed market: never scan on the last stored
+                // session's data. Wait for the next live session.
+                if !crate::market::session_open_now() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
                 // Manual Strike Select owns the readout: pause the scanner
                 // universe exactly like the inline version did.
                 let manual = self
@@ -7455,8 +7272,10 @@ impl RealtimeState {
                         // entry scan reads those settings. Shares the heavy gate so
                         // it can never compute at the same time as a scan/rebuild on
                         // this 2-core box; skipped passes simply retry next tick.
-                        if let Some(_brain_permit) = try_heavy_gate_for_scan() {
-                            self.brain_tick().await;
+                        if crate::market::session_open_now() {
+                            if let Some(_brain_permit) = try_heavy_gate_for_scan() {
+                                self.brain_tick().await;
+                            }
                         }
                         // "Engine Scan" throttle. Three cases:
                         //   OFF            -> scan every loop (historical ~100ms).
@@ -7472,7 +7291,7 @@ impl RealtimeState {
                         } else {
                             now_ms().saturating_sub(last_scan) >= scan_ms
                         };
-                        if due {
+                        if due && crate::market::session_open_now() {
                             // Cap concurrent CPU-heavy scans process-wide so
                             // several armed engines can never occupy every async
                             // worker at once (which starves the feed reader and
@@ -7592,7 +7411,7 @@ impl RealtimeState {
                     .doc()
                     .map(|d| d.settings.nifty_trend_on && !d.settings.manual_strikes_enabled)
                     .unwrap_or(false);
-                if on {
+                if on && crate::market::session_open_now() {
                     tokio::select! {
                         _ = notify.notified() => {}
                         _ = tick.tick() => {}
@@ -7627,82 +7446,6 @@ impl RealtimeState {
                         "realizedPnl": round2(realized),
                         "paper": true,
                     });
-                }
-            }
-            // Mark open paper positions to the shared Dhan feed quote cache. This
-            // is websocket-fed (no REST), and refreshing it here - independent of
-            // the paper engine run/arm state - matches how the real tab keeps its
-            // LTP cache fresh, so the paper ledger P&L is live even while stopped.
-            let open: Vec<(i64, String)> = self
-                .doc()
-                .map(|d| {
-                    d.positions
-                        .iter()
-                        .map(|p| (ji(p, "securityId"), js(p, "exchangeSegment")))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !open.is_empty() {
-                // Keep the open option-leg LTP fresh with a bounded REST refresh
-                // that runs OFF this engine loop. The websocket feed does not
-                // reliably push ticks for every option strike, so the quote cache
-                // - and therefore the executed-trade PnL - would sit frozen and
-                // then jump when a stale row landed. This spawns the fetch (never
-                // awaited here) for just the open legs, gated by the single Dhan
-                // data slot so it cannot starve the scanner / index poll, and
-                // throttled so at most one refresh is in flight per interval.
-                let now_leg = now_ms();
-                if now_leg - self.leg_refresh_at.load(Ordering::Relaxed) >= 1500
-                    && self.dhan.is_connected().await
-                    && self.dhan.market.try_rest(Duration::from_millis(400))
-                {
-                    self.leg_refresh_at.store(now_leg, Ordering::Relaxed);
-                    let dhan = self.dhan.clone();
-                    let legs = open.clone();
-                    tokio::spawn(async move {
-                        // Require a live two-sided book: a depthless REST row
-                        // must never overwrite the cache's fresh touch (and must
-                        // drop any fossil carried-forward book), so the mark is
-                        // always priced off real executable depth.
-                        if let Some(real) = dhan.fetch_rest_quotes_ex(&legs, true).await {
-                            for (k, v) in real {
-                                dhan.market.set_quote(k, v);
-                            }
-                        }
-                        dhan.market.rest_finished();
-                    });
-                }
-                // Open-leg LTP/PnL is marked straight from the live websocket
-                // quote cache below. The old timed REST quote poll is gone: it
-                // ran on a fixed 1.2s cadence, was skipped whenever the operator
-                // touched the chart/option chain (`user_active`), and competed
-                // for Dhan's single data slot - the executed-trade LTP/PnL then
-                // froze and caught up in jumps.
-                let marks: Vec<(i64, f64)> = {
-                    match self.dhan.market.quotes.lock() {
-                        Ok(q) => open
-                            .iter()
-                            .filter_map(|(sid, exch)| {
-                                if *sid <= 0 {
-                                    return None;
-                                }
-                                let key = crate::market::quote_key(*sid, exch);
-                                q.get(&key)
-                                    .and_then(|v| v.get("ltp"))
-                                    .and_then(|x| x.as_f64())
-                                    .filter(|p| *p > 0.0)
-                                    .map(|p| (*sid, p))
-                            })
-                            .collect(),
-                        Err(_) => Vec::new(),
-                    }
-                };
-                if !marks.is_empty() {
-                    if let Ok(mut m) = self.ltp.lock() {
-                        for (sid, p) in marks {
-                            m.insert(sid, p);
-                        }
-                    }
                 }
             }
             return;
@@ -7819,9 +7562,7 @@ impl RealtimeState {
                 ids.len()
             ),
         );
-        for id in ids {
-            let ltp = self.position_ltp(&id);
-            if let Err(e) = self.close_position(&id, "next_day_square_off", ltp).await {
+        for id in ids {            if let Err(e) = self.close_position(&id, "next_day_square_off", 0.0).await {
                 self.log(
                     "warn",
                     &format!("next-day square-off failed for {id}: {e} (will retry next tick)"),
@@ -7917,9 +7658,7 @@ impl RealtimeState {
             "warn",
             &format!("F&O stock expiry auto square-off at {at} ({} position(s))", ids.len()),
         );
-        for id in ids {
-            let ltp = self.position_ltp(&id);
-            if let Err(e) = self.close_position(&id, "fno_expiry_square_off", ltp).await {
+        for id in ids {            if let Err(e) = self.close_position(&id, "fno_expiry_square_off", 0.0).await {
                 self.log("error", &format!("fno expiry square-off {id} failed: {e} (retrying next run)"));
             }
         }
@@ -8134,6 +7873,9 @@ impl RealtimeState {
                     continue;
                 }
                 let key = crate::market::quote_key(*id, seg);
+                if !self.dhan.market.is_tick_sourced(&key) {
+                    continue;
+                }
                 let cached = cache
                     .as_ref()
                     .and_then(|c| c.get(&key))
@@ -8178,7 +7920,6 @@ impl RealtimeState {
                 &format!("scanner quote empty for {} ids (feed cache)", univ.len()),
             );
         }
-        self.seed_ltp_from_rows(&rows);
         rows
     }
 
@@ -8313,7 +8054,6 @@ impl RealtimeState {
         for (sid, _t, last, pct) in &out {
             seed.push(json!({ "securityId": sid, "segment": "NSE_EQ", "last": last, "changePct": pct, "volume": 0.0 }));
         }
-        self.seed_ltp_from_rows(&seed);
         out
     }
 
@@ -8740,7 +8480,7 @@ impl RealtimeState {
         let mut legs: Vec<Value> = Vec::new();
         let mut push_legs = |sid: i64, side: &str, change_pct: f64, legs: &mut Vec<Value>| {
             let Some((name, seg, inst)) = crate::market::equity_meta(sid) else { return };
-            let spot = self.ltp_of(sid, &seg);
+            let spot = self.quote_fields(sid, &seg).0;
             for leg in self.pick_legs(&settings, sid, &name, &seg, &inst, spot, side) {
                 let (opt_ltp, opt_change) = self
                     .leg_quote(&leg)
@@ -8974,7 +8714,7 @@ impl RealtimeState {
         // decided). The assigned leg is shown regardless of the live auto side.
         for id in &indices {
             let Some((name, seg, inst)) = crate::market::symbol_meta(*id) else { continue };
-            let spot = self.ltp_of(*id, &seg);
+            let spot = self.quote_fields(*id, &seg).0;
             let chg = rows
                 .iter()
                 .find(|r| ji(r, "securityId") == *id)
@@ -9057,7 +8797,7 @@ impl RealtimeState {
                 continue;
             }
             let Some((name, seg, inst)) = crate::market::symbol_meta(c.security_id) else { continue };
-            let spot = self.ltp_of(c.security_id, &seg);
+            let spot = self.quote_fields(c.security_id, "MCX_COMM").0;
             let mut sides: Vec<&str> = Vec::new();
             sides.push("CE");
             sides.push("PE");
@@ -9118,7 +8858,7 @@ impl RealtimeState {
         let read = self
             .dhan
             .market
-            .live_bars_for(NIFTY_SEC, "IDX_I", read_tf, Duration::from_secs(60))
+            .live_bars_for(NIFTY_SEC, "IDX_I", read_tf)
             .map(|c| apply_engine_chart(c, s))
             .and_then(|c| sideways_read(&c));
         let (sideways, payload) = match read {
@@ -9330,34 +9070,16 @@ impl RealtimeState {
 
     /// Fresh single-series trend read for the pre-order gate.
     ///
-    /// This reads ONLY the tick-native live series (websocket-built). It never
-    /// issues an inline REST `fetch_candles`: that call used to sit directly in
-    /// the entry path and, while waiting on Dhan's shared data gate (~1.2s per
-    /// slot, plus a retry), could stall the whole serial scan for seconds - the
-    /// largest remaining entry latency in the indices / commodities books.
-    ///
-    /// The series is accepted while it is younger than [`STRICT_TREND_TTL`]. If
-    /// the instrument has not ticked for longer than that, the entry fails
-    /// closed (blocked) instead of fetching over REST; the background resync in
-    /// `live_candles` heals the series and the entry retries on a later pass.
+    /// Reads ONLY the tick-built live series. When the series is cold the caller
+    /// skips this pass (fail closed) and the next websocket tick retries it; a
+    /// REST fetch is never used to decide an entry.
     async fn strict_trend_read_one(&self, sid: i64, seg: &str, inst: &str, tf: &str, conf: &[String], s: &Settings) -> Result<i64, String> {
-        // Guaranteed fetch: prefer the fresh tick-native series, then any quiet
-        // but still-valid series, and finally a bounded inline REST fetch when
-        // the shared data gate is free. A missing/stale series must never turn a
-        // valid signal into a failed entry - the trend is always fetched under any
-        // condition. Only a genuine fetch failure after this chain fails closed.
-        let mut raw = self
-            .dhan
-            .market
-            .live_bars_for(sid, seg, tf, STRICT_TREND_TTL)
-            .or_else(|| self.dhan.market.live_bars_for(sid, seg, tf, Duration::from_secs(900)));
+        let raw = self.dhan.market.live_bars_for(sid, seg, tf);
         let too_short = raw.as_ref().map(|c| c.len() < 35).unwrap_or(true);
         if too_short {
-            if let Some(fetched) = self.rest_candles_bounded(sid, seg, inst, tf).await {
-                raw = Some(fetched);
-            }
+            self.request_candle_seed_urgent(sid, seg, inst, tf);
         }
-        let raw = raw.ok_or_else(|| format!("{tf} trend series unavailable after REST fetch"))?;
+        let raw = raw.ok_or_else(|| format!("{tf} trend series is waiting for a live tick"))?;
         let c = apply_engine_chart(raw, s);
         if c.len() < 35 {
             return Err(format!("only {} {tf} candles - not enough to confirm trend", c.len()));
@@ -9633,7 +9355,7 @@ impl RealtimeState {
         };
         let tsid = plan.get("securityId").and_then(|v| v.as_i64()).unwrap_or(0);
         let tseg = plan.get("exchangeSegment").and_then(|v| v.as_str()).unwrap_or("");
-        let spot = if tsid > 0 { self.ltp_of(tsid, tseg) } else { 0.0 };
+        let spot = self.quote_fields(tsid, tseg).0;
         // Confidence must not veto the entry: in strict mode the operator asked
         // Target Lab to choose the leg, and live plans routinely score below the
         // auto-cut floor. The minimum still gates auto-cut/exit, not entry side.
@@ -9929,11 +9651,11 @@ impl RealtimeState {
                     u.trim().eq_ignore_ascii_case(underlying.trim())
                         && option_exposure_dir(&js(p, "side"), &js(p, "trading_symbol")) as i64 == old_side
                 })
-                .map(|p| (js(p, "id"), jf(p, "ltp")))
+                .map(|p| (js(p, "id"), 0.0f64))
                 .collect()
         };
-        for (id, ltp) in ids {
-            if let Err(e) = self.close_position(&id, "TREND_EXIT", ltp).await {
+        for (id, _stored) in ids {
+            if let Err(e) = self.close_position(&id, "TREND_EXIT", 0.0).await {
                 self.log("error", &format!("trend-flip exit {id} failed: {e}"));
             }
         }
@@ -10256,7 +9978,7 @@ impl RealtimeState {
                     if !is_underlying {
                         continue;
                     }
-                    let spot = self.ltp_of(t.security_id, &t.exchange_segment);
+                    let spot = self.quote_fields(t.security_id, &t.exchange_segment).0;
                     if spot <= 0.0 {
                         continue;
                     }
@@ -10329,13 +10051,35 @@ impl RealtimeState {
                 unders.push(st);
             }
         };
-        for t in self.scanner_targets(&s) {
-            consider(t, &mut unders);
-        }
+        // Enabled saved strategies are checked first so they win the cap even
+        // when the scanner universe already contains the same underlying. Any
+        // underlying backing an armed/selected/AI-picked strategy is promoted to
+        // urgent so premium warming follows what the engine will actually trade.
+        let (selected, ai_picks): (std::collections::BTreeMap<String, bool>, Vec<String>) = {
+            let agg = self.closed_store.agg();
+            match self.doc() {
+                Some(d) => (d.selected.clone(), ai_pick_ids(&d, &agg)),
+                None => (std::collections::BTreeMap::new(), Vec::new()),
+            }
+        };
         for st in saved {
             if st.enabled {
+                let is_promo = armed_ids.contains(&st.security_id)
+                    || selected.get(&st.id).copied().unwrap_or(false)
+                    || ai_picks.iter().any(|p| p == &st.id);
+                if is_promo {
+                    if let Some(u) = underlying_strategy(&st) {
+                        armed_ids.push(u.security_id);
+                    }
+                    if st.security_id > 0 {
+                        armed_ids.push(st.security_id);
+                    }
+                }
                 consider(st, &mut unders);
             }
+        }
+        for t in self.scanner_targets(&s) {
+            consider(t, &mut unders);
         }
         if unders.is_empty() {
             self.warm_busy.store(false, Ordering::Release);
@@ -10352,7 +10096,8 @@ impl RealtimeState {
             if warm.len() >= WARM_MAX {
                 break;
             }
-            let spot = self.ltp_of(u.security_id, &u.exchange_segment);
+            let is_armed = armed_ids.contains(&u.security_id);
+            let spot = self.quote_fields(u.security_id, &u.exchange_segment).0;
             if spot <= 0.0 {
                 continue;
             }
@@ -10360,21 +10105,16 @@ impl RealtimeState {
             // meaningful fraction of spot, so fast movers keep their neighbours
             // warm too.
             let local_w = {
-                let key = format!(
-                    "{}:{}:{}:{}",
-                    u.security_id,
-                    u.exchange_segment.to_uppercase(),
-                    u.instrument.to_uppercase(),
-                    u.timeframe
-                );
-                let atr = self.cached_atr(&key, 120_000).unwrap_or(0.0);
+                let atr = self
+                    .live_atr(u.security_id, &u.exchange_segment, &u.timeframe)
+                    .unwrap_or(0.0);
                 if atr > 0.0 && atr / spot > 0.004 {
                     (base_w + 1).min(6)
                 } else {
                     base_w
                 }
             };
-            self.warm_underlying(&u, spot, &s, local_w, WARM_MAX, &mut warm, &mut seen);
+            self.warm_underlying(&u, spot, &s, local_w, WARM_MAX, &mut warm, &mut seen, is_armed);
         }
         if !warm.is_empty() {
             self.dhan.watch_options_now(&warm);
@@ -10383,8 +10123,9 @@ impl RealtimeState {
     }
 
     /// Resolve and collect the ATM +/- `half` strikes (both CE and PE) of one
-    /// underlying, seeding the centre strikes' premium series and honouring the
-    /// global `cap`.
+    /// underlying, seeding the premium series for the whole window and honouring
+    /// the global `cap`. `urgent` underlyings (armed/selected) get urgent seed
+    /// priority so their premiums warm before scanner-only ones.
     fn warm_underlying(
         &self,
         u: &Strategy,
@@ -10394,6 +10135,7 @@ impl RealtimeState {
         cap: usize,
         out: &mut Vec<(i64, String)>,
         seen: &mut std::collections::HashSet<i64>,
+        urgent: bool,
     ) {
         if option_strike_type(&u.trading_symbol).is_some() {
             return;
@@ -10448,17 +10190,18 @@ impl RealtimeState {
                 }
                 if let Some(c) = self.contract_for_strike(u, &expiry, all[i], ot, &prefix, exch) {
                     if c.security_id > 0 && seen.insert(c.security_id) {
-                        // Seed the centre strikes' premium series ahead of the
-                        // signal so the entry scan never hits the cold-seed REST
-                        // path for the contract it is most likely to trade.
-                        if i == atm {
-                            self.request_candle_seed(
-                                c.security_id,
-                                &c.exchange_segment,
-                                &c.instrument,
-                                &c.timeframe,
-                            );
-                        }
+                        // Proactively seed the WHOLE ATM +/- window's premium
+                        // series (both CE and PE) ahead of any signal, centre
+                        // strikes first. This is the hottest candle-warming
+                        // path, so it gets urgent priority and the full window
+                        // is warmed rather than only the centre strike.
+                        self.request_candle_seed_prio(
+                            c.security_id,
+                            &c.exchange_segment,
+                            &c.instrument,
+                            &c.timeframe,
+                            urgent || i == atm,
+                        );
                         out.push((c.security_id, c.exchange_segment.clone()));
                     }
                 }
@@ -10533,7 +10276,7 @@ impl RealtimeState {
             let raw = self
                 .dhan
                 .market
-                .live_bars_for(NIFTY_SEC, "IDX_I", tf, Duration::from_secs(900))?;
+                .live_bars_for(NIFTY_SEC, "IDX_I", tf)?;
             apply_engine_chart(raw, s)
         };
         if c.len() < 35 {
@@ -11184,11 +10927,14 @@ impl RealtimeState {
     }
 
     /// Live `(ltp, change, prev_ltp)` for a resolved contract, or `None` when the
-    /// feed has no usable quote for it yet.
+    /// feed has no tick-sourced quote for it yet. A REST-seeded quote is not a
+    /// live tick, so it is ignored and the caller waits for the next tick.
     fn leg_quote(&self, c: &Strategy) -> Option<(f64, f64, f64)> {
-        let q = self.dhan.market.quotes.lock().ok()?;
         let key = crate::market::quote_key(c.security_id, &c.exchange_segment);
-        let v = q.get(&key)?;
+        if !self.dhan.market.is_tick_sourced(&key) {
+            return None;
+        }
+        let v = self.dhan.market.container_get(&key)?;
         let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
         if ltp <= 0.0 {
             return None;
@@ -11448,7 +11194,7 @@ impl RealtimeState {
                     if l > 0.0 {
                         l
                     } else {
-                        self.ltp_of(sid, &seg)
+                        0.0
                     }
                 };
                 desired.push((sid, side.to_string(), spot, name, seg, inst));
@@ -13226,13 +12972,7 @@ impl RealtimeState {
                 // the execution leg regardless of which chart the entry rule ran on;
                 // trading the raw spot would book F&O-sized quantity at full notional
                 // and trip the margin gate.
-                let spot = self
-                    .resolve_spot_ltp(
-                        strat.security_id,
-                        &strat.exchange_segment,
-                        &strat.timeframe,
-                    )
-                    .await;
+                let spot = self.quote_fields(strat.security_id, &strat.exchange_segment).0;
                 // Resolve the execution contracts from the operator's strike
                 // preferences (ATM / ITM / OTM / strike mode + Number of Strikes).
                 let side = self.desired_option_side(&settings, &strat);
@@ -13286,11 +13026,11 @@ impl RealtimeState {
                     continue;
                 }
                 // Paper execution is fully REST-free, so make sure the leg it will
-                // trade is streaming on the live websocket before the fill is booked.
+                // trade streams its bid/ask on the live websocket (Full depth
+                // packet) before the fill is booked.
                 if self.paper {
                     self.dhan
-                        .subscribe_options(&[(leg.security_id, leg.exchange_segment.clone())])
-                        .await;
+                        .watch_options_now(&[(leg.security_id, leg.exchange_segment.clone())]);
                 }
                 // "Skip when margin unavailable": decide BEFORE the signal is queued.
                 // The margin gate is pure in-memory arithmetic (microseconds), so when
@@ -13299,15 +13039,24 @@ impl RealtimeState {
                 // minutes later at a worse price once margin frees. This gate
                 // is controlled ONLY by the explicit "Skip if no margin" toggle.
                 if settings.skip_on_margin_block {
-                    // Size the margin pre-check on the SAME price the fill will
-                    // pay (paper = live best ask for a BUY / best bid for a SELL,
-                    // live = LTP) so the early gate and the booked entry agree.
+                    // Size the margin pre-check on the same live exit-side touch
+                    // the fill books at, so the early gate and the booked entry
+                    // agree. Websocket quote cache only; missing book skips the
+                    // pre-check (the fill itself refuses a missing book).
                     let leg_is_buy = !leg.side.eq_ignore_ascii_case("SELL");
-                    let leg_ltp = if self.paper {
-                        self.paper_entry_px(leg.security_id, &leg.exchange_segment, leg_is_buy)
-                            .unwrap_or_else(|| self.ltp_of(leg.security_id, &leg.exchange_segment))
-                    } else {
-                        self.ltp_of(leg.security_id, &leg.exchange_segment)
+                    self.dhan
+                        .watch_options_now(&[(leg.security_id, leg.exchange_segment.clone())]);
+                    let leg_ltp = {
+                        let key = crate::market::quote_key(leg.security_id, &leg.exchange_segment);
+                        if !self.dhan.market.is_tick_sourced(&key) {
+                            0.0
+                        } else {
+                            self.dhan.market.container_get(&key).and_then(|v| {
+                                let px = v.get(if leg_is_buy { "ask" } else { "bid" }).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                let qty = v.get(if leg_is_buy { "ask_qty" } else { "bid_qty" }).and_then(|x| x.as_i64()).unwrap_or(0);
+                                if px > 0.0 && qty > 0 { Some(px) } else { None }
+                            }).unwrap_or(0.0)
+                        }
                     };
                     if leg_ltp > 0.0 {
                         if let Some(reason) = self.early_margin_skip_reason(leg, leg_ltp) {
@@ -13748,126 +13497,9 @@ impl RealtimeState {
     /// An open position whose last live LTP is older than this is treated as a
     /// dead/stale exit feed: the engine can no longer trust its own SL/target
     /// numbers, so it alerts instead of cutting silently on an unknown price.
-    /// Sized to cover two shared data-gate cycles (~4.4s) so a REST-refreshed
-    /// leg does not flap stale between refreshes, while a genuinely frozen
-    /// premium is still caught within seconds instead of after 15s.
+    /// Only the leg's own WebSocket ticks advance this - there is no REST mark
+    /// refresh on the running-trade path.
     const EXIT_FEED_STALE_MS: i64 = 6_000;
-
-    /// Batch-refresh the mark for every open position leg from REST, throttled
-    /// and coalesced. The websocket is primary, but Dhan does not reliably
-    /// deliver a dynamically-subscribed option leg (a mid-session option sub
-    /// can land silently and the leg's premium then never ticks). When that
-    /// happens the position's LTP/PnL freezes on the WS cache while REST still
-    /// quotes it live, so the displayed PnL stalls and the SL/TP is evaluated
-    /// against a stale price. This pulls one fresh LTP per open leg (batched per
-    /// segment, throttled to once per second) and writes it into the same cache
-    /// `ltp_of` / `mark_price` read - so executed-trade LTP, PnL and every
-    /// exit trigger advance together even if the WS tick for that leg never
-    /// lands. It also re-registers each open contract in the live subscription
-    /// set, so a leg whose WS sub does work keeps updating tick-native between
-    /// these refreshes.
-    async fn refresh_open_leg_marks(&self) {
-        if !self.dhan.is_connected().await {
-            return;
-        }
-        let now = now_ms();
-        // A second's throttle keeps a large book from hammering the shared Dhan
-        // data budget (the same gate the scanner, entry and chart share).
-        if now.saturating_sub(self.last_held_refresh.load(Ordering::Relaxed)) < 1_000 {
-            return;
-        }
-        let legs: Vec<(i64, String)> = {
-            let Some(d) = self.doc() else { return };
-            d.positions
-                .iter()
-                .filter(|p| !js(p, "status").eq_ignore_ascii_case("closing"))
-                .filter_map(|p| {
-                    let sid = ji(p, "securityId");
-                    let exch = js(p, "exchangeSegment");
-                    if sid > 0 && !exch.is_empty() {
-                        Some((sid, exch))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        if legs.is_empty() {
-            return;
-        }
-        // Make sure each held contract is actually subscribed to the live feed
-        // (deduped; free once it is), so a leg whose WS sub does land keeps
-        // ticking between REST refreshes.
-        self.dhan.watch_options_now(&legs);
-        // Record these as the highest-priority replay set so a ride-through feed
-        // reconnect always re-subscribes the open trade's own contract instead
-        // of FIFO-dropping it out of the bounded initial set.
-        self.dhan.set_held_legs(&legs);
-        // Respect the shared data gate: if Dhan is rate-limited/holding, skip
-        // the REST pull entirely (the WS cache is then used as-is) instead of
-        // re-arming the penalty.
-        if self.dhan.rate_limited() {
-            return;
-        }
-        // Never await the REST pull inline on the guardian path: the guardian
-        // evaluates SL/TP for every open position right after this call, so a
-        // slow quote answer (bounded await up to 2.5s) delayed every stop check
-        // and the trade could gap well past its stop before the exit ran. The
-        // fetch now runs OFF the guardian in its own task and only warms the
-        // quote cache; the next guardian pass reads the fresher mark. The 1s
-        // throttle + shared `try_rest` slot keep it at most one pull in flight.
-        if !self.dhan.market.try_rest(Duration::from_millis(400)) {
-            return;
-        }
-        self.last_held_refresh.store(now, Ordering::Relaxed);
-        let dhan = self.dhan.clone();
-        tokio::spawn(async move {
-            let fetched = tokio::time::timeout(
-                Duration::from_millis(2_500),
-                dhan.fetch_rest_quotes_ex(&legs, true),
-            )
-            .await;
-            let Some(real) = fetched.ok().flatten() else {
-                dhan.market.rest_finished();
-                return;
-            };
-            for (key, v) in real {
-                let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                if ltp <= 0.0 {
-                    continue;
-                }
-                // Execution prices off the live two-sided book, so the refresh
-                // only accepts rows that actually carry a valid bid/ask; a
-                // depthless row must not overwrite (and thereby erase) the
-                // cache's fresh touch for an open leg.
-                if v.get("bid").and_then(|b| b.as_f64()).unwrap_or(0.0) <= 0.0
-                    || v.get("ask").and_then(|a| a.as_f64()).unwrap_or(0.0) <= 0.0
-                {
-                    continue;
-                }
-                // Preserve the previously-known close/change if REST dropped
-                // them, so a mark refresh never blanks the premium change sign.
-                let mut v = v;
-                if v.get("close").and_then(|c| c.as_f64()).unwrap_or(0.0) <= 0.0 {
-                    let existing_close = dhan
-                        .market
-                        .quotes
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.get(&key).and_then(|e| e.get("close")).and_then(|c| c.as_f64()))
-                        .unwrap_or(0.0);
-                    if existing_close > 0.0 {
-                        let change = ltp - existing_close;
-                        v["close"] = json!((existing_close * 100.0).round() / 100.0);
-                        v["change"] = json!((change * 100.0).round() / 100.0);
-                        v["change_pct"] = json!((change / existing_close * 10000.0).round() / 100.0);
-                    }
-                }
-                dhan.market.set_quote(key, v);
-            }
-            dhan.market.rest_finished();
-        });
-    }
 
     async fn manage_positions(&self) {
         let ids: Vec<String> = {
@@ -13878,14 +13510,68 @@ impl RealtimeState {
                 .map(|p| js(p, "id"))
                 .collect()
         };
-        // Refresh the mark for every open leg from REST, throttled. Dhan's
-        // websocket does not reliably stream a dynamically-subscribed option
-        // leg, so an open position's premium can freeze on the WS cache while
-        // REST keeps quoting it live. Without this, the executed-trade LTP/PnL
-        // stalls and the SL/TP is evaluated against a stale price. We also keep
-        // each open contract in the live subscription set so a leg whose WS sub
-        // did land keeps updating tick-native between REST refreshes.
-        self.refresh_open_leg_marks().await;
+        // Subscribe every open leg to its own live WebSocket stream and record
+        // them as the held replay set, so a ride-through feed reconnect always
+        // re-subscribes the open trade's own contract. Marks come solely from
+        // these per-leg ticks - there is no REST refresh on this path.
+        {
+            let legs: Vec<(i64, String)> = self
+                .doc()
+                .map(|d| {
+                    d.positions
+                        .iter()
+                        .filter(|p| !js(p, "status").eq_ignore_ascii_case("closing"))
+                        .filter_map(|p| {
+                            let sid = ji(p, "securityId");
+                            let exch = js(p, "exchangeSegment");
+                            if sid > 0 && !exch.is_empty() {
+                                Some((sid, exch))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !legs.is_empty() {
+                self.dhan.watch_options_now(&legs);
+                self.dhan.set_held_legs(&legs);
+                // Silent-subscription recovery, WebSocket-only: a held leg
+                // whose own ticks stopped (stale LTP past the exit-feed
+                // threshold) is re-subscribed over the live socket, throttled
+                // so a frozen leg cannot flood Dhan's subscribe pacing. No REST
+                // probe is issued on this path.
+                let now_r = now_ms();
+                if now_r.saturating_sub(self.last_silent_resub.load(Ordering::Relaxed)) >= 3_000 {
+                    let stale_legs: Vec<(i64, String)> = legs
+                        .iter()
+                        .filter(|(sid, exch)| {
+                            let key = crate::market::quote_key(*sid, exch);
+                            self.dhan
+                                .market
+                                .quote_age_ms(&key)
+                                .map(|a| a > Self::EXIT_FEED_STALE_MS)
+                                .unwrap_or(true)
+                        })
+                        .cloned()
+                        .collect();
+                    if !stale_legs.is_empty()
+                        && self.dhan.resubscribe_feed_now(&stale_legs)
+                    {
+                        self.last_silent_resub.store(now_r, Ordering::Relaxed);
+                        self.log_throttled(
+                            "silent-resub",
+                            15_000,
+                            "warn",
+                            &format!(
+                                "exit feed silent for {} leg(s) - re-subscribed on the live websocket",
+                                stale_legs.len()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         for id in ids {
             let (
                 side,
@@ -13901,22 +13587,20 @@ impl RealtimeState {
                 trail_switch_on,
                 ai_trail_on,
                 point_trail_on,
-                mut net_peak,
-                net_tp_target,
                 qty,
                 instrument,
                 trading_symbol,
                 security_id,
                 security_exch,
-                mut target_plan,
+                _,
                 target_auto_on,
-                target_min_confidence,
                 net_tp_on,
                 net_tp_min,
+                net_tp_giveback_pct,
                 net_tp_charges_on,
+                net_tp_charges_mult,
                 net_tp_from_sl,
-                slip_bps,
-                net_deduct_charges,
+                rr_value,
                 breakeven_done,
                 breakeven_sl_live,
                 partial_done,
@@ -13943,13 +13627,23 @@ impl RealtimeState {
                 let pos_sec = ji(p, "securityId");
                 let pos_exch = js(p, "exchangeSegment");
                 if pos_sec > 0 && !pos_exch.is_empty() {
-                    self.dhan.watch_options_now(&[(pos_sec, pos_exch)]);
+                    self.dhan.watch_options_now(&[(pos_sec, pos_exch.clone())]);
                 }
                 // One canonical mark for both the exit trigger and the
-                // displayed row: paper uses the fresh exit-side touch, live the
-                // traded LTP. `None` (stale/missing book) becomes 0 here and the
-                // feed-health guard below holds the exit.
-                let pos_mark = self.position_mark(p).map(|(m, _)| m).unwrap_or(0.0);
+                // displayed row: the websocket-published LTP (screen price), so
+                // SL anchors and triggers on the same price the trade shows.
+                let pos_mark = if pos_sec > 0 && !pos_exch.is_empty() {
+                    let key = crate::market::quote_key(pos_sec, &pos_exch);
+                    if !self.dhan.market.is_tick_sourced(&key) {
+                        0.0
+                    } else {
+                        self.dhan.market.container_get(&key).and_then(|v| {
+                            v.get("ltp").and_then(|x| x.as_f64())
+                        }).unwrap_or(0.0)
+                    }
+                } else {
+                    0.0
+                };
                 (
                     js(p, "side"),
                     jf(p, "fillPrice").max(jf(p, "entry")),
@@ -13964,8 +13658,6 @@ impl RealtimeState {
                     d.settings.manual_trail_sl,
                     d.settings.ai_trail_tp,
                     d.settings.manual_point_trail_sl,
-                    jf(p, "netPeak"),
-                    jf(p, "netTpTarget"),
                     jf(p, "filledQty").max(jf(p, "qty")),
                     js(p, "instrument"),
                     js(p, "tradingSymbol"),
@@ -13973,16 +13665,13 @@ impl RealtimeState {
                     js(p, "exchangeSegment"),
                     p.get("targetPlan").cloned().unwrap_or(Value::Null),
                     d.settings.target_auto_on,
-                    d.settings.target_min_confidence,
                     d.settings.net_tp_on,
                     d.settings.net_tp_min,
+                    d.settings.net_tp_giveback_pct,
                     d.settings.net_tp_charges_on,
+                    d.settings.net_tp_charges_mult,
                     d.settings.net_tp_from_sl,
-                    d.settings.paper_slippage_bps,
-                    // Broker-charges toggle is authoritative on every engine,
-                    // paper AND live: OFF settles the Net TP decision gross with
-                    // no hidden deduction, ON deducts the round-trip charges.
-                    d.settings.broker_charges,
+                    d.settings.rr_value,
                     jb(p, "breakevenDone"),
                     jf(p, "breakevenSl"),
                     jb(p, "partialDone"),
@@ -14016,30 +13705,18 @@ impl RealtimeState {
             };
             // --- Exit feed-health guard -----------------------------------
             // Every SL/target/trail below is evaluated on fresh live data, never
-            // the broker's marked PnL and never a frozen quote. Paper needs a
-            // fresh two-sided book (the exit-side touch drives the mark and the
-            // triggers); live needs a fresh traded LTP. If the needed price is
-            // missing (0) or older than EXIT_FEED_STALE_MS the engine must NOT
-            // trigger on it - the exact "book PnL != broker PnL" loss. Flag the
-            // position for the UI and alert once per transition so the operator
-            // sees the degraded feed instead of a silent no-op. A live trade's
-            // real protection is a broker-side stop, so warn when it has none.
+            // the broker's marked PnL and never a frozen quote. Both paper and
+            // live need a fresh traded LTP from the websocket. If the needed
+            // price is missing (0) or older than EXIT_FEED_STALE_MS the engine
+            // must NOT trigger on it - the exact "book PnL != broker PnL" loss.
+            // Flag the position for the UI and alert once per transition so the
+            // operator sees the degraded feed instead of a silent no-op. A live
+            // trade's real protection is a broker-side stop, so warn when it has
+            // none.
             let feed_key = crate::market::quote_key(security_id, &security_exch);
             let age_ms = self.dhan.market.quote_age_ms(&feed_key);
-            let book_key = feed_key.clone();
-            let book_age = if self.paper {
-                self.dhan.market.book_age_ms(&book_key)
-            } else {
-                None
-            };
-            let ltp_stale = ltp <= 0.0
+            let feed_stale = ltp <= 0.0
                 || age_ms.map(|a| a > Self::EXIT_FEED_STALE_MS).unwrap_or(true);
-            let book_stale = self.paper
-                && (book_age
-                    .map(|a| a > Self::EXIT_FEED_STALE_MS)
-                    .unwrap_or(true)
-                    || ltp <= 0.0);
-            let feed_stale = ltp_stale || book_stale;
             let (was_stale, has_broker_sl) = self
                 .doc()
                 .and_then(|d| {
@@ -14065,11 +13742,6 @@ impl RealtimeState {
                     let detail = if ltp <= 0.0 {
                         format!(
                             "exit feed DOWN for {id} ({security_exch} {security_id}): no live price - app-side SL/target held"
-                        )
-                    } else if self.paper && book_stale {
-                        format!(
-                            "exit feed STALE for {id} ({security_exch} {security_id}): bid/ask book is {}ms old - app-side SL/target held (no trigger on a stale book)",
-                            book_age.unwrap_or(0)
                         )
                     } else {
                         format!(
@@ -14105,65 +13777,14 @@ impl RealtimeState {
                 continue;
             }
             // --- Stale-feed exit guard -----------------------------------
-            // A position's own quote can freeze (a liquid leg mid-gap, or an
-            // illiquid leg with no fresh trade) even while the global feed is
-            // "live". Evaluating SL/TP against that frozen price is exactly how
-            // a stale/spike tick books a real loss at a price the broker has
-            // already moved away from. When stale, pull ONE fresh REST LTP
-            // (throttled to at most once a second) and evaluate the exit on
-            // THAT confirmed price; if no fresh price can be confirmed, skip
-            // this tick rather than cut on the stale one. A genuinely quiet
-            // (illiquid) leg still returns its last traded price over REST, so
-            // its exit keeps working - only a dead/absent feed is skipped.
+            // When the leg's own quote is frozen/stale (no fresh WebSocket tick
+            // within EXIT_FEED_STALE_MS) the engine never acts on that stale
+            // price: the feed-health guard above already flagged the position
+            // and held app-side SL/target, and `manage_positions` re-subscribes
+            // the silent leg over the live socket. There is no REST price probe
+            // here - the leg must stream its own tick to be traded.
             if feed_stale {
-                let now_p = now_ms();
-                let last_p = self.last_stale_probe.load(Ordering::Relaxed);
-                if now_p.saturating_sub(last_p) < 1_000 || self.dhan.rate_limited() {
-                    // Recent probe or feed rate-limited: never act on stale.
-                    continue;
-                }
-                self.last_stale_probe.store(now_p, Ordering::Relaxed);
-                if self.paper {
-                    // A paper exit is priced off the live two-sided book, so the
-                    // stale probe must refresh depth (REST quote snapshot), not
-                    // just the traded LTP. If no fresh book comes back, skip this
-                    // tick - never trigger on frozen/one-sided depth.
-                    let probe = vec![(security_id, security_exch.clone())];
-                    let fresh = match tokio::time::timeout(
-                        Duration::from_millis(1_500),
-                        self.dhan.fetch_rest_quotes_ex(&probe, true),
-                    )
-                    .await
-                    {
-                        Ok(Some(m)) => Some(m),
-                        _ => None,
-                    };
-                    let mut got = 0.0;
-                    if let Some(m) = fresh {
-                        for (k, v) in m {
-                            let b = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                            let a = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                            if b > 0.0 && a > 0.0 && a >= b {
-                                if k == crate::market::quote_key(security_id, &security_exch) {
-                                    got = if side == "BUY" { b } else { a };
-                                }
-                                self.dhan.market.set_quote(k, v);
-                            }
-                        }
-                    }
-                    if got > 0.0 {
-                        ltp = got;
-                    } else {
-                        continue;
-                    }
-                } else {
-                    let fresh = self.fetch_ltp(security_id, &security_exch).await;
-                    if fresh > 0.0 {
-                        ltp = fresh;
-                    } else {
-                        continue;
-                    }
-                }
+                continue;
             }
             // Reflect the fresh LTP on the ledger.
             if let Some(mut d) = self.doc() {
@@ -14171,84 +13792,21 @@ impl RealtimeState {
                     p["ltp"] = json!(ltp);
                 }
             }
-            // A plan can be missing because the cache was still warming at entry
-            // or because auto-cut was enabled after the trade opened. Attach the
-            // first matching fresh plan now and keep it frozen from then on; this
-            // is also what makes enabling auto-cut cover the EXISTING open book.
-            if target_plan.is_null() && target_auto_on && side.eq_ignore_ascii_case("BUY") {
-                let exposure = option_exposure_dir(&side, &trading_symbol);
-                let underlying = underlying_of(&trading_symbol, "");
-                if exposure != 0 {
-                    if let Some(plan) = crate::target::plan_for_underlying(&underlying) {
-                        let dir = plan.get("direction").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let conf = plan.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let tsid = plan.get("securityId").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let tseg = plan.get("exchangeSegment").and_then(|v| v.as_str()).unwrap_or("");
-                        let spot = if tsid > 0 { self.ltp_of(tsid, tseg) } else { 0.0 };
-                        let econ = target_econ(
-                            &plan,
-                            &side,
-                            &trading_symbol,
-                            &instrument,
-                            entry,
-                            qty,
-                            spot,
-                            self.paper,
-                            slip_bps,
-                        );
-                        if dir.abs() == 1
-                            && dir as i32 == exposure
-                            && conf >= target_min_confidence
-                            && target_plan_gap_ok(&plan, exposure, spot)
-                            && econ.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
-                        {
-                            if let Some(mut d) = self.doc() {
-                                if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
-                                    p["targetPlan"] = plan.clone();
-                                    p["targetEcon"] = econ;
-                                }
-                            }
-                            target_plan = plan;
-                        }
-                    }
-                }
-            }
+            // Target Lab plan is NEVER frozen on the position: auto-cut reads
+            // the fresh plan cache on every pass and holds when it is cold.
             let is_buy = side == "BUY";
-            // The overall SL captured at entry is the immutable hard floor.
-            // The breakeven ratchets (brain MoveStop / Net TP) must NEVER
-            // overwrite `overallSl` on the ledger: they move only the EFFECTIVE
-            // stop (`sl` + `breakevenSl`) so the original entry-time floor stays
-            // auditable and the ratchet logic can never re-arm off its own
-            // write (previously the ratchet overwrote `overallSl` with entry,
-            // which made the "immutable floor" equal to entry forever).
-            let mut overall_sl = if overall_sl > 0.0 { overall_sl } else { pos_sl };
-            // Live SL switches are authoritative: when every SL switch is OFF the
-            // stop is strictly disabled on running trades too, so an entry-time
-            // frozen level can never keep firing after the operator unticks SL.
-            if !(manual_sl_live || ai_sl_live || sl_auto_live) {
-                overall_sl = 0.0;
-            }
-            // Effective stop floor: the immutable overall SL ratcheted up to the
-            // breakeven level when one has been locked. Stored separately from
-            // `overallSl` so the original floor is never lost.
+            // Overall SL is removed from the backend: `sl`/`overallSl` stored on a
+            // position are kept for display only and never trigger an exit. Only
+            // the breakeven floor (AI/exit-suite MoveStop) can stop a trade here.
+            let _ = overall_sl;
+            let _ = pos_sl;
             let mut breakeven_sl = breakeven_sl_live;
-            if !(manual_sl_live || ai_sl_live || sl_auto_live) {
+            if !(ai_sl_live || sl_auto_live) {
                 breakeven_sl = 0.0;
             }
-            // The stop the exit checks actually enforce: the tighter of the
-            // immutable overall SL and any locked breakeven level. Never widens
-            // the original floor.
-            let mut effective_floor = if breakeven_sl > 0.0 {
-                if overall_sl <= 0.0 {
-                    breakeven_sl
-                } else if is_buy {
-                    overall_sl.max(breakeven_sl)
-                } else {
-                    overall_sl.min(breakeven_sl)
-                }
-            } else {
-                overall_sl
-            };
+            // The stop the exit checks actually enforce: only the locked breakeven
+            // level (when any).
+            let mut effective_floor = breakeven_sl;
 
             // --- Brain exit suite (Auto Trading only) ------------------------
             // Runs before the ordinary SL / trail / target checks so a hard exit
@@ -14395,18 +13953,7 @@ impl RealtimeState {
             // trade actually reached, not the last surviving sample.
             if security_id > 0 && !security_exch.is_empty() {
                 let qkey = crate::market::quote_key(security_id, &security_exch);
-                let hi_px = if self.paper {
-                    // Paper tracks the exit-side touch: a long's peak is its
-                    // best-BID high, a short's peak is its best-ASK low.
-                    if is_buy {
-                        self.dhan.market.high_of(&format!("{qkey}|bid"))
-                    } else {
-                        let lo = self.dhan.market.low_of(&format!("{qkey}|ask"));
-                        if lo > 0.0 { lo } else { 0.0 }
-                    }
-                } else {
-                    self.dhan.market.high_of(&qkey)
-                };
+                let hi_px = self.dhan.market.high_of(&qkey);
                 if hi_px > 0.0 {
                     let per_unit_hi = if is_buy { hi_px - entry } else { entry - hi_px };
                     if per_unit_hi > peak_profit {
@@ -14419,73 +13966,77 @@ impl RealtimeState {
             } else {
                 entry - peak_profit.max(0.0)
             };
-            // Every exit rule below (SL / Trail SL / Net TP variants / fixed TP)
-            // evaluates against the trade's DISPLAYED running P&L: the GROSS
-            // rupee P&L (pre-charges) of the executed-trade row. Charges are
-            // only deducted once the exit actually fills and is booked in the
-            // closed ledger. `netPeak` therefore persists the peak of that same
-            // gross running P&L.
-            let paper = self.paper;
-            let paper_tick = crate::scrip::tick_size_for(security_id);
-            let exit_px_at = |px: f64| -> f64 {
-                // Paper's `px` is already the exit-side touch (best bid for a
-                // long / best ask for a short). A real exit leaves with adverse
-                // slippage from that touch, tick-snapped. Live keeps its
-                // broker-actual fill (no paper-only estimate).
-                if paper {
-                    round_to_tick_size(slipped_price(px, !is_buy, slip_bps), paper_tick)
-                } else {
-                    px
-                }
-            };
+            // Every exit rule below (SL / Trail SL / fixed TP) evaluates
+            // against the trade's DISPLAYED running P&L: the GROSS rupee P&L
+            // (pre-charges) of the executed-trade row. Charges are only
+            // deducted once the exit actually fills and is booked in the
+            // closed ledger.
             let gross_at = |px: f64| -> f64 {
-                let exit_px = exit_px_at(px);
                 if is_buy {
-                    (exit_px - entry) * qty
+                    (px - entry) * qty
                 } else {
-                    (entry - exit_px) * qty
+                    (entry - px) * qty
                 }
             };
             let gross_now = gross_at(ltp);
             let gross_best = gross_at(best);
-            if gross_best > net_peak {
-                net_peak = gross_best;
-            }
-            // Display-only net figure (kept for the position JSON); the exits
-            // below never use it.
-            let net_now = if net_deduct_charges {
-                let exit_px = exit_px_at(ltp);
-                compute_charges_for_trade(
-                    entry,
-                    exit_px,
-                    qty,
-                    &side,
-                    &instrument,
-                    &trading_symbol,
-                    gross_now,
-                )
-                .map(|c| c.net)
-                .unwrap_or(gross_now)
+            // Net Take-Profit on the screen GROSS LTP (never bid/ask): the
+            // trade arms once its running-gross rupee target is reached, then
+            // gives back the configured % of the peak (blank/0 = 25 auto).
+            // "Net TP = Charges ×" sets that target as multiplier x this
+            // trade's own estimated round-trip charges (freeze at entry, else
+            // live-computed from the same entry/qty). Whichever enabled target
+            // is lower arms first; the exit can never book below that target.
+            let net_tp_charge_target = if net_tp_charges_on {
+                let mult = if net_tp_charges_mult > 0.0 { net_tp_charges_mult } else { 5.0 };
+                round_trip_charges(entry, entry, qty as f64, &side, &instrument, &trading_symbol, 0.0)
+                    .map(|c| round2(mult * c))
+                    .unwrap_or(0.0)
             } else {
-                gross_now
+                0.0
+            };
+            // "Net TP from SL": rupee target = this trade's own stop distance
+            // (anchor entry to the entry-time SL) x Target RR x qty. Blank/0
+            // RR falls back to 1:1; no SL means no target.
+            let net_tp_sl_target = if net_tp_from_sl {
+                let sl_dist = (entry - overall_sl).abs();
+                if sl_dist > 0.0 && qty > 0.0 {
+                    let rr = if rr_value > 0.0 { rr_value } else { 1.0 };
+                    round2(sl_dist * rr * qty)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let net_tp_per_trade_target = if net_tp_charge_target > 0.0 && net_tp_sl_target > 0.0 {
+                net_tp_charge_target.min(net_tp_sl_target)
+            } else {
+                net_tp_charge_target.max(net_tp_sl_target)
+            };
+            let (net_tp_armed, net_tp_floor) = resolve_net_tp_floor(
+                net_tp_per_trade_target > 0.0,
+                net_tp_per_trade_target,
+                net_tp_on,
+                net_tp_min,
+            );
+            let hit_net_tp = if net_tp_armed && gross_best >= net_tp_floor {
+                let pct = if net_tp_giveback_pct > 0.0 && net_tp_giveback_pct < 100.0 {
+                    net_tp_giveback_pct
+                } else {
+                    25.0
+                };
+                let give = gross_best * (1.0 - pct / 100.0);
+                let floor_or_give = give.max(net_tp_floor);
+                gross_now <= floor_or_give
+            } else {
+                false
             };
             // Percentage Trail SL give-back: arms once the trade is in gross
             // profit, then books when the live gross gives back the stored % of
             // its peak.
             let hit_trail_sl = trail_switch_on
-                && trail_sl_giveback_hit(gross_now, net_peak, trail);
-            // Net Take-Profit (hard target): every enabled Net-TP target
-            // (global `net_tp_min`, per-trade charge-based, from-SL) is a rupee
-            // target on GROSS running P&L; the lowest enabled target fires
-            // first and the trade exits the moment gross P&L touches it. There
-            // is no give-back; charges are deducted after the exit fills.
-            let (net_tp_armed, net_tp_floor) = resolve_net_tp_floor(
-                (net_tp_charges_on || net_tp_from_sl) && net_tp_target > 0.0,
-                net_tp_target,
-                net_tp_on,
-                net_tp_min,
-            );
-            let hit_net_tp = net_tp_armed && net_tp_target_hit(gross_now, net_tp_floor);
+                && trail_sl_giveback_hit(gross_now, gross_best, trail);
             // Trail SL is profit-armed, never entry-armed, and comes in two
             // flavours that BOTH run app-side:
             //   * percent -> a % of the RUNNING live profit.
@@ -14527,8 +14078,6 @@ impl RealtimeState {
                     p["sl"] = json!(round2(sl));
                     p["slTrailed"] = json!(sl_trailed);
                     p["peakProfit"] = json!(round2(peak_profit));
-                    p["netPeak"] = json!(round2(net_peak));
-                    p["netNow"] = json!(round2(net_now));
                     // Live point distance actually used by the trail (the stored
                     // `pointTrail` stays the entry jump sent to the broker).
                     // Display the jump actually in force: a broker-owned
@@ -14551,39 +14100,35 @@ impl RealtimeState {
             let hit_tp = (rr_on_live || ai_tp_on_live || ai_trail_on)
                 && tp > 0.0
                 && ((is_buy && ltp >= tp) || (!is_buy && ltp <= tp));
-            // Target Lab auto-exit: the frozen plan is expressed on the
+            // Target Lab auto-exit: the FRESH plan is expressed on the
             // UNDERLYING, so it is evaluated against the underlying's live price
-            // (index spot / commodity future), never the option premium.
+            // (index spot / commodity future), never the option premium, and
+            // never a frozen snapshot: if the fresh plan is absent the trade holds.
             let hit_trend_target = target_auto_on && {
-                let pdir = target_plan.get("direction").and_then(|v| v.as_i64()).unwrap_or(0);
-                let tgt = target_plan.get("target").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let tsid = target_plan.get("securityId").and_then(|v| v.as_i64()).unwrap_or(0);
-                let tseg = target_plan.get("exchangeSegment").and_then(|v| v.as_str()).unwrap_or("");
-                let exp = target_plan.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
-                let exposure = option_exposure_dir(&side, &trading_symbol) as i64;
-                // Buy-only: this exit applies to an actual BUY trade whose
-                // underlying exposure matches the plan (BUY CE for a call plan,
-                // BUY PE for a put plan). Sell/short legs are never auto-cut.
-                if !is_buy || pdir.abs() != 1 || exposure != pdir || tgt <= 0.0 || tsid <= 0 {
-                    false
-                } else if exp > 0 && now_ms() > exp {
-                    false
-                } else {
-                    let u = self.ltp_of(tsid, tseg);
-                    let level_hit = u > 0.0 && if pdir > 0 { u >= tgt } else { u <= tgt };
-                    if !level_hit {
-                        false
-                    } else {
-                        // The underlying reached the target. ALWAYS close here: a
-                        // target that is hit and then left open only reverses into
-                        // the hard stop and turns a green trade red. If the option
-                        // premium did not advance enough to cover charges the exit
-                        // is booked at a small loss, never a naked reversal - the
-                        // whole point of the Target Lab plan is that its target is
-                        // the exit.
-                        true
+                let exposure = option_exposure_dir(&side, &trading_symbol);
+                let underlying = underlying_of(&trading_symbol, "");
+                let mut hit = false;
+                if is_buy && exposure != 0 {
+                    if let Some(plan) = crate::target::plan_for_underlying(&underlying) {
+                        let pdir = plan.get("direction").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let tgt = plan.get("target").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let tsid = plan.get("securityId").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let tseg = plan.get("exchangeSegment").and_then(|v| v.as_str()).unwrap_or("");
+                        if pdir.abs() == 1
+                            && exposure as i64 == pdir
+                            && tgt > 0.0
+                            && tsid > 0
+                            && self
+                                .dhan
+                                .market
+                                .is_tick_sourced(&crate::market::quote_key(tsid, tseg))
+                        {
+                            let u = self.quote_fields(tsid, tseg).0;
+                            hit = u > 0.0 && if pdir > 0 { u >= tgt } else { u <= tgt };
+                        }
                     }
                 }
+                hit
             };
             let reason = if hit_tp {
                 "TARGET"
@@ -14601,16 +14146,13 @@ impl RealtimeState {
                 ""
             };
             if !reason.is_empty() {
-                // The trigger mark is the live exit-side touch. Paper books the
-                // exit at execution time against the fresh touch minus slippage
-                // inside `close_position_ex`; live keeps the broker fill mark.
-                // A gap through the stop is realised as the real gap, never
-                // softened back to the trigger level.
+                // The trigger mark is the live traded LTP. Paper books the
+                // exit at the LTP captured at execution time; live keeps the
+                // broker fill mark.
                 let exit_px = ltp;
                 // Paper-only exit latency: when enabled, the exit is queued and
                 // only sent `paper_exit_delay_ms` later; it is priced at the
-                // fresh exit-side touch at execution time (touch - slippage),
-                // never a stale locked level.
+                // live LTP at execution time, never a stale locked level.
                 let (exit_delay_on, exit_delay_ms) = self
                     .doc()
                     .map(|d| (d.settings.paper_exit_delay_on, d.settings.paper_exit_delay_ms))
@@ -14681,7 +14223,6 @@ impl RealtimeState {
             let Some(pid) = pid else { continue };
             if let Some((leg, px)) = triggered {
                 self.log("info", &format!("super order {oid} leg {leg} triggered"));
-                let ltp = if px > 0.0 { px } else { self.position_ltp(&pid) };
                 // A broker STOP_LOSS_LEG fill above the entry floor (below it for
                 // a SELL) means Dhan's point `trailingJump` had ratcheted the
                 // stop; label that exit as a points Trail SL so the ledger shows
@@ -14690,10 +14231,12 @@ impl RealtimeState {
                     .doc()
                     .and_then(|d| {
                         d.positions.iter().find(|p| js(p, "id") == pid).map(|p| {
-        let point = {
-            let live = jf(p, "pointTrailLive");
-            if live > 0.0 { live } else { jf(p, "pointTrail") }
-        };
+                            let (sid, exch) = (ji(p, "securityId"), js(p, "exchangeSegment"));
+                            let ltp = self.quote_fields(sid, &exch).0;
+                            let point = {
+                                let live = jf(p, "pointTrailLive");
+                                if live > 0.0 { live } else { jf(p, "pointTrail") }
+                            };
                             let floor = jf(p, "overallSl");
                             let is_buy = js(p, "side") == "BUY";
                             point > 0.0
@@ -14709,7 +14252,8 @@ impl RealtimeState {
                 } else {
                     "STOP_LOSS"
                 };
-                if let Err(e) = self.close_position(&pid, reason, ltp).await {
+                let _ = px;
+                if let Err(e) = self.close_position(&pid, reason, 0.0).await {
                     self.log("error", &format!("super-order {oid} reconcile exit {pid} failed: {e}"));
                 }
             } else if entry_done {
@@ -15000,10 +14544,7 @@ impl RealtimeState {
                 skip.insert(key);
                 continue;
             }
-            let px = fill.unwrap_or_else(|| {
-                let l = self.ltp_of(sid, &js(p, "exchangeSegment"));
-                if l > 0.0 { l } else { jf(p, "ltp") }
-            });
+            let px = fill.unwrap_or(0.0);
             let px = if px > 0.0 { px } else { jf(p, "fillPrice").max(jf(p, "entry")) };
             let reason = if fill.is_some() { "SL_LEG_FILLED" } else { "BROKER_CLOSED" };
             to_close.push((js(p, "id"), reason.to_string(), px));
@@ -15121,7 +14662,7 @@ impl RealtimeState {
                 continue;
             }
             let seg = key.1.clone();
-            let avg = if b.avg > 0.0 { b.avg } else { self.ltp_of(key.0, &seg) };
+            let avg = b.avg;
             if avg <= 0.0 {
                 self.log_throttled(
                     "rt-recon-noavg",
@@ -15173,7 +14714,6 @@ impl RealtimeState {
                 "trailOwner": "engine",
                 "brokers": [],
             "peakProfit": 0.0,
-            "netPeak": 0.0,
                 "best": round2(avg),
                 "orderIds": [],
                 "superOrders": [],
@@ -15215,121 +14755,6 @@ impl RealtimeState {
             self.save();
             self.log("info", &format!("reconnect: broker resync adopted {n} position(s)"));
         }
-    }
-
-    /// Fresh two-sided book for `(sec_id, exch)` from the segment-keyed quote
-    /// cache: `Some((bid, ask))` only while bid>0, ask>0, ask>=bid AND the book
-    /// write is no older than `BOOK_FRESH_MS`. A carried-forward fossil book
-    /// (book_at stamped when it was received) returns `None`, so execution
-    /// never prices off stale depth.
-    fn fresh_book(&self, sec_id: i64, exch: &str) -> Option<(f64, f64)> {
-        let key = crate::market::quote_key(sec_id, exch);
-        self.dhan
-            .market
-            .fresh_book(&key, BOOK_FRESH_MS)
-            .map(|(b, a, _)| (b, a))
-    }
-
-    /// The price a PAPER position is marked / triggered against: the live best
-    /// BID for a long leg (what it can actually sell into) and the live best
-    /// ASK for a short leg (what it must buy back). `None` while the book is
-    /// missing or stale - a position with no fresh touch must NOT be marked or
-    /// triggered on a stale LTP.
-    fn paper_mark(&self, sec_id: i64, exch: &str, is_buy: bool) -> Option<f64> {
-        self.fresh_book(sec_id, exch)
-            .map(|(bid, ask)| if is_buy { bid } else { ask })
-    }
-
-    /// The touch a PAPER ENTRY would pay: best ASK for a BUY, best BID for a
-    /// SELL. `None` while the book is missing or stale.
-    fn paper_entry_px(&self, sec_id: i64, exch: &str, is_buy: bool) -> Option<f64> {
-        self.fresh_book(sec_id, exch)
-            .map(|(bid, ask)| if is_buy { ask } else { bid })
-    }
-
-    /// Bounded refresh of the live two-sided book for one instrument. Used at
-    /// paper execution time (entry fill) when the websocket has only printed an
-    /// LTP and no fresh depth yet: pulls a REST quote snapshot that INCLUDES
-    /// depth and installs it into the shared market state. Returns the fresh
-    /// (bid, ask) or `None` if no valid book could be obtained.
-    async fn ensure_fresh_book(&self, sec_id: i64, exch: &str) -> Option<(f64, f64)> {
-        if let Some(b) = self.fresh_book(sec_id, exch) {
-            return Some(b);
-        }
-        if !self.dhan.is_connected().await || self.dhan.rate_limited() {
-            return None;
-        }
-        let probe = vec![(sec_id, exch.to_string())];
-        let fresh = match tokio::time::timeout(
-            Duration::from_millis(1_500),
-            self.dhan.fetch_rest_quotes_ex(&probe, true),
-        )
-        .await
-        {
-            Ok(Some(m)) => m,
-            _ => return None,
-        };
-        for (k, v) in fresh {
-            self.dhan.market.set_quote(k, v);
-        }
-        self.fresh_book(sec_id, exch)
-    }
-
-    /// Display mark for a position: paper uses the fresh exit-side touch (best
-    /// bid for a long, best ask for a short), falling back to LTP only for
-    /// rendering when the book is cold; live marks at the traded LTP. Callers
-    /// that gate EXECUTION must use `paper_mark` / `fresh_book` directly so a
-    /// missing book is never mistaken for a live price.
-    fn mark_price(&self, sec_id: i64, exch: &str, is_buy: bool) -> f64 {
-        if self.paper {
-            if let Some(px) = self.paper_mark(sec_id, exch, is_buy) {
-                return px;
-            }
-        }
-        self.ltp_of(sec_id, exch)
-    }
-
-    /// The single canonical mark for an open position: `(mark_ltp, gross_pnl)`.
-    /// Paper marks at the fresh exit-side touch (best BID for a long, best ASK
-    /// for a short) and returns `None` when no fresh two-sided book exists - a
-    /// missing book is never priced off a stale LTP. Live marks at the traded
-    /// LTP. Snapshot rows, stats and the exit engine all read this one function.
-    fn position_mark(&self, p: &Value) -> Option<(f64, f64)> {
-        let sid = ji(p, "securityId");
-        let exch = js(p, "exchangeSegment");
-        let qty = ji(p, "qty") as f64;
-        if sid <= 0 || qty <= 0.0 {
-            return None;
-        }
-        let entry = jf(p, "fillPrice").max(jf(p, "entry"));
-        let is_buy = js(p, "side") == "BUY";
-        let mark = if self.paper {
-            self.paper_mark(sid, &exch, is_buy)?
-        } else {
-            let ltp = self.ltp_of(sid, &exch);
-            if ltp > 0.0 { ltp } else { return None; }
-        };
-        let gross = if is_buy {
-            (mark - entry) * qty
-        } else {
-            (entry - mark) * qty
-        };
-        Some((mark, gross))
-    }
-
-    fn position_ltp(&self, id: &str) -> f64 {
-        let pos = self
-            .doc()
-            .and_then(|d| d.positions.iter().find(|p| js(p, "id") == id).cloned());
-        let Some(p) = pos else { return 0.0 };
-        if let Some((mark, _)) = self.position_mark(&p) {
-            return mark;
-        }
-        self.mark_price(
-            ji(&p, "securityId"),
-            &js(&p, "exchangeSegment"),
-            js(&p, "side") == "BUY",
-        )
     }
 
     // -----------------------------------------------------------------------
@@ -15533,21 +14958,6 @@ impl RealtimeState {
             (all_strikes.clone(), full_idx)
         };
         let ot = self.target_option_side(strat, settings);
-        // Paper-only cold-feed fallback: if the live quote cache has no premium
-        // for any strike near ATM, the +green / Leg Book machinery cannot pick a
-        // leg (the desktop symptom: "No CE option premium ... skipping
-        // execution"). Fall through to the operator's explicit strike mode and
-        // let the paper entry fill at REST LTP / last candle close instead of
-        // holding the signal forever.
-        let cold_paper_options = !for_build
-            && self.paper_option_quotes_cold(
-                strat,
-                exch,
-                &expiry,
-                &all_strikes,
-                full_idx,
-                ot,
-            );
         // Picked-Strike wiring: the Leg Book freezes the strike each Top-Movers
         // underlying trades (the +green / fastest rising CE pick for a Top Gainer,
         // the PE pick for a Top Loser). While the book is live an F&O stock leg is
@@ -15568,7 +14978,6 @@ impl RealtimeState {
             }
             if self.leg_book_active(settings)
                 && strat_category(strat) == StratCat::Fno
-                && !cold_paper_options
             {
                 return None;
             }
@@ -15642,9 +15051,12 @@ impl RealtimeState {
             }
         }
         let mut out: Vec<(usize, f64, f64)> = Vec::new();
-        let Ok(q) = self.dhan.market.quotes.lock() else { return out };
         for (i, sid) in cands {
-            let Some(v) = q.get(&crate::market::quote_key(sid, seg)) else { continue };
+            let key = crate::market::quote_key(sid, seg);
+            if !self.dhan.market.is_tick_sourced(&key) {
+                continue;
+            }
+            let Some(v) = self.dhan.market.container_get(&key) else { continue };
             let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
             if ltp <= 0.0 {
                 continue;
@@ -15938,9 +15350,12 @@ impl RealtimeState {
             return Vec::new();
         }
         {
-            let Ok(q) = self.dhan.market.quotes.lock() else { return Vec::new() };
             green.retain_mut(|l| {
-                let Some(v) = q.get(&crate::market::quote_key(l.1, seg)) else { return false };
+                let key = crate::market::quote_key(l.1, seg);
+                if !self.dhan.market.is_tick_sourced(&key) {
+                    return false;
+                }
+                let Some(v) = self.dhan.market.container_get(&key) else { return false };
                 let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
                 if ltp <= 0.0 {
                     return false;
@@ -16215,12 +15630,13 @@ impl RealtimeState {
         let mut best_key: Option<(f64, f64)> = None;
         let mut any_quoted = false;
         let mut unquoted: Vec<(i64, String)> = Vec::new();
-        let Ok(q) = self.dhan.market.quotes.lock() else {
-            return (None, false, unquoted);
-        };
         for (i, sid) in legs {
             let key = crate::market::quote_key(*sid, seg);
-            let Some(v) = q.get(&key) else {
+            if !self.dhan.market.is_tick_sourced(&key) {
+                unquoted.push((*sid, seg.to_string()));
+                continue;
+            }
+            let Some(v) = self.dhan.market.container_get(&key) else {
                 unquoted.push((*sid, seg.to_string()));
                 continue;
             };
@@ -16340,20 +15756,21 @@ impl RealtimeState {
             // path still returns None until a genuinely rising premium appears.
             if provisional {
                 let (_, sid) = primary[0];
-                let known_red = self
-                    .dhan
-                    .market
-                    .quotes
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&crate::market::quote_key(sid, seg)).cloned())
-                    .map(|v| {
-                        let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        let change = v.get("change").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        let prev = v.get("prev_ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        ltp > 0.0 && !Self::premium_is_green(ltp, prev, change)
-                    })
-                    .unwrap_or(false);
+                let read_key = crate::market::quote_key(sid, seg);
+                let known_red = if !self.dhan.market.is_tick_sourced(&read_key) {
+                    false
+                } else {
+                    self.dhan
+                        .market
+                        .container_get(&read_key)
+                        .map(|v| {
+                            let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let change = v.get("change").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let prev = v.get("prev_ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            ltp > 0.0 && !Self::premium_is_green(ltp, prev, change)
+                        })
+                        .unwrap_or(false)
+                };
                 if !known_red {
                     return Some(primary[0].0);
                 }
@@ -16426,9 +15843,7 @@ impl RealtimeState {
             Some(u) => (u.security_id, u.exchange_segment),
             None => (strat.security_id, strat.exchange_segment.clone()),
         };
-        let spot = self
-            .resolve_spot_ltp(spot_sid, &spot_seg, &strat.timeframe)
-            .await;
+        let spot = self.quote_fields(spot_sid, &spot_seg).0;
         if spot <= 0.0 {
             return None;
         }
@@ -16456,23 +15871,13 @@ impl RealtimeState {
             .await
             .ok();
         // Seed the exact series on first sight so a brand-new strike warms up
-        // from real bars. When no real premium candles are available yet the
-        // entry is held (fail closed) instead of being decided on a fabricated
-        // flat series.
-        self.request_candle_seed(res.security_id, &res.exchange_segment, &res.instrument, &res.timeframe);
+        // from real bars. Entry path -> urgent so it warms ahead of scanner
+        // seeds. When no live premium series is available yet the entry is held
+        // and retried on the next tick.
+        self.request_candle_seed_urgent(res.security_id, &res.exchange_segment, &res.instrument, &res.timeframe);
         let c = match c {
             Some(c) if c.len() >= 3 => c,
-            _ => match self
-                .rest_candles_bounded(res.security_id, &res.exchange_segment, &res.instrument, &res.timeframe)
-                .await
-            {
-                // Real fetched candles let the indicator gate run on live data.
-                Some(raw) if raw.len() >= 3 => apply_engine_chart(raw, settings),
-                // Fail closed: an ENTRY decision is never made on a fabricated
-                // flat premium series. If real premium candles are unavailable
-                // the contract is not tradable this pass.
-                _ => return None,
-            },
+            _ => return None,
         };
         Some((res, c))
     }
@@ -16492,9 +15897,7 @@ impl RealtimeState {
             Some(u) => (u.security_id, u.exchange_segment),
             None => (strat.security_id, strat.exchange_segment.clone()),
         };
-        let spot = self
-            .resolve_spot_ltp(spot_sid, &spot_seg, &strat.timeframe)
-            .await;
+        let spot = self.quote_fields(spot_sid, &spot_seg).0;
         if spot <= 0.0 {
             // Spot cold: still resolve + subscribe a concrete contract so the
             // paper leg is warming for the next pass instead of going fully cold.
@@ -16532,43 +15935,20 @@ impl RealtimeState {
             }
         }
         let mut out: Vec<(Strategy, Vec<Candle>)> = Vec::with_capacity(legs.len());
-        // Bound the number of inline REST candle fetches per scan so a broad cold
-        // ladder can never stall the shared scan path; the rest warm from the
-        // background seed and are retried on the next ~100ms pass. One inline
-        // fetch (bounded at 1.5s) keeps the worst-case single-strategy overrun
-        // small and leaves the shared Dhan data gate free for operator/button
-        // quote+chain requests instead of queueing them behind a wall of seeds.
-        let mut inline_fetch_budget = 1usize;
         for leg in legs {
             // Ask for a background REST seed of this exact series on first sight so
-            // the premium chart is never empty just because the contract is new.
-            self.request_candle_seed(leg.security_id, &leg.exchange_segment, &leg.instrument, &leg.timeframe);
+            // the premium chart warms up; the gate only runs once ticks make the
+            // series live. Entry-path seed -> urgent so real premium warming
+            // jumps ahead of ordinary scanner seeds.
+            self.request_candle_seed_urgent(leg.security_id, &leg.exchange_segment, &leg.instrument, &leg.timeframe);
             let c = match self
                 .live_candles(leg.security_id, &leg.exchange_segment, &leg.instrument, &leg.timeframe)
                 .await
             {
                 Ok(c) if c.len() >= 3 => c,
-                // Cold premium chart: fetch the real option candles (guaranteed,
-                // bounded) so the per-strike indicator gate runs on real data
-                // instead of a flat synthetic series.
-                _ if inline_fetch_budget > 0 => {
-                    inline_fetch_budget -= 1;
-                    match self
-                        .rest_candles_bounded(leg.security_id, &leg.exchange_segment, &leg.instrument, &leg.timeframe)
-                        .await
-                    {
-                        Some(raw) if raw.len() >= 3 => apply_engine_chart(raw, settings),
-                        // No real premium candles: skip this strike THIS pass.
-                        // An entry gate is never evaluated on a fabricated flat
-                        // series; the strike fires only once its real chart is
-                        // warm (fail closed).
-                        _ => continue,
-                    }
-                }
-                // Fewer than 3 tick-built bars (a brand-new strike): fail closed.
-                // Do not synthesise a flat premium series - that let a "Meet EMA"
-                // condition pass on fabricated data and booked an option whose own
-                // chart nobody had actually validated. Retry once real bars warm.
+                // Cold / too-short premium series: skip this strike THIS pass and
+                // retry on the next tick. Never evaluate an entry gate on stored
+                // REST history or a fabricated flat series.
                 _ => continue,
             };
             out.push((leg, c));
@@ -16577,59 +15957,6 @@ impl RealtimeState {
             self.record_strat_leg(&strat.id, "run", first);
         }
         (out, resolved, true)
-    }
-
-    /// Single-instrument LTP straight from Dhan's `/marketfeed/ltp`.
-    async fn fetch_ltp(&self, sid: i64, exch: &str) -> f64 {
-        let Some(client) = self.dhan.session_client().await else { return 0.0 };
-        let mut req: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-        req.entry(exch.to_string()).or_default().push(sid);
-        self.dhan.dhan_throttle().await;
-        if let Ok(resp) = client.market_feed_ltp(&req).await {
-            for (_s, legs) in resp {
-                for (_id, e) in legs {
-                    if e.last_price > 0.0 {
-                        return e.last_price;
-                    }
-                }
-            }
-        }
-        0.0
-    }
-
-    /// Bounded, guaranteed inline REST candle fetch for the entry-side
-    /// confirmation gates. It is only paid when the tick-native series is missing
-    /// or too short, skips when the shared Dhan data gate is holding, and seeds the
-    /// fetched bars so the next read is warm. This is what lets the trend / premium
-    /// gate always be evaluated on real fetched data instead of failing on a cold
-    /// series.
-    async fn rest_candles_bounded(
-        &self,
-        sid: i64,
-        exch: &str,
-        inst: &str,
-        tf: &str,
-    ) -> Option<Vec<Candle>> {
-        if sid <= 0 || self.dhan.rate_limited() {
-            return None;
-        }
-        // Bounded so a cold series can never stall the shared scan path (and the
-        // Dhan data gate that operator/button quote+chain requests also need)
-        // for seconds. A series that misses this budget simply warms from the
-        // background seed and is retried on the next ~100ms pass; the timeout is
-        // only a ceiling for a genuinely slow REST answer, not the normal path.
-        let fetched = tokio::time::timeout(
-            Duration::from_millis(1500),
-            self.dhan.fetch_candles(sid, exch, inst, tf),
-        )
-        .await;
-        match fetched {
-            Ok(Ok(c)) if !c.is_empty() => {
-                self.dhan.market.seed_bars(sid, exch, tf, c.clone());
-                Some(c)
-            }
-            _ => None,
-        }
     }
 
     /// Volatility-based AI levels: ATR from recent candles sets the stop at
@@ -16675,7 +16002,7 @@ impl RealtimeState {
         // like `ai_levels`. The real engine may seed from REST when the live
         // series is still cold.
         let candles = if self.paper {
-            self.dhan.market.live_bars_for(sec, exch, tf, LIVE_BAR_TTL)?
+            self.dhan.market.live_bars_for(sec, exch, tf)?
         } else {
             match tokio::time::timeout(Duration::from_millis(2000), self.live_candles(sec, exch, inst, tf)).await {
                 Ok(Ok(c)) => c,
@@ -16772,50 +16099,20 @@ impl RealtimeState {
     }
 
     async fn ai_levels(&self, strat: &Strategy, side: &str, ltp: f64) -> Option<(f64, f64, f64, f64)> {
-        let key = format!(
-            "{}:{}:{}:{}",
-            strat.security_id,
-            strat.exchange_segment.to_uppercase(),
-            strat.instrument.to_uppercase(),
-            strat.timeframe
-        );
-        let atr = if let Some(a) = self.cached_atr(&key, 60_000) {
-            a
-        } else {
-            // Paper never REST-seeds a candle series; it reads the live websocket
-            // series only, so paper execution stays completely REST-free.
-            let candles = if self.paper {
-                let raw = match self
-                    .dhan
-                    .market
-                    .live_bars_for(strat.security_id, &strat.exchange_segment, &strat.timeframe, LIVE_BAR_TTL)
-                {
-                    Some(c) if c.len() >= 15 => c,
-                    _ => return None,
-                };
-                // Same chart-type switch as `live_candles`, so the paper ATR can
-                // never read a different series than the rest of the engine.
-                let es = self.doc().map(|d| d.settings.clone()).unwrap_or_default();
-                apply_engine_chart(raw, &es)
-            } else {
-                let fut = self
-                    .live_candles(strat.security_id, &strat.exchange_segment, &strat.instrument, &strat.timeframe);
-                match tokio::time::timeout(Duration::from_millis(1500), fut).await {
-                    Ok(Ok(c)) if c.len() >= 15 => c,
-                    _ => return None,
-                }
-            };
-            let settings: algo_core::model::Settings = Default::default();
-            let out = algo_core::compute("atr", &candles, &settings);
-            let a = out
-                .first()
-                .and_then(|s| s.data.last())
-                .map(|p| p.value)
-                .filter(|v| *v > 0.0)?;
-            if let Ok(mut m) = self.atr_cache.lock() {
-                m.insert(key, (now_ms(), a));
+        // ATR is derived live from the tick-built series every time (no cache).
+        // A cold series queues a background seed and the entry waits for its
+        // first live tick instead of using a stored ATR.
+        let atr = match self.live_atr(strat.security_id, &strat.exchange_segment, &strat.timeframe) {
+            Some(a) => a,
+            None => {
+                self.request_candle_seed_urgent(
+                    strat.security_id,
+                    &strat.exchange_segment,
+                    &strat.instrument,
+                    &strat.timeframe,
+                );
+                return None;
             }
-            a
         };
         // Brain risk multipliers: when Auto Trading drives the brain, the stop /
         // trail / target are the regime-sized values it committed. Outside that
@@ -16832,14 +16129,21 @@ impl RealtimeState {
         Some((sl.max(0.05), tp.max(0.05), atr, trail_atr))
     }
 
-    fn cached_atr(&self, key: &str, max_age_ms: i64) -> Option<f64> {
-        let g = self.atr_cache.lock().ok()?;
-        let (at, v) = g.get(key)?;
-        if *v > 0.0 && now_ms() - *at <= max_age_ms {
-            Some(*v)
-        } else {
-            None
+    /// Live ATR derived from the tick-built series (never cached). `None` when
+    /// the series is cold or too short; callers wait for a live tick.
+    fn live_atr(&self, sec_id: i64, exch: &str, tf: &str) -> Option<f64> {
+        let raw = self.dhan.market.live_bars_for(sec_id, exch, tf)?;
+        if raw.len() < 15 {
+            return None;
         }
+        let es = self.doc().map(|d| d.settings.clone()).unwrap_or_default();
+        let candles = apply_engine_chart(raw, &es);
+        let settings: algo_core::model::Settings = Default::default();
+        let out = algo_core::compute("atr", &candles, &settings);
+        out.first()
+            .and_then(|s| s.data.last())
+            .map(|p| p.value)
+            .filter(|v| *v > 0.0)
     }
 
     /// Paper-only simulated execution latency.
@@ -16863,60 +16167,6 @@ impl RealtimeState {
         let me = self.clone();
         let id = id.to_string();
         let strat = strat.clone();
-        // Warm the PREMIUM during the delay window, not just the raw leg.
-        // An index strategy actually books a RESOLVED option, so warming the
-        // index itself does nothing: the option tick is still cold when
-        // `open_entry_inner` resolves it and it has to wait for the feed
-        // (1200ms) or a REST round-trip (2500ms). Resolve the option HERE,
-        // subscribe it on the websocket immediately, and warm its premium into
-        // the LTP cache so the fill at the deadline is instant.
-        {
-            let warm = me.clone();
-            let base = strat.clone();
-            tokio::spawn(async move {
-                if !warm.dhan.is_connected().await {
-                    return;
-                }
-                let settings = warm.doc().map(|d| d.settings.clone()).unwrap_or_default();
-                let (sid, ex) = if base.instrument.eq_ignore_ascii_case("INDEX")
-                    || base.exchange_segment.eq_ignore_ascii_case("IDX_I")
-                {
-                    let spot = warm.ltp_of(base.security_id, &base.exchange_segment);
-                    if spot > 0.0 {
-                        match warm.resolve_option_strategy(&base, spot, &settings, false, false) {
-                            Some(opt) => (opt.security_id, opt.exchange_segment.clone()),
-                            None => (base.security_id, base.exchange_segment.clone()),
-                        }
-                    } else {
-                        (base.security_id, base.exchange_segment.clone())
-                    }
-                } else {
-                    (base.security_id, base.exchange_segment.clone())
-                };
-                if sid <= 0 {
-                    return;
-                }
-                // Subscribe first so the live tick can land during the delay.
-                warm.dhan.subscribe_options(&[(sid, ex.clone())]).await;
-                // Pre-seed the premium candle series too, so the delayed fill's
-                // scan path never waits on the cold-seed REST round-trip.
-                warm.request_candle_seed(sid, &ex, &base.instrument, &base.timeframe);
-                if warm.ltp_of(sid, &ex) <= 0.0 && !warm.dhan.rate_limited() {
-                    if let Ok(v) = tokio::time::timeout(
-                        Duration::from_millis(900),
-                        warm.fetch_ltp(sid, &ex),
-                    )
-                    .await
-                    {
-                        if v > 0.0 {
-                            if let Ok(mut m) = warm.ltp.lock() {
-                                m.insert(sid, v);
-                            }
-                        }
-                    }
-                }
-            });
-        }
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms.max(0.0) as u64)).await;
             let ready = me
@@ -16966,26 +16216,7 @@ impl RealtimeState {
                     );
                     return;
                 }
-                // Hard deadline: if a price is already cached when the configured
-                // delay elapses, fill immediately on it - never wait and turn a
-                // 200ms delay into 1.4s. If the premium still is not available at
-                // the deadline, fall back to the normal (bounded) resolution so the
-                // trade is NOT silently dropped (dropping it here consumes the
-                // once-per-bar signal and stops trading for the whole bar).
-                let mut deadline_px = me.ltp_of(strat.security_id, &strat.exchange_segment);
-                if deadline_px <= 0.0 {
-                    deadline_px = me.last_series_close(
-                        strat.security_id,
-                        &strat.exchange_segment,
-                        &strat.timeframe,
-                    );
-                }
-                let entry_result = if deadline_px > 0.0 {
-                    me.open_entry_inner(&strat, true, Some(id.as_str()), Some(deadline_px))
-                        .await
-                } else {
-                    me.open_entry(&strat, true, Some(id.as_str())).await
-                };
+                let entry_result = me.open_entry(&strat, true, Some(id.as_str())).await;
                 if !me.paper {
                     me.dhan.kick_positions();
                 }
@@ -17133,9 +16364,9 @@ impl RealtimeState {
                     Ok(()) => {
                         // Log the price that was ACTUALLY booked (the closed
                         // ledger row can differ from the trigger captured when
-                        // the exit was queued because the spread/slippage are
-                        // applied at fill time). Falls back to the trigger only
-                        // if the row cannot be found.
+                        // the exit was queued because the fill is priced at
+                        // execution time). Falls back to the trigger only if
+                        // the row cannot be found.
                         let booked = me
                             .closed_store
                             .last_exit_for_position(&id)
@@ -17303,8 +16534,7 @@ impl RealtimeState {
         };
         let Some(last) = c.last() else { return Ok(()) };
         let bull = strategy_is_bull(strat);
-        let ltp = self.ltp_of(strat.security_id, &strat.exchange_segment);
-        let close = if ltp > 0.0 { ltp } else { last.close };
+        let close = last.close;
         let color_ok = if bull { close > last.open } else { close < last.open };
         if !color_ok {
             return Err(format!(
@@ -17614,71 +16844,30 @@ impl RealtimeState {
 
         let mut strat = strat.clone();
         let mut exch = if strat.exchange_segment.is_empty() { "NSE_FNO".to_string() } else { strat.exchange_segment.clone() };
-        // A price captured at the delay deadline lets a delayed paper fill book at
-        // exactly that instant. Ignore it for index/spot legs, which are resolved
-        // to an option contract below and must not treat the spot as a premium.
+        let _ = preset_px;
         let is_index_leg = strat.instrument.eq_ignore_ascii_case("INDEX") || exch.eq_ignore_ascii_case("IDX_I");
-        let preset = if is_index_leg { None } else { preset_px.filter(|p| *p > 0.0) };
-        let mut ltp = preset.unwrap_or_else(|| self.ltp_of(strat.security_id, &exch));
-        if ltp <= 0.0 && self.paper {
-            // Paper fills prefer the live websocket tick, but a partial / stalled
-            // feed (subscription limit, wedged socket, mid-reconnect) must never
-            // block every entry forever. Fall back, in order, to (1) a bounded
-            // wait for the tick, (2) the same REST LTP the live books use, and
-            // (3) the last close already held in the tick-built candle series.
-            // This is what lets Paper Trade 1 execute on a PC whose websocket is
-            // not streaming the scanner's cash-equity legs while REST is healthy.
-            let connected = self.dhan.is_connected().await;
-            if connected {
-                // Paper fills need the live websocket tick. If Dhan is not logged
-                // in at all (e.g. just after a restart, before the header
-                // Connect), report that plainly instead of blaming "no live feed
-                // LTP" on every scan pass.
-                self.dhan
-                    .subscribe_options(&[(strat.security_id, exch.clone())])
-                    .await;
-                ltp = self
-                    .wait_feed_ltp(strat.security_id, &exch, ENTRY_FEED_LTP_WAIT_MS)
-                    .await;
-            }
-            if ltp <= 0.0 {
-                // Fallback 1: last close already in the candle series (tick-built
-                // or seeded).
-                ltp = self.last_series_close(strat.security_id, &exch, &strat.timeframe);
-            }
-            if ltp <= 0.0 && connected && !self.dhan.rate_limited() {
-                // Fallback 2 (guaranteed fetch): bounded REST LTP so a cold or
-                // stalled websocket can never leave the paper entry without a
-                // price. The user's rule: premium must always be fetched under any
-                // condition.
-                if let Ok(v) = tokio::time::timeout(
-                    Duration::from_millis(2500),
-                    self.fetch_ltp(strat.security_id, &exch),
-                )
-                .await
-                {
-                    ltp = v;
-                }
-            }
-            if ltp <= 0.0 && !connected {
-                return Err("paper: Dhan not connected - header se Connect karo".into());
-            }
-        }
-        if ltp <= 0.0 && !self.paper {
-            ltp = self.fetch_ltp(strat.security_id, &exch).await;
-        }
-        if ltp <= 0.0 {
-            return Err(if self.paper {
-                let rl = self.dhan.rate_limited();
-                let fl = self.dhan.feed_live();
-                let conn = self.dhan.is_connected().await;
-                format!(
-                    "paper: no live feed LTP yet for entry (connected={conn} feed_live={fl} rate_limited={rl} sid={} seg={exch})",
-                    strat.security_id
-                )
+        let entry_is_buy = !strat.side.eq_ignore_ascii_case("SELL");
+        // Execution price comes only from the websocket-published quote cache:
+        // a BUY lifts the live best ASK, a SELL hits the live best BID. No wait,
+        // no REST, no fallback to LTP.
+        let mut ltp = {
+            let key = crate::market::quote_key(strat.security_id, &exch);
+            if !self.dhan.market.is_tick_sourced(&key) {
+                0.0
+            } else if is_index_leg {
+                self.dhan.market.container_get(&key).and_then(|v| v.get("ltp").and_then(|x| x.as_f64())).unwrap_or(0.0)
             } else {
-                "no LTP available".into()
-            });
+                // Promote to Full so the websocket streams this leg's bid/ask.
+                self.dhan.watch_options_now(&[(strat.security_id, exch.clone())]);
+                self.dhan.market.container_get(&key).and_then(|v| {
+                    let px = v.get(if entry_is_buy { "ask" } else { "bid" }).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let qty = v.get(if entry_is_buy { "ask_qty" } else { "bid_qty" }).and_then(|x| x.as_i64()).unwrap_or(0);
+                    if px > 0.0 && qty > 0 { Some(px) } else { None }
+                }).unwrap_or(0.0)
+            }
+        };
+        if ltp <= 0.0 {
+            return Err("no execution price available".into());
         }
 
         // Underlying/index strategies: resolve the option contract now from the
@@ -17688,54 +16877,23 @@ impl RealtimeState {
             if let Some(res) = resolved {
                 strat = res;
                 exch = strat.exchange_segment.clone();
-                // Stream the contract on the live websocket so paper gets its
-                // premium tick without any REST call.
-                self.dhan.subscribe_options(&[(strat.security_id, exch.clone())]).await;
-                let al = self.ltp_of(strat.security_id, &exch);
-                ltp = if al > 0.0 {
-                    al
-                } else if self.paper {
-                    let connected = self.dhan.is_connected().await;
-                    let mut px = if connected {
-                        self.wait_feed_ltp(strat.security_id, &exch, ENTRY_FEED_LTP_WAIT_MS)
-                            .await
-                    } else {
-                        0.0
-                    };
-                    if px <= 0.0 {
-                        // Fallback 1: last close already held in the candle series.
-                        px = self.last_series_close(
-                            strat.security_id,
-                            &exch,
-                            &strat.timeframe,
-                        );
-                    }
-                    if px <= 0.0 && connected && !self.dhan.rate_limited() {
-                        // Fallback 2 (guaranteed fetch): bounded REST LTP for the
-                        // resolved option premium, so "no option premium" can never
-                        // block a valid paper entry while REST is healthy.
-                        if let Ok(v) = tokio::time::timeout(
-                            Duration::from_millis(2500),
-                            self.fetch_ltp(strat.security_id, &exch),
-                        )
-                        .await
-                        {
-                            px = v;
-                        }
-                    }
-                    if px <= 0.0 && !connected {
-                        return Err("paper: Dhan not connected - header se Connect karo".into());
-                    }
-                    px
+                // Stream the contract in Full mode so its premium bid/ask
+                // arrives over the websocket without any REST call. The
+                // execution price is read from the websocket quote cache.
+                self.dhan.watch_options_now(&[(strat.security_id, exch.clone())]);
+                let key = crate::market::quote_key(strat.security_id, &exch);
+                let opt_is_buy = !strat.side.eq_ignore_ascii_case("SELL");
+                ltp = if !self.dhan.market.is_tick_sourced(&key) {
+                    0.0
                 } else {
-                    self.fetch_ltp(strat.security_id, &exch).await
+                    self.dhan.market.container_get(&key).and_then(|v| {
+                        let px = v.get(if opt_is_buy { "ask" } else { "bid" }).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let qty = v.get(if opt_is_buy { "ask_qty" } else { "bid_qty" }).and_then(|x| x.as_i64()).unwrap_or(0);
+                        if px > 0.0 && qty > 0 { Some(px) } else { None }
+                    }).unwrap_or(0.0)
                 };
                 if ltp <= 0.0 {
-                    return Err(if self.paper {
-                        "paper: waiting for live feed LTP on resolved option".into()
-                    } else {
-                        "no LTP for resolved option".into()
-                    });
+                    return Err("no execution price for resolved option".into());
                 }
             } else {
                 // Resolution failed: the strategy is still the raw INDEX leg.
@@ -17953,15 +17111,10 @@ impl RealtimeState {
         if settings.auto_trade_on && settings.risk_per_trade > 0.0 {
             let stop_distance = {
                 let atr = self
-                    .cached_atr(
-                        &format!(
-                            "{}:{}:{}:{}",
-                            strat.security_id,
-                            strat.exchange_segment.to_uppercase(),
-                            strat.instrument.to_uppercase(),
-                            strat.timeframe
-                        ),
-                        60_000,
+                    .live_atr(
+                        strat.security_id,
+                        &strat.exchange_segment,
+                        &strat.timeframe,
                     )
                     .unwrap_or(0.0);
                 if atr > 0.0 {
@@ -18020,12 +17173,10 @@ impl RealtimeState {
         let underlying = underlying_of(&strat.trading_symbol, &exch);
         let is_buy_entry = side.eq_ignore_ascii_case("BUY");
         // Raw signal reference: the LIVE last-traded LTP the entry condition read
-        // off the forming candle. The realised paper fill crosses the spread
-        // (half bid/ask + adverse slippage, tick-snapped) while the live engine
-        // keeps the broker's actual fill; both become `level_ref` below. Every
-        // level (Overall SL, TP, Trail) is anchored to that ACTUAL executed
-        // price - never the raw signal LTP - so the stop/target sit exactly
-        // where the trade filled, like a real broker.
+        // off the forming candle. The paper fill books at this same LTP while
+        // the live engine keeps the broker's actual fill; both become
+        // `level_ref` below. Every level (Overall SL, TP, Trail) is anchored to
+        // that executed price so the stop/target sit where the trade filled.
         let exec_ref = ltp;
         // Strict Target Lab confirmation: the scan already armed this entry from
         // the indicator filter. When the operator asks for double confirmation,
@@ -18088,102 +17239,17 @@ impl RealtimeState {
         let need_ai_trail = settings.ai_trail_tp && !settings.manual_trail_sl;
         let need_ai_tp = settings.ai_tp_pct || settings.ai_trail_tp;
         let tick = crate::scrip::tick_size_for(strat.security_id);
-        // Realised paper entry price: cross the spread (half bid/ask) plus
-        // adverse slippage, snapped to the venue tick. Every level (Overall SL,
-        // TP, Trail) is measured from this ACTUAL executed price - not the raw
-        // signal LTP - so the % stop/target sit exactly where the trade filled,
-        // the way a real broker anchors SL/TP to the fill. Live keeps its fill.
+        // Paper fills at the live traded LTP: every level (Overall SL, TP,
+        // Trail) is measured from that actual executed price, so the %
+        // stop/target sit exactly where the trade filled. Live keeps its fill.
         // Protective F&O limit price for this entry (above the market so it is
-        // always marketable). Computed from the FRESH ask inside the paper fill
-        // below (never from a possibly-lagging signal LTP, which could cap the
-        // fill below the live ask). A LIMIT order is price-protected and gets no
-        // extra slippage beyond it, while a MARKET order (0.0) eats touch +
-        // slippage.
-        let mut fno_limit_pre = 0.0;
-        let level_ref = if self.paper {
-            // Paper entry lifts the live best ASK (buy) / hits the best BID
-            // (sell) from a FRESH two-sided book, then pays adverse slippage,
-            // tick-snapped. No book -> no entry: never invent a fill off the
-            // raw signal LTP. A marketable F&O limit caps the buy fill.
-            let (bid, ask) = match self.ensure_fresh_book(strat.security_id, &strat.exchange_segment).await {
-                Some(b) => b,
-                None => {
-                    let msg = format!(
-                        "paper entry skipped: no fresh bid/ask book for {} ({})",
-                        strat.trading_symbol, strat.exchange_segment
-                    );
-                    self.log("warn", &msg);
-                    return Err(msg);
-                }
-            };
-            // Tick-grid / spread sanity: a percentage SL smaller than one venue
-            // tick (or a spread wider than the SL) cannot be honoured on this
-            // contract - entering would realise a full stop on the first tick.
-            // Refuse before any fill; the signal edge is consumed like any other
-            // pre-fill rejection so the scan retries later instead of stacking.
-            let sl_pct_cfg = if settings.manual_sl {
-                if settings.manual_sl_pct > 0.0 { settings.manual_sl_pct } else { cfg_f(&cfg, "slPct", 0.0) }
-            } else {
-                0.0
-            };
-            if let Some(reason) = entry_grid_reject(is_buy_entry, bid, ask, tick, sl_pct_cfg) {
-                let msg = format!(
-                    "skip entry {} -> {}: contract not tradable on this grid - {}",
-                    strat.name, strat.trading_symbol, reason
-                );
-                self.log_throttled(
-                    &format!("grid-reject-{}", strat.security_id),
-                    30_000,
-                    "warn",
-                    &msg,
-                );
-                return Err(msg);
-            }
-            let mut fill = match execute_at_book(bid, ask, is_buy_entry, settings.paper_slippage_bps, tick) {
-                Some(px) => px,
-                None => {
-                    let msg = format!(
-                        "paper entry skipped: invalid book bid={bid} ask={ask} for {}",
-                        strat.trading_symbol
-                    );
-                    self.log("warn", &msg);
-                    return Err(msg);
-                }
-            };
-            if settings.fno_limit_order && is_buy_entry {
-                // Anchor the protective limit to the live ASK being lifted so it
-                // can never sit below the touch (a stale LTP would otherwise
-                // make the cap an unrealistic sub-ask fill).
-                fno_limit_pre = fno_limit_buy_price(ask);
-                fill = fill.min(fno_limit_pre);
-            }
-            fill
+        // always marketable).
+        let fno_limit_pre = if self.paper && settings.fno_limit_order && is_buy_entry {
+            fno_limit_buy_price(ltp)
         } else {
-            // Live mode: enforce the exact same grid sanity whenever a fresh
-            // two-sided book is already cached for this contract. No extra REST
-            // round-trip is paid; a cold book leaves the live path untouched.
-            if let Some((bid, ask)) = self.fresh_book(strat.security_id, &strat.exchange_segment) {
-                let sl_pct_cfg = if settings.manual_sl {
-                    if settings.manual_sl_pct > 0.0 { settings.manual_sl_pct } else { cfg_f(&cfg, "slPct", 0.0) }
-                } else {
-                    0.0
-                };
-                if let Some(reason) = entry_grid_reject(is_buy_entry, bid, ask, tick, sl_pct_cfg) {
-                    let msg = format!(
-                        "skip entry {} -> {}: contract not tradable on this grid - {}",
-                        strat.name, strat.trading_symbol, reason
-                    );
-                    self.log_throttled(
-                        &format!("grid-reject-{}", strat.security_id),
-                        30_000,
-                        "warn",
-                        &msg,
-                    );
-                    return Err(msg);
-                }
-            }
-            exec_ref
+            0.0
         };
+        let level_ref = exec_ref;
         let (ai_sl, ai_tp, _ai_atr, ai_trail) = if need_ai_sl || need_ai_trail || need_ai_tp {
             self.ai_levels(&strat, side, level_ref).await.unwrap_or((0.0, 0.0, 0.0, 0.0))
         } else {
@@ -18221,10 +17287,9 @@ impl RealtimeState {
         let mut filled = 0i64;
 
         // Paper mode: never touch the broker. The entry is simulated at the live
-        // LTP with adverse slippage, rejected with the configured probability,
-        // and - when filled - the full quantity is booked at the slipped price.
-        // Every risk level (SL/TP/trail) is still computed above and enforced
-        // locally by `manage_positions`.
+        // LTP, rejected with the configured probability, and - when filled - the
+        // full quantity is booked at that price. Every risk level (SL/TP/trail)
+        // is still computed above and enforced locally by `manage_positions`.
         // F&O limit entry (paper only, BUY only - the algo never sells): mirror
         // how Dhan sends an order - above the market so the order is always
         // marketable and fills immediately, exactly like a market order.
@@ -18260,10 +17325,9 @@ impl RealtimeState {
                 return Err(msg);
             }
             filled = qty;
-            // The realised paper entry is `level_ref` (spread + slippage,
-            // tick-snapped); booking it here makes fillPrice equal the same
-            // price the SL/TP/Trail levels are anchored to, so entry and levels
-            // can never disagree.
+            // The realised paper entry is `level_ref` (the live LTP); booking
+            // it here makes fillPrice equal the same price the SL/TP/Trail
+            // levels are anchored to, so entry and levels can never disagree.
             let base = level_ref;
             if slice_plan.is_empty() {
                 base
@@ -18484,7 +17548,6 @@ impl RealtimeState {
             "brokers": route,
             "brokerQty": broker_qty,
             "peakProfit": 0.0,
-                "netPeak": 0.0,
             "best": round2(exec_price),
             "orderIds": order_ids,
             "superOrders": super_orders,
@@ -18512,42 +17575,6 @@ impl RealtimeState {
         position["entryRegime"] = json!(settings.brain_regime.clone());
         position["breakevenDone"] = json!(false);
         position["partialDone"] = json!(false);
-        // Charge-based Net TP: freeze THIS trade's hard target (multiplier x
-        // its own estimated round-trip charges) at entry, so it stays fixed for
-        // the life of the trade and different lot sizes / instruments get their
-        // own target. Until stamped it shows as 0 and the normal Net TP applies.
-        if let Some((target, charges, mult)) = net_tp_charges_target(
-            &settings,
-            exec_price,
-            qty as f64,
-            &side,
-            &strat.instrument,
-            &strat.trading_symbol,
-        ) {
-            position["netTpTarget"] = json!(target);
-            position["netTpCharges"] = json!(charges);
-            position["netTpMult"] = json!(mult);
-        }
-        // "Net TP from SL": stamp THIS trade's hard target from its OWN stop
-        // distance x Target RR (rupees), so the net target tracks the risk of
-        // the trade. When RR is not available it falls back to the stop
-        // distance itself (1:1 reward). It arms even when the global Net TP
-        // switch is off - this per-trade target drives it.
-        if settings.net_tp_from_sl {
-            let sl_dist = (exec_price - sl).abs();
-            if sl_dist > 0.0 && exec_price > 0.0 && qty > 0 {
-                // Use the Target RR multiple directly (independent of the
-                // "Set TP by RR" switch, which only sets a fixed TP price). So
-                // "Net TP from SL" can run on its own at SL x RR with the fixed
-                // TP left OFF. Blank/0 RR falls back to 1:1 (reward = risk).
-                let rr = if settings.rr_value > 0.0 { settings.rr_value } else { 1.0 };
-                let target = round2(sl_dist * rr * qty as f64);
-                if target > 0.0 {
-                    position["netTpTarget"] = json!(target);
-                    position["netTpFromSl"] = json!(true);
-                }
-            }
-        }
         // Freeze the SAME-SIDE indicator filters that armed this entry, so the
         // optional "exit on filter flip" rule re-evaluates exactly the rules that
         // justified the trade - not whatever the operator ticks later.
@@ -18575,50 +17602,13 @@ impl RealtimeState {
         if let Some(gate) = research_gate {
             position["researchGate"] = gate;
         }
-        // Target Lab auto-exit: freeze the cached research target on the position
-        // at entry; `manage_positions` attaches it later if the cache was cold
-        // here or auto-cut was enabled after this trade opened. Buy-only book: an actual BUY trade can receive either a call
-        // plan (BUY CE / BUY futures) or a put plan (BUY PE), never a sell leg.
-        if settings.target_auto_on {
-            if let Some(plan) = crate::target::plan_for_underlying(&underlying) {
-                let conf = plan.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let pdir = plan.get("direction").and_then(|v| v.as_i64()).unwrap_or(0);
-                let exp = option_exposure_dir(&side, &strat.trading_symbol);
-                let tsid = plan.get("securityId").and_then(|v| v.as_i64()).unwrap_or(0);
-                let tseg = plan.get("exchangeSegment").and_then(|v| v.as_str()).unwrap_or("");
-                let spot = if tsid > 0 { self.ltp_of(tsid, tseg) } else { 0.0 };
-                let econ = target_econ(
-                    &plan,
-                    &side,
-                    &strat.trading_symbol,
-                    &strat.instrument,
-                    exec_price,
-                    qty as f64,
-                    spot,
-                    self.paper,
-                    settings.paper_slippage_bps,
-                );
-                if side.eq_ignore_ascii_case("BUY")
-                    && pdir.abs() == 1
-                    && exp == pdir as i32
-                    && conf >= settings.target_min_confidence
-                    && target_plan_gap_ok(&plan, exp, spot)
-                    && econ.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
-                {
-                    position["targetPlan"] = plan;
-                    position["targetEcon"] = econ;
-                }
-            }
-        }
+        // Target Lab auto-exit reads the fresh plan cache on every pass and
+        // holds when cold; no plan snapshot is frozen on the position at entry.
         // Reset this leg's high-water to the entry fill so the profit peak (and
         // the give-back target built on it) is measured from entry, not from a
         // print that happened before the trade existed.
         let entry_qkey = crate::market::quote_key(strat.security_id, &exch);
         self.dhan.market.reset_high(&entry_qkey, exec_price);
-        // Paper marks a long's profit peak off the bid high-water and a short's
-        // off the ask low-water, so reset those series at entry as well.
-        self.dhan.market.reset_high(&format!("{entry_qkey}|bid"), exec_price);
-        self.dhan.market.reset_high(&format!("{entry_qkey}|ask"), exec_price);
         let placed = self.et_placed.fetch_add(1, Ordering::Relaxed) + 1;
         self.entries_placed.fetch_add(1, Ordering::Relaxed);
         self.last_entry_ms.store(now_ms(), Ordering::Relaxed);
@@ -18727,15 +17717,10 @@ impl RealtimeState {
                     // the manual "Take Profit %" card is gone.
                     let target = tp;
                     let target = if target > 0.0 { target } else { price_off(ltp, side, 2.0) };
-                    // Stop leg: the resolved overall/AI SL first, then an explicitly
-                    // configured manual stop. With no SL configured a far protective
-                    // price is used so the leg never acts as a surprise tight stop.
+                    // Stop leg: AI SL when present, else a far protective price
+                    // so the leg never acts as a surprise tight stop.
                     let stop = if sl > 0.0 {
                         sl
-                    } else if self.doc().map(|d| d.settings.manual_sl).unwrap_or(false) && cfg_f(&cfg, "stopLossPrice", 0.0) > 0.0 {
-                        cfg_f(&cfg, "stopLossPrice", 0.0)
-                    } else if self.doc().map(|d| d.settings.manual_sl).unwrap_or(false) && cfg_f(&cfg, "slPct", 0.0) > 0.0 {
-                        price_off(ltp, side, -cfg_f(&cfg, "slPct", 0.0) / 100.0)
                     } else {
                         price_off(ltp, side, -0.5)
                     };
@@ -18998,53 +17983,52 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
         let sec_id = ji(&pos, "securityId");
         let exch = js(&pos, "exchangeSegment");
         let entry = jf(&pos, "fillPrice").max(jf(&pos, "entry"));
-        // Never book a fake near-zero exit when the live mark is missing: fall
-        // back to the last stored LTP, then to the entry price. (Paper still
-        // re-prices against the fresh book below when one exists.)
-        let exit_price = if exit_price > 0.0 {
-            exit_price
-        } else {
-            let stored = jf(&pos, "ltp");
-            if stored > 0.0 {
-                stored
-            } else {
-                entry
-            }
-        };
-        let broker = jb(&pos, "broker");
-        let cfg = cfg_map.get(&method).cloned().unwrap_or(json!({}));
         let is_buy = side == "BUY";
-        // Paper exits ALWAYS fill against the live exit-side touch at execution
-        // time (long sells the best BID, short buys back the best ASK) with
-        // adverse slippage, snapped to the venue tick - whether the exit was an
-        // engine trigger, a manual square-off or a delayed exit. A gap through
-        // the stop is realised as the real gap, never softened to the trigger
-        // level. When no fresh two-sided book exists the caller's price is only
-        // a fallback (trigger paths already refuse to fire on a stale book).
-        let exit_price = if self.paper {
-            let tick = crate::scrip::tick_size_for(sec_id);
-            let book = self.ensure_fresh_book(sec_id, &exch).await;
-            let fill = book.and_then(|(bid, ask)| {
-                execute_at_book(bid, ask, !is_buy, settings.paper_slippage_bps, tick)
-            });
-            match fill {
-                Some(px) => px,
+        // Execution price comes only from the websocket-published quote cache:
+        // a long exits by selling into the live best BID, a short by buying the
+        // live best ASK. A recovered exit already happened broker-side and keeps
+        // its reported fill.
+        let exit_price = if recovered.is_some() {
+            if exit_price > 0.0 {
+                exit_price
+            } else {
+                let key = crate::market::quote_key(sec_id, &exch);
+                if !self.dhan.market.is_tick_sourced(&key) {
+                    return Err(format!("no live bid/ask to book recovered exit for {sec_id} ({exch})"));
+                }
+                self.dhan.market.container_get(&key).and_then(|v| {
+                    let price = v.get(if is_buy { "bid" } else { "ask" }).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let qty = v.get(if is_buy { "bid_qty" } else { "ask_qty" }).and_then(|x| x.as_i64()).unwrap_or(0);
+                    if price > 0.0 && qty > 0 { Some(price) } else { None }
+                }).ok_or_else(|| format!("no live bid/ask to book recovered exit for {sec_id} ({exch})"))?
+            }
+        } else {
+            let key = crate::market::quote_key(sec_id, &exch);
+            let px = if !self.dhan.market.is_tick_sourced(&key) {
+                None
+            } else {
+                self.dhan.market.container_get(&key).and_then(|v| {
+                    let price = v.get(if is_buy { "bid" } else { "ask" }).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let qty = v.get(if is_buy { "bid_qty" } else { "ask_qty" }).and_then(|x| x.as_i64()).unwrap_or(0);
+                    if price > 0.0 && qty > 0 { Some(price) } else { None }
+                })
+            };
+            match px {
+                Some(p) => p,
                 None => {
-                    // Paper execution NEVER prices off a stale/one-sided book:
-                    // release the claim and refuse the exit.
                     if let Some(mut d) = self.doc() {
                         if let Some(p) = d.positions.iter_mut().find(|p| js(p, "id") == id) {
                             p["status"] = json!("running");
                         }
                     }
                     return Err(format!(
-                        "paper exit refused: no fresh two-sided book for {sec_id} ({exch})"
+                        "no exit bid/ask in websocket quote cache for {sec_id} ({exch})"
                     ));
                 }
             }
-        } else {
-            exit_price
         };
+        let broker = jb(&pos, "broker");
+        let cfg = cfg_map.get(&method).cloned().unwrap_or(json!({}));
         let pnl = if is_buy { (exit_price - entry) * qty as f64 } else { (entry - exit_price) * qty as f64 };
 
         // Per-broker slice of a partial exit; filled below only when a partial
@@ -19251,20 +18235,46 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
             "openedAt": ji(&pos, "openedAt"),
             "closedAt": now_ms(),
         });
-        // Carry the entry-time premium change onto the closed record so the
-        // executed-trade list keeps showing the sign the trade was taken on.
-        closed["ltpChange"] = json!(jf(&pos, "ltpChange"));
-        closed["ltpChangePct"] = json!(jf(&pos, "ltpChangePct"));
-        // Carry the frozen Target Lab plan onto the closed ledger so the UI can
-        // prove which exits were actually driven by the underlying target
-        // (TREND_TARGET) instead of an ordinary SL / trail / Net TP.
-        closed["targetPlan"] = pos.get("targetPlan").cloned().unwrap_or(Value::Null);
-        closed["targetEcon"] = pos.get("targetEcon").cloned().unwrap_or(Value::Null);
+        // Entry-time premium change is preserved separately; the live
+        // `ltpChange` / `ltpChangePct` fields are re-derived on every read from
+        // the live container so a closed row never shows a frozen sign.
+        closed["entryChange"] = json!(jf(&pos, "ltpChange"));
+        closed["entryChangePct"] = json!(jf(&pos, "ltpChangePct"));
+        match self.live_change_opt(sec_id, &exch) {
+            Some((live_chg, live_chg_pct)) => {
+                closed["ltpChange"] = json!(live_chg);
+                closed["ltpChangePct"] = json!(live_chg_pct);
+            }
+            None => {
+                closed["ltpChange"] = Value::Null;
+                closed["ltpChangePct"] = Value::Null;
+            }
+        }
+        // Only a Target Lab-driven exit carries the plan on the closed ledger.
+        // The plan is read fresh at close time (never a snapshot frozen at
+        // entry) so the ledger proves what actually drove `TREND_TARGET`.
+        closed["targetPlan"] = Value::Null;
+        closed["targetEcon"] = Value::Null;
         if reason == "TREND_TARGET" {
-            if let Some(plan) = pos.get("targetPlan") {
+            let underlying = underlying_of(&js(&pos, "tradingSymbol"), "");
+            if let Some(plan) = crate::target::plan_for_underlying(&underlying) {
                 let tsid = plan.get("securityId").and_then(|v| v.as_i64()).unwrap_or(0);
                 let tseg = plan.get("exchangeSegment").and_then(|v| v.as_str()).unwrap_or("");
-                let spot = if tsid > 0 { self.ltp_of(tsid, tseg) } else { 0.0 };
+                let spot = self.quote_fields(tsid, tseg).0;
+                let side = js(&pos, "side");
+                let symbol = js(&pos, "tradingSymbol");
+                let entry = jf(&pos, "fillPrice").max(jf(&pos, "entry"));
+                let qty = jf(&pos, "filledQty").max(jf(&pos, "qty"));
+                closed["targetEcon"] = json!(target_econ(
+                    &plan,
+                    &side,
+                    &symbol,
+                    &js(&pos, "instrument"),
+                    entry,
+                    qty,
+                    spot,
+                ));
+                closed["targetPlan"] = plan;
                 closed["targetExitSpot"] = json!(round2(spot));
             }
         }
@@ -19352,7 +18362,6 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
             }
             self.closed_store.append(&closed);
             sync_closed_doc(&mut d, &self.closed_store);
-            self.snap_cache.lock().map(|mut g| *g = None).ok();
             // Entry-timing episode boundary: once the LAST position of a
             // strategy closes, drop its "condition met" stamp so the next
             // re-entry re-stamps its own fresh `metAt`. Without this the stamp
@@ -19466,8 +18475,7 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
             d.positions.iter().map(|p| js(p, "id")).collect()
         };
         for id in ids {
-            let ltp = self.position_ltp(&id);
-            if let Err(e) = self.close_position(&id, reason, ltp).await {
+            if let Err(e) = self.close_position(&id, reason, 0.0).await {
                 self.log("error", &format!("square-off all: {id} failed: {e}"));
             }
         }
@@ -20815,9 +19823,6 @@ fn brain_plan(candles: &[Candle], settings: &Settings) -> Option<BrainPlan> {
     // explicit operator setting (`brain_option_leverage`) rather than a hidden
     // fudge; leaving it at 0 falls back to delta-one futures behaviour.
     let mut cost_model = crate::brain::CostModel::for_instrument("OPTIDX", "");
-    if settings.risk_slippage_bps > 0.0 {
-        cost_model.slippage_frac = settings.risk_slippage_bps / 10_000.0;
-    }
     // One contract, so the fixed per-order brokerage is spread over the real
     // quantity instead of dominating a single unit.
     let nominal_lot = if settings.lot_size > 0.0 {
@@ -21222,19 +20227,6 @@ thread_local! {
 static IND_GLOBAL: OnceLock<Mutex<HashMap<IndGlobalKey, Arc<Vec<algo_core::model::SeriesOut>>>>> = OnceLock::new();
 const IND_GLOBAL_CAP: usize = 8192;
 
-/// How long a tick-maintained live candle series is trusted before the next
-/// scan re-seeds it from REST. Kept a few seconds so a subscribed feed keeps the
-/// hot path REST-free while an unsubscribe/quiet symbol still self-heals.
-const LIVE_BAR_TTL: Duration = Duration::from_secs(2);
-/// Minimum gap between background REST resyncs of the same quiet candle series.
-/// The tick store is primary; REST only heals long feed gaps.
-const RESYNC_SECS: i64 = 300;
-/// How old a tick-native series may be and still confirm the pre-order trend.
-/// Beyond this the entry fails closed (no inline REST). Chosen well above the
-/// ~1/s index tick cadence so an actively streaming underlying always qualifies,
-/// while a genuinely dead series still blocks rather than confirming a stale
-/// side.
-const STRICT_TREND_TTL: Duration = Duration::from_secs(60);
 /// Bounded wait for a freshly subscribed leg's first websocket tick. Kept short
 /// on purpose: waiting inline never makes the tick arrive sooner but does stall
 /// the whole serial scan, so when the quote is still cold the entry simply
@@ -24322,7 +23314,7 @@ fn order_pieces(qty: i64, plan: &[i64], fallback_chunk: i64) -> Vec<i64> {
     out
 }
 
-/// Simulate one paper child fill per slice at the (already slipped) mark `px`.
+/// Simulate one paper child fill per slice at the mark `px`.
 /// Returns the per-slice ledger plus the quantity-weighted average entry. The
 /// mark does not move between child fills in the simulation, so the average
 /// equals `px`; the ledger is what the UI shows as the sliced entry.
@@ -24376,21 +23368,9 @@ fn levels_for_tick(
     tick: f64,
 ) -> (f64, f64, f64, f64) {
     let is_buy = side == "BUY";
-    // The operator's on/off checkboxes are authoritative: a leftover % value or
-    // a stale method-config key must never arm a level the operator turned off.
-    // This was the "I disabled Target/SL but it still fires" bug - the engine
-    // read `manual_*_pct > 0` (and the config fallback) without checking the
-    // matching tick.
-    let manual_sl_pct = if settings.manual_sl {
-        if settings.manual_sl_pct > 0.0 { settings.manual_sl_pct } else { cfg_f(cfg, "slPct", 0.0) }
-    } else {
-        0.0
-    };
-    // Overall SL (fixed % off entry) protects capital; Trail SL ratchets the
-    // stop behind the peak but never below this floor.
-    let sl = if manual_sl_pct > 0.0 {
-        price_off(ltp, side, -manual_sl_pct / 100.0)
-    } else if (settings.ai_sl || settings.sl_auto) && !settings.manual_sl && !settings.manual_trail_sl && ai_sl > 0.0 {
+    // Overall SL (manual SL %) removed from the backend; the UI control is kept
+    // for layout compatibility only and no longer arms any stop.
+    let sl = if (settings.ai_sl || settings.sl_auto) && !settings.manual_sl && !settings.manual_trail_sl && ai_sl > 0.0 {
         ai_sl
     } else {
         0.0
@@ -24445,7 +23425,8 @@ fn levels_for_tick(
     // target.
     let mut tp = 0.0;
     if settings.rr_enabled {
-        // Risk:Reward overrides manual/AI TP: target = SL distance x Target RR.
+        // Risk:Reward overrides AI TP: target = SL distance x Target RR,
+        // anchored to the executed entry reference. Triggers on gross LTP.
         let rr = if settings.rr_value > 0.0 { settings.rr_value } else { 2.0 };
         let risk = (ltp - sl).abs();
         if sl > 0.0 && risk > 0.0 {
@@ -25072,10 +24053,41 @@ fn final_scan(d: &RtDoc, closed: &[Value], charges_on: bool) -> Vec<Value> {
     final_scan_from_agg(d, &agg, charges_on)
 }
 
+/// Extract `(securityId, exchangeSegment)` legs from raw position/holding rows.
+/// Accepts the numeric or string `securityId` Dhan returns and the given
+/// exchange field name (`exchangeSegment` for positions, `exchange` for
+/// holdings).
+fn legs_from_rows(rows: &[Value], exch_field: &str) -> Vec<(i64, String)> {
+    rows.iter()
+        .filter_map(|p| {
+            let sid = p
+                .get("securityId")
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    p.get("securityId")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                })
+                .unwrap_or(0);
+            let exch = p
+                .get(exch_field)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if sid > 0 && !exch.is_empty() {
+                Some((sid, exch))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Enrich raw Dhan positions with LTP and P&L (old `/api/account` parity) so the
 /// "Running Trades (Dhan open positions)" panel shows the same buy-avg / LTP /
-/// P&L / P&L% columns as the Python app. LTP is taken from the live engine feed
-/// by security id; when unavailable we fall back to Dhan's unrealizedProfit.
+/// P&L / P&L% columns as the Python app. LTP comes ONLY from the live container
+/// (passed in `ltp_map`); with no live quote the row shows 0 / 0 - it never
+/// reconstructs a mark from the broker's stored `unrealizedProfit` or `buyAvg`.
 fn enrich_broker_positions(rows: &[Value], ltp_map: &HashMap<i64, f64>) -> Vec<Value> {
     rows.iter()
         .map(|p| {
@@ -25087,16 +24099,7 @@ fn enrich_broker_positions(rows: &[Value], ltp_map: &HashMap<i64, f64>) -> Vec<V
             let live_ltp = ltp_map.get(&sid).copied().filter(|v| *v > 0.0);
             let (ltp, pnl) = match live_ltp {
                 Some(l) => (l, (l - buy_avg) * qty as f64 * mult),
-                None => {
-                    let pnl = jf(p, "unrealizedProfit");
-                    let denom = qty as f64 * mult;
-                    let ltp = if buy_avg > 0.0 && denom.abs() > 0.0 {
-                        buy_avg + pnl / denom
-                    } else {
-                        0.0
-                    };
-                    (ltp, pnl)
-                }
+                None => (0.0, 0.0),
             };
             let base = (buy_avg * qty as f64).abs();
             let pnl_pct = if base > 0.0 { pnl / base * 100.0 } else { 0.0 };
@@ -25210,12 +24213,15 @@ fn pnl_match_value(
             .get(&sid)
             .copied()
             .filter(|v| *v > 0.0)
-            .unwrap_or_else(|| jf(p, "ltp"));
-        let ltp = if ltp > 0.0 { ltp } else { entry };
-        let pnl = if is_buy {
-            (ltp - entry) * qty as f64
+            .unwrap_or(0.0);
+        let pnl = if ltp > 0.0 {
+            if is_buy {
+                (ltp - entry) * qty as f64
+            } else {
+                (entry - ltp) * qty as f64
+            }
         } else {
-            (entry - ltp) * qty as f64
+            0.0
         };
         let signed = if is_buy { qty } else { -qty };
         let key = pnl_match_key(p);
@@ -25376,10 +24382,12 @@ fn pnl_match_value(
 pub async fn pnl_match_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
     let connected = rt.dhan.is_connected().await;
     let broker = rt.dhan.positions_snapshot();
-    let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
     let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
     let session_start = display_session_start(&rt.closed_store.agg());
     let session_closed = rt.closed_store.session_rows_newest_first(session_start);
+    let mut legs = legs_from_rows(&d.positions, "exchangeSegment");
+    legs.extend(legs_from_rows(&session_closed, "exchangeSegment"));
+    let ltp_map = rt.container_ltp_map(&legs);
     Json(pnl_match_value(
         rt.paper,
         &d.positions,
@@ -25427,7 +24435,7 @@ fn fno_expiry_info() -> Value {
 /// estimated with Black-Scholes (entry IV when solvable, chain ATM IV as the
 /// fallback) and anchored to the real entry price. This is what stops a target
 /// that is technically ahead from being attached when the option's expected
-/// move cannot even cover brokerage/STT/slippage.
+/// move cannot even cover brokerage/STT/charges.
 fn target_econ(
     plan: &Value,
     side: &str,
@@ -25436,8 +24444,6 @@ fn target_econ(
     entry: f64,
     qty: f64,
     spot: f64,
-    paper: bool,
-    slip_bps: f64,
 ) -> Value {
     let dir = plan.get("direction").and_then(|v| v.as_i64()).unwrap_or(0);
     let target = plan.get("target").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -25481,8 +24487,8 @@ fn target_econ(
         // Futures / linear exposure: one point of underlying is one point of P&L.
         ((entry + (target - spot)).max(0.01), (entry + (stop - spot)).max(0.01))
     };
-    let target_fill = if paper { slipped_price(target_exit, false, slip_bps) } else { target_exit };
-    let stop_fill = if paper { slipped_price(stop_exit, false, slip_bps) } else { stop_exit };
+    let target_fill = target_exit;
+    let stop_fill = stop_exit;
     let gross_profit = (target_fill - entry) * qty;
     let gross_loss = (stop_fill - entry) * qty;
     let charges_profit = compute_charges_for_trade(
@@ -25546,7 +24552,7 @@ fn target_econ(
 /// ahead of the underlying. If the target was already crossed before the plan
 /// was attached (common after a 5-minute candle refresh or a retroactive attach
 /// on an old trade) the exit would fire on the very next tick and bank nothing
-/// but charges/slippage. Require a real remaining gap, scaled by ATR when the
+/// but charges. Require a real remaining gap, scaled by ATR when the
 /// plan carries one.
 fn target_plan_gap_ok(plan: &Value, exposure: i32, spot: f64) -> bool {
     if !spot.is_finite() || spot <= 0.0 {
@@ -25620,7 +24626,16 @@ fn target_research_verdict(plan: &Value, exposure: i32, min_conf: f64, spot: f64
 /// the position at entry; when it is missing we still explain why the engine is
 /// not showing an active target (cache cold, opposite direction, low confidence
 /// or auto-cut switched off) instead of leaving the operator guessing.
-fn target_lab_view(p: &Value, settings: &Settings, ltp_map: &HashMap<i64, f64>, paper: bool) -> Value {
+fn target_lab_view(p: &Value, settings: &Settings, ltp_map: &HashMap<i64, f64>) -> Value {
+    target_lab_view_inner(p, settings, ltp_map, false)
+}
+
+fn target_lab_view_inner(
+    p: &Value,
+    settings: &Settings,
+    ltp_map: &HashMap<i64, f64>,
+    use_attached: bool,
+) -> Value {
     let side = js(p, "side");
     let symbol = js(p, "tradingSymbol");
     let exch = js(p, "exchangeSegment");
@@ -25630,13 +24645,16 @@ fn target_lab_view(p: &Value, settings: &Settings, ltp_map: &HashMap<i64, f64>, 
         .get("targetPlan")
         .filter(|v| v.is_object())
         .cloned();
-    let mut plan = attached.clone();
+    // Live view (use_attached=false) reads ONLY the fresh Target Lab plan; a
+    // frozen stored plan is never displayed as current. The closed-ledger audit
+    // view passes use_attached=true to show the plan that drove a past exit.
+    let mut plan = if use_attached { attached.clone() } else { None };
     let mut status = "NO_PLAN";
     if !settings.target_auto_on {
         status = "OFF";
     } else if !side.eq_ignore_ascii_case("BUY") || exposure == 0 {
         status = "BUY_ONLY";
-    } else if let Some(plan) = attached.as_ref() {
+    } else if let Some(plan) = plan.as_ref() {
         let exp = plan.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
         status = if exp > 0 && now_ms() > exp { "EXPIRED" } else { "ACTIVE" };
     } else if let Some(current) = crate::target::plan_for_underlying(&underlying) {
@@ -25681,24 +24699,17 @@ fn target_lab_view(p: &Value, settings: &Settings, ltp_map: &HashMap<i64, f64>, 
     let entry = jf(p, "fillPrice").max(jf(p, "entry"));
     let qty = jf(p, "filledQty").max(jf(p, "qty"));
     let econ = if exposure == dir as i32 {
-        // Attached plans carry the P&L estimate frozen at entry; recompute only
-        // for preview rows or legacy positions that predate the field.
-        p.get("targetEcon")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or_else(|| {
-                target_econ(
-                    &plan,
-                    &side,
-                    &symbol,
-                    &js(p, "instrument"),
-                    entry,
-                    qty,
-                    spot,
-                    paper,
-                    settings.paper_slippage_bps,
-                )
-            })
+        // Always recomputed live from current entry/spread/spot; never reuse a
+        // frozen entry-time estimate.
+        target_econ(
+            &plan,
+            &side,
+            &symbol,
+            &js(p, "instrument"),
+            entry,
+            qty,
+            spot,
+        )
     } else {
         Value::Null
     };
@@ -25746,7 +24757,7 @@ fn closed_target_lab_view(c: &Value, settings: &Settings) -> Value {
     if attached.is_none() {
         return Value::Null;
     }
-    let mut v = target_lab_view(c, settings, &HashMap::new(), false);
+    let mut v = target_lab_view_inner(c, settings, &HashMap::new(), true);
     if let Some(o) = v.as_object_mut() {
         let raw_status = o.get("status").cloned().unwrap_or(json!("CLOSED"));
         o.insert("planStatus".into(), raw_status);
@@ -25871,99 +24882,117 @@ impl RealtimeState {
     }
 }
 
-fn snap_of(rt: &RealtimeState) -> Value {
-    // The per-second snapshot must stay small: shipping the whole closed ledger
-    // (thousands of rows, ~1MB) on a 1s poll starves slow/tunneled links and, with
-    // the client's out-of-order guard, freezes the whole pane. Send only the
-    // newest slice here plus the total count; the UI pulls the full ledger once
-    // from `/closed` whenever that count changes.
-    const CLOSED_SNAPSHOT_SLICE: usize = 40;
+/// Full closed-trade ledger (newest first), fetched on demand by the UI instead
+/// of riding along on every 1s snapshot.
+pub async fn closed_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
+    // Same last-trading-day scope the snapshot slice and Smart P&L use, so the
+    // table and the P&L strip can never disagree after an IST midnight rollover.
+    let session_start = display_session_start(&rt.closed_store.agg());
+    let (settings, rows) = {
+        let d = rt.doc();
+        let settings = d.as_ref().map(|d| d.settings.clone());
+        let rows = rt.closed_store.session_rows_newest_first(session_start);
+        (settings, rows)
+    };
+    rt.hydrate_closed_legs(&rows);
+    let closed: Vec<Value> = rows
+        .iter()
+        .map(|c| {
+            let mut v = rt.mark_closed_live(c.clone());
+            if let Some(settings) = &settings {
+                v["targetLab"] = closed_target_lab_view(c, settings);
+            }
+            v
+        })
+        .collect();
+    let count = closed.len();
+    Json(json!({ "ok": true, "closed": closed, "count": count, "sessionStart": session_start }))
+}
 
-    // Resolve the real broker funds before taking the doc lock (it only touches
-    // the funds cache). The paper wallet needs the doc snapshot and is derived
-    // below while the lock is already held.
+/// Light live state for the engine tab. Every open trade is marked from the
+/// shared live container (its own leg only, no batch snapshot build); the heavy
+/// ledger-wide aggregates (Strategy Container, Final scan, Trade Stats) stay on
+/// their own endpoints.
+pub async fn live_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
+    use std::sync::atomic::Ordering;
+    const CLOSED_SLICE: usize = 40;
+
     let real_available = if rt.paper { 0.0 } else { rt.available_funds().unwrap_or(0.0) };
-    // Clone the doc under the lock and release it IMMEDIATELY. The heavy derived
-    // work below (strategy view / scanner targets / option resolution / stats)
-    // used to run while holding this guard for seconds, which blocked the engine
-    // loop (manage_positions) and froze every tab's marks. The clone is a plain
-    // memcpy of the doc and frees the lock for the engine.
     let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
-    // The `ltp` sid-map is only refreshed on the main engine loop, so a long
-    // scanner pass (or any REST await on that loop) makes it trail the live
-    // tick. Overlay the tick-native, segment-keyed quote cache for every open
-    // position so the executed-trade LTP / PnL shown here is always as fresh as
-    // the websocket, never a scan cycle behind. `ltp_of` reads the same cache
-    // `manage_positions` marks the ledger with, and is segment-correct (a bare
-    // sid can collide between an index and a stock).
-    for p in &d.positions {
-        let sid = ji(p, "securityId");
-        if sid <= 0 {
-            continue;
-        }
-        let live = rt.ltp_of(sid, &js(p, "exchangeSegment"));
-        if live > 0.0 {
-            ltp_map.insert(sid, live);
-        }
-    }
+    let mut legs = legs_from_rows(&d.positions, "exchangeSegment");
+    legs.extend(crate::target::watch_legs());
+    let ltp_map = rt.container_ltp_map(&legs);
     let positions: Vec<Value> = d
         .positions
         .iter()
         .map(|p| {
             let sid = ji(p, "securityId");
+            let exch = js(p, "exchangeSegment");
             let entry = jf(p, "fillPrice").max(jf(p, "entry"));
             let qty = ji(p, "qty");
             let is_buy = js(p, "side") == "BUY";
-            // The executed-trade row uses the SAME canonical mark the exit
-            // engine triggers on (`position_mark`): paper = fresh exit-side
-            // touch, live = traded LTP. Falls back to the stored LTP/entry only
-            // for rendering while the book is cold.
-            let (ltp, pnl) = match rt.position_mark(p) {
-                Some((mark, gross)) => (mark, gross),
-                None => {
-                    let stored = jf(p, "ltp");
-                    let mark = if stored > 0.0 { stored } else { entry };
-                    let gross = if is_buy {
-                        (mark - entry) * qty as f64
-                    } else {
-                        (entry - mark) * qty as f64
-                    };
-                    (mark, gross)
+            let key = crate::market::quote_key(sid, &exch);
+            let q = if sid > 0 && !exch.is_empty() {
+                if rt.dhan.market.is_tick_sourced(&key) {
+                    rt.dhan.market.container_get(&key)
+                } else {
+                    None
                 }
+            } else {
+                None
             };
+            // Screen mark: the live container LTP only. With no live quote the
+            // mark is 0 (no stored `ltp` / entry fallback).
+            let screen = q.as_ref().and_then(|v| {
+                let px = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                if px > 0.0 { Some(px) } else { None }
+            });
+            let mark = screen.unwrap_or(0.0);
+            let gross = if mark > 0.0 {
+                if is_buy {
+                    (mark - entry) * qty as f64
+                } else {
+                    (entry - mark) * qty as f64
+                }
+            } else {
+                0.0
+            };
+            let (chg, chg_pct) = q
+                .as_ref()
+                .and_then(|v| {
+                    let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let close = v.get("close").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    if ltp > 0.0 && close > 0.0 {
+                        let c = ltp - close;
+                        Some((round2(c), round2(c / close * 100.0)))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or((0.0, 0.0));
             let mut v = p.clone();
-            v["ltp"] = json!(round2(ltp));
-            v["pnl"] = json!(round2(pnl));
-            // Live premium change (sign + %) so the running list shows whether the
-            // option's premium is currently plus or minus.
-            let (chg, chg_pct) = rt.quote_change(sid, &js(p, "exchangeSegment"));
+            v["ltp"] = json!(round2(mark));
+            v["pnl"] = json!(round2(gross));
             v["ltpChange"] = json!(chg);
             v["ltpChangePct"] = json!(chg_pct);
-            v["targetLab"] = target_lab_view(p, &d.settings, &ltp_map, rt.paper);
-            // The per-position `entryFilters` list (hundreds of filter keys) is
-            // never rendered by the UI; it only inflated every 1s snapshot by
-            // several KB per open trade. Drop it from the wire payload (the
-            // saved state keeps it for the exit engine).
+            v["targetLab"] = target_lab_view(p, &d.settings, &ltp_map);
             if let Some(obj) = v.as_object_mut() {
                 obj.remove("entryFilters");
             }
             v
         })
         .collect();
-    // Trading tabs show the LAST TRADING DAY's closed trades (the newest IST day
-    // with a close, falling back to today); the full ledger stays in the
-    // append-only archive for the Trade Stats tabs and the paper wallet, so the
-    // 1s snapshot never clones or rescans it.
+
     let closed_agg = rt.closed_store.agg();
     let day_start_today = ist_day_start_ms();
     let session_start = display_session_start(&closed_agg);
     let (closed_total, closed_rows) =
-        rt.closed_store.session_count_and_newest(session_start, CLOSED_SNAPSHOT_SLICE);
+        rt.closed_store.session_count_and_newest(session_start, CLOSED_SLICE);
+    rt.hydrate_closed_legs(&closed_rows);
     let closed: Vec<Value> = closed_rows
         .iter()
         .map(|c| {
-            let mut v = c.clone();
+            let mut v = rt.mark_closed_live(c.clone());
             v["targetLab"] = closed_target_lab_view(c, &d.settings);
             v
         })
@@ -25971,23 +25000,22 @@ fn snap_of(rt: &RealtimeState) -> Value {
     let charges_on = rt.paper && d.settings.broker_charges;
     let smart = smart_stats_for_day(&closed_agg, session_start, &positions, charges_on);
     let funds = rt.funds.lock().map(|f| f.clone()).unwrap_or(json!({}));
-    let broker_positions_raw = rt.broker_positions.lock().map(|p| p.clone()).unwrap_or_default();
+    let broker_positions_raw = rt
+        .broker_positions
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default();
     let broker_positions = enrich_broker_positions(&broker_positions_raw, &ltp_map);
-    let broker_holdings = rt.broker_holdings.lock().map(|h| h.clone()).unwrap_or_default();
-    let movers = rt.movers_cache.lock().map(|g| g.1.clone()).unwrap_or(Value::Null);
+    let broker_holdings = rt
+        .broker_holdings
+        .lock()
+        .map(|h| h.clone())
+        .unwrap_or_default();
     let picked_strikes_all = rt
         .picked_strikes
         .lock()
         .map(|g| g.1.clone())
         .unwrap_or_default();
-    // Paper Trade 2: the picked-strikes readout is the NIFTY-trend universe, so
-    // show only the committed side for every operator-added index. The engine's
-    // run set is already pinned, but an opposite-side strike row in this panel
-    // would mislead the operator (and the running-strategies mirror below).
-    // Picked-readout de-dup: two independent scanners (e.g. Top Movers and the
-    // NIFTY-trend pass) can resolve the SAME option contract. Showing it twice
-    // made one underlying look like it had "two strikes picked", so keep the
-    // first row per concrete security id.
     let mut seen_picks = std::collections::HashSet::new();
     let picked_strikes: Vec<Value> = if rt.nifty_index_owned(&d.settings) {
         let allowed = rt.nifty_index_side(&d.settings);
@@ -26012,18 +25040,18 @@ fn snap_of(rt: &RealtimeState) -> Value {
             .filter(|r| seen_picks.insert(ji(r, "securityId")))
             .collect()
     };
-    let final_list = final_scan_from_agg(&d, &closed_agg, charges_on);
-    // NIFTY trend readout for the engine header: the direction the assigned
-    // straight-line indicators produced and the bullish/bearish filter split,
-    // plus a per-leg active flag so the "Run Strategy In" status can show both
-    // legs at once when a bullish and a bearish line are both present.
+
     let nifty_bull = rt.nifty_bull_filters.lock().map(|g| g.clone()).unwrap_or_default();
     let nifty_bear = rt.nifty_bear_filters.lock().map(|g| g.clone()).unwrap_or_default();
     let nifty_bull_active = !nifty_bull.is_empty();
     let nifty_bear_active = !nifty_bear.is_empty();
     let nifty_votes = rt.nifty_votes.lock().map(|g| g.clone()).unwrap_or(Value::Null);
     let nifty_sideways = rt.nifty_sideways.load(Ordering::Relaxed);
-    let nifty_sideways_read = rt.nifty_sideways_read.lock().map(|g| g.clone()).unwrap_or(Value::Null);
+    let nifty_sideways_read = rt
+        .nifty_sideways_read
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or(Value::Null);
     let nifty_trend = json!({
         "on": d.settings.nifty_trend_on,
         "tf": trend_timeframe(&d.settings),
@@ -26037,15 +25065,8 @@ fn snap_of(rt: &RealtimeState) -> Value {
         "bothActive": nifty_bull_active && nifty_bear_active,
         "votes": nifty_votes,
     });
-    // Surface the timeframe the engine will actually run each strategy on (the
-    // 1min/5min checkboxes + Multi-TF confirm override), so the Running
-    // Strategies view matches the live evaluation.
+
     let strat_legs = rt.strat_legs.lock().map(|m| m.clone()).unwrap_or_default();
-    // Indicator-filters mode has no saved strategies: the run set is the
-    // scanner universe expanded into synthetic strategies. Publish those rows
-    // too, otherwise "Running Strategies (Indicator filter based)" stays empty
-    // until the first fill and the operator cannot see/open the chart each
-    // strategy is actually running on.
     let mut view_strategies: Vec<Strategy> = if d.settings.filter_mode {
         d.strategies
             .iter()
@@ -26055,16 +25076,8 @@ fn snap_of(rt: &RealtimeState) -> Value {
     } else {
         d.strategies.clone()
     };
-    // The scanner readout ("Picked Strikes") is the selected strike universe on
-    // EVERY tab, but the engine's run set (`scanner_targets`) can still be
-    // waiting for a direction (Paper 2 trend-owned indices/commodities) or for
-    // a filter side before it builds those same underlyings. Mirror each picked
-    // underlying+side as one synthetic strategy so "Running Strategies" never
-    // stays blank while "Picked Strikes" is showing strikes on another tab.
-    // Trend-owned instruments are pinned to their committed side, so the
-    // opposite option leg must not be mirrored: it is not in the run set.
-    let trend_sides: std::collections::HashMap<i64, bool> = {
-        let mut m = std::collections::HashMap::new();
+    let trend_sides: HashMap<i64, bool> = {
+        let mut m = HashMap::new();
         if rt.indices_commodities_only() {
             let mut payloads: Vec<Value> = Vec::new();
             if rt.allows_indices() && d.settings.index_trend_on {
@@ -26138,13 +25151,14 @@ fn snap_of(rt: &RealtimeState) -> Value {
                 lot,
                 group: String::new(),
                 manual: false,
-                movers_leg: matches!(js(r, "source").to_ascii_lowercase().as_str(), "top movers" | "liquid f&o"),
+                movers_leg: matches!(
+                    js(r, "source").to_ascii_lowercase().as_str(),
+                    "top movers" | "liquid f&o"
+                ),
                 liquid_leg: js(r, "source").eq_ignore_ascii_case("liquid f&o"),
             });
         }
     }
-    // Paper Trade 2: keep the running-strategies readout on the committed side
-    // too (covers a stale saved scan row as well as the picked-strikes mirror).
     if rt.nifty_index_owned(&d.settings) {
         let allowed = rt.nifty_index_side(&d.settings);
         let ids: std::collections::HashSet<i64> =
@@ -26160,19 +25174,11 @@ fn snap_of(rt: &RealtimeState) -> Value {
                 None => engine_tf(&d.settings, s),
             };
             v["engineTf"] = json!(tf);
-            // "Strategy should be run in" / "Trade should be executed in" routing
-            // for this strategy, plus the premium contracts the engine last
-            // resolved for each, so the Running Strategies view can show (and
-            // open) the exact chart the strategy runs and trades on.
             let run_mode = run_mode_of(s, &d.settings);
             let trade_mode = trade_mode_of(s, &d.settings);
             v["runMode"] = json!(run_mode);
             v["tradeMode"] = json!(trade_mode);
             let cached = strat_legs.get(&s.id);
-            // Run leg must match the run mode: "spot" publishes the underlying
-            // spot chart (an option-instrument strategy maps back to its
-            // underlying; everything else uses its own instrument), premium/both
-            // reuse the engine-cached premium resolution.
             let mut run_leg = if run_mode == "spot" {
                 let own = underlying_strategy(s).unwrap_or_else(|| s.clone());
                 Some(json!({
@@ -26184,32 +25190,34 @@ fn snap_of(rt: &RealtimeState) -> Value {
             } else {
                 cached.and_then(|l| l.get("run")).cloned()
             };
-            // Synthetic scanner rows only render their Run chart; skip the
-            // premium trade-leg resolution (the Picked Strikes list carries it).
-            let mut trade_leg = if s.synthetic { None } else { cached.and_then(|l| l.get("trade")).cloned() };
-            // Before the engine's first premium evaluation/entry, resolve the
-            // ATM contract synchronously (scrip master only, no REST) so the
-            // view still names a concrete premium chart instead of "resolving".
+            let mut trade_leg = if s.synthetic {
+                None
+            } else {
+                cached.and_then(|l| l.get("trade")).cloned()
+            };
             let wants_premium = |m: &str| m == "premium" || m == "both";
             if (run_leg.is_none() && wants_premium(&run_mode))
                 || (!s.synthetic && trade_leg.is_none() && wants_premium(&trade_mode))
             {
-                // ATM strike needs the underlying spot, not an option's own premium.
                 let (spot_sid, spot_seg) = match underlying_strategy(s) {
                     Some(u) => (u.security_id, u.exchange_segment),
                     None => (s.security_id, s.exchange_segment.clone()),
                 };
-                let spot = rt.ltp_of(spot_sid, &spot_seg);
-                // Manual Strike Select resolves from the scrip master alone, so it
-                // can still name the contract before any live quote arrives.
+                let spot = {
+                    let key = crate::market::quote_key(spot_sid, &spot_seg);
+                    if !rt.dhan.market.is_tick_sourced(&key) {
+                        0.0
+                    } else {
+                        rt.dhan
+                            .market
+                            .container_get(&key)
+                            .and_then(|v| v.get("ltp").and_then(|x| x.as_f64()))
+                            .unwrap_or(0.0)
+                    }
+                };
                 if spot > 0.0 || d.settings.manual_strikes_enabled {
                     let mut base = rt.resolve_option_strategy(s, spot, &d.settings, true, false);
                     if base.is_none() {
-                        // Display fallback: until the Leg Book freezes a +green
-                        // strike the strict resolver withholds the contract, but
-                        // the Running view must still open the operator's chosen
-                        // premium chart. Resolve the nearest ATM with both
-                        // preferences off (view only, never an order).
                         let mut display = d.settings.clone();
                         display.only_positive = false;
                         display.fastest_rising = false;
@@ -26240,16 +25248,14 @@ fn snap_of(rt: &RealtimeState) -> Value {
             v
         })
         .collect();
-    // Live AI-trader picks (old AST activeStrategies) so the Running view can
-    // mirror the engine's exact run set.
-    let ai_picks: Vec<String> = if d.settings.ai_pick { ai_pick_ids(&d, &closed_agg) } else { Vec::new() };
-    // Per-engine broker routing readout for the Order Placement Method block:
-    // the saved ticks, plus which brokers are deliverable right now (ON + fully
-    // configured in Broker Settings) so the UI can grey out the rest.
+    let ai_picks: Vec<String> = if d.settings.ai_pick {
+        ai_pick_ids(&d, &closed_agg)
+    } else {
+        Vec::new()
+    };
     let route_view = {
         let usable = crate::brokers::enabled_configured();
         let settings_touched = crate::brokers::any_configured();
-        // Paper books never send a real order, so they report no route.
         let resolved = if rt.paper {
             Vec::new()
         } else {
@@ -26263,12 +25269,7 @@ fn snap_of(rt: &RealtimeState) -> Value {
             "catalog": crate::brokers::catalog_json(),
         })
     };
-    // Live scanner (Top Movers) auto side has been removed.
-    let auto_side: Option<String> = None;
     let margin_available = if rt.paper {
-        // Budget basis = wallet BEFORE locked margin; `margin_info_from` then
-        // subtracts the running trades' locked margin exactly once to show the
-        // remaining available amount.
         paper_wallet_from_realized(
             paper_base_of(rt.engine_id()),
             closed_agg.realized(d.settings.broker_charges),
@@ -26276,17 +25277,32 @@ fn snap_of(rt: &RealtimeState) -> Value {
     } else {
         real_available
     };
-    // Settlement-aware budget (loss immediate, profit credited next day) for the
-    // margin bar. Computed from the held snapshot; never re-lock the doc here.
     let margin_budget = {
         let cap = crate::shared_margin::cap_for(rt.engine_id()).unwrap_or(0.0);
         if rt.paper {
-            (cap + paper_pool_pnl_from_agg(&closed_agg, d.settings.broker_charges, day_start_today)).max(0.0)
+            (cap + paper_pool_pnl_from_agg(&closed_agg, d.settings.broker_charges, day_start_today))
+                .max(0.0)
         } else {
             cap
         }
     };
-    json!({
+    let logs: Vec<Value> = d
+        .logs
+        .iter()
+        .rev()
+        .take(200)
+        .map(|e| {
+            let mut v = e.clone();
+            if let Some(m) = v.get("msg").and_then(|x| x.as_str()) {
+                if m.chars().count() > 500 {
+                    let cut: String = m.chars().take(500).collect();
+                    v["msg"] = json!(format!("{cut}..."));
+                }
+            }
+            v
+        })
+        .collect();
+    Json(json!({
         "ok": true,
         "settings": d.settings,
         "method": d.method,
@@ -26301,176 +25317,36 @@ fn snap_of(rt: &RealtimeState) -> Value {
         "armed": d.armed,
         "engineOn": d.engine_on,
         "autoLots": d.auto_lots,
-        // The Condition Log only renders these lines; a single historical
-        // message can carry a multi-KB indicator dump. Clamp each line's text
-        // on the wire (the saved state keeps the full line) so the 1s poll stays
-        // small even when old verbose rows are still in the ring.
-        "logs": d
-            .logs
-            .iter()
-            .rev()
-            .take(200)
-            .map(|e| {
-                let mut v = e.clone();
-                if let Some(m) = v.get("msg").and_then(|x| x.as_str()) {
-                    if m.chars().count() > 500 {
-                        let cut: String = m.chars().take(500).collect();
-                        v["msg"] = json!(format!("{cut}..."));
-                    }
-                }
-                v
-            })
-            .collect::<Vec<Value>>(),
-        // Process-wide Dhan 429 timeline (one account / one data gate). Rides
-        // the snapshot so the Paper Trade 1 "Rate Limit Log" panel stays in
-        // sync without a second poll.
+        "logs": logs,
         "rateLimit": rt.dhan.rate_limit_snapshot(),
         "stats": smart,
         "selected": d.selected,
         "aiPicks": ai_picks,
-        "staging": d.staging,
-        "stagingAuto": d.staging_auto,
-        "final": final_list,
-        "container": container_stats_from_agg(&closed_agg, &d.strategies, charges_on),
         "funds": funds,
         "brokerPositions": broker_positions,
         "holdings": broker_holdings,
-        "movers": movers,
-        "niftyPicks": rt.nifty_picks.lock().map(|g| g.1.clone()).unwrap_or(Value::Null),
         "niftyTrend": nifty_trend,
         "scanCycle": rt.scan_cycle_status(d.engine_on, &d.settings),
         "blockers": rt.blockers_snapshot(30 * 60 * 1000),
         "orderRate": order_rate::status_json(),
         "niftyFlip": rt.nifty_flip.lock().map(|g| g.clone()).unwrap_or(Value::Null),
+        "niftyPicks": rt.nifty_picks.lock().map(|g| g.1.clone()).unwrap_or(Value::Null),
         "indexTrendStatus": rt.index_trend_status.lock().map(|g| g.clone()).unwrap_or(Value::Null),
         "commTrendStatus": rt.comm_trend_status.lock().map(|g| g.clone()).unwrap_or(Value::Null),
         "stockTrendStatus": rt.stock_trend_status.lock().map(|g| g.clone()).unwrap_or(Value::Null),
         "stockTrend": rt.stock_trend_picks.lock().map(|g| g.1.clone()).unwrap_or(Value::Null),
-        "autoSide": auto_side,
+        "autoSide": Value::Null,
         "strikes": picked_strikes,
         "fnoExpiries": fno_expiry_info(),
-    })
+    }))
 }
 
-/// Panic-safe reset for the per-engine `snap_building` single-flight latch.
-/// A snapshot build runs on the blocking pool; if `snap_of` ever PANICS (a bad
-/// row, an unexpected shape), the explicit `store(false)` at the end of the
-/// closure is skipped, so the latch stays `true` forever and that tab's cache
-/// never rebuilds again - the UI silently freezes with stale P&L/data ("ruk
-/// gaya"). Holding the flag in a guard whose Drop runs during unwinding clears
-/// the latch even on panic, so the next poll can retry instead of wedging.
-struct SnapBuildingGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
-impl Drop for SnapBuildingGuard {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
-pub async fn snapshot(State(rt): State<RealtimeState>) -> impl IntoResponse {
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
-    // A full snapshot build is CPU-heavy (160-300KB of derived JSON, option
-    // resolution, stats over the closed ledger). Running it inline on a tokio
-    // worker for 1-6s starved the 150ms feed flush and the engine loop, so every
-    // tab froze in lock-step. Serve a short-lived cached build and rebuild it on
-    // the blocking pool, single-flight per engine, so N open tabs cost at most
-    // one build per interval instead of N concurrent multi-second builds.
-    // The snapshot is a coarse dashboard read: a slightly longer TTL trades a
-    // little latency for far fewer multi-hundred-KB builds per second. The
-    // engine/PnL marks are still tick-native (the LTP overlay below), so a
-    // ~0.75s refresh is imperceptible while it stops N open tabs from rebuilding
-    // the derived JSON several times a second.
-    const SNAP_TTL: Duration = Duration::from_millis(750);
-    let cached = rt.snap_cache.lock().ok().and_then(|g| g.clone());
-    if let Some((at, v)) = &cached {
-        if at.elapsed() < SNAP_TTL {
-            return Json((**v).clone());
-        }
-    }
-    match cached {
-        // Stale copy in hand: return it now, refresh in the background.
-        Some((_, v)) => {
-            if !rt.snap_building.swap(true, Ordering::AcqRel) {
-                // Hold the scan-yield latch from queueing until the build
-                // finishes (incl. panic/cancel) so the heavy gate's fair queue
-                // always hands the next permit to this snapshot instead of a
-                // continuously respawning scan loop.
-                let pending = SnapshotPendingGuard::acquire();
-                let rt2 = rt.clone();
-                tokio::spawn(async move {
-                    let _pending = pending;
-                    let permit = heavy_gate().acquire_owned().await.ok();
-                    // Clears `snap_building` on normal return, panic (unwind runs
-                    // Drop) and cancellation so a bad/cancelled build can never
-                    // wedge this engine's cache latch.
-                    let _latch = SnapBuildingGuard(rt2.snap_building.clone());
-                    let t0 = Instant::now();
-                    let rt3 = rt2.clone();
-                    let built = tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        Arc::new(snap_of(&rt3))
-                    })
-                    .await
-                    .unwrap_or_else(|_| Arc::new(Value::Null));
-                    let ms = t0.elapsed().as_millis();
-                    if ms >= 500 {
-                        tracing::info!(
-                            "snapshot build {} took {}ms (heavy-gate serialised)",
-                            rt2.engine_id(),
-                            ms
-                        );
-                    }
-                    if let Ok(mut g) = rt2.snap_cache.lock() {
-                        *g = Some((Instant::now(), built));
-                    }
-                });
-            }
-            Json((*v).clone())
-        }
-        // Cold cache (first ever request): build off-runtime and wait, then seed
-        // the cache so the very next poll is served instantly.
-        None => {
-            let _pending = SnapshotPendingGuard::acquire();
-            let rt2 = rt.clone();
-            let permit = heavy_gate().acquire_owned().await.ok();
-            let built = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                Arc::new(snap_of(&rt2))
-            })
-            .await
-            .unwrap_or_else(|_| Arc::new(Value::Null));
-            if let Ok(mut g) = rt.snap_cache.lock() {
-                *g = Some((Instant::now(), built.clone()));
-            }
-            Json((*built).clone())
-        }
-    }
-}
-
-/// Full closed-trade ledger (newest first), fetched on demand by the UI instead
-/// of riding along on every 1s snapshot.
-pub async fn closed_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
-    // Same last-trading-day scope the snapshot slice and Smart P&L use, so the
-    // table and the P&L strip can never disagree after an IST midnight rollover.
-    let session_start = display_session_start(&rt.closed_store.agg());
-    let (settings, rows) = {
-        let d = rt.doc();
-        let settings = d.as_ref().map(|d| d.settings.clone());
-        let rows = rt.closed_store.session_rows_newest_first(session_start);
-        (settings, rows)
-    };
-    let closed: Vec<Value> = rows
-        .iter()
-        .map(|c| {
-            let mut v = c.clone();
-            if let Some(settings) = &settings {
-                v["targetLab"] = closed_target_lab_view(c, settings);
-            }
-            v
-        })
-        .collect();
-    let count = closed.len();
-    Json(json!({ "ok": true, "closed": closed, "count": count, "sessionStart": session_start }))
+pub async fn settings_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
+    let settings = rt
+        .doc()
+        .map(|d| serde_json::to_value(&d.settings).unwrap_or_else(|_| json!({})))
+        .unwrap_or_else(|| json!({}));
+    Json(json!({ "ok": true, "settings": settings }))
 }
 
 pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -> impl IntoResponse {
@@ -26663,7 +25539,11 @@ pub async fn settings_post(State(rt): State<RealtimeState>, Json(v): Json<Value>
             },
         );
     }
-    Json(json!({ "ok": true }))
+    let settings = rt
+        .doc()
+        .map(|d| serde_json::to_value(&d.settings).unwrap_or_else(|_| json!({})))
+        .unwrap_or_else(|| json!({}));
+    Json(json!({ "ok": true, "settings": settings }))
 }
 
 pub async fn method_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -> impl IntoResponse {
@@ -26698,7 +25578,7 @@ pub async fn strategies_post(State(rt): State<RealtimeState>, Json(v): Json<Valu
         }
     }
     rt.save();
-    Json(snap_of(&rt))
+    Json(json!({ "ok": true }))
 }
 
 pub async fn strategy_delete(State(rt): State<RealtimeState>, Json(v): Json<Value>) -> impl IntoResponse {
@@ -26885,8 +25765,7 @@ pub async fn entry_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -
 
 pub async fn close_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -> impl IntoResponse {
     let id = js(&v, "id");
-    let ltp = rt.position_ltp(&id);
-    let price = if jf(&v, "price") > 0.0 { jf(&v, "price") } else { ltp };
+    let price = jf(&v, "price");
     match rt.close_position(&id, "MANUAL", price).await {
         Ok(_) => Json(json!({ "ok": true })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
@@ -26948,9 +25827,6 @@ pub async fn reset_post(State(rt): State<RealtimeState>, Json(v): Json<Value>) -
     if what == "all" {
         rt.clear_blockers();
         if let Ok(mut m) = rt.last_sig.lock() {
-            m.clear();
-        }
-        if let Ok(mut m) = rt.atr_cache.lock() {
             m.clear();
         }
         if let Ok(mut m) = rt.et_pending.lock() {
@@ -27042,8 +25918,8 @@ fn build_chart_lines(
             .get(&sid)
             .copied()
             .filter(|v| *v > 0.0)
-            .unwrap_or_else(|| jf(p, "ltp"));
-        let mark = if ltp > 0.0 { ltp } else { 0.0 };
+            .unwrap_or(0.0);
+        let mark = ltp;
         let side = js(p, "side");
         let overall = jf(p, "overallSl");
         let tp = jf(p, "tp");
@@ -27168,7 +26044,8 @@ pub async fn chart_lines_get(
     let exch = q.get("exchangeSegment").cloned().unwrap_or_default();
     let (lines, total, count) = {
         let d = rt.doc.lock().unwrap_or_else(|e| e.into_inner());
-        let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
+        let legs = legs_from_rows(&d.positions, "exchangeSegment");
+        let ltp_map = rt.container_ltp_map(&legs);
         build_chart_lines(rt.paper, sid, &exch, &d.positions, &ltp_map)
     };
     Json(json!({
@@ -27255,9 +26132,10 @@ pub async fn account_get(State(rt): State<RealtimeState>) -> impl IntoResponse {
     // for tens of seconds behind the shared account throttle.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rt.refresh()).await;
     let funds = rt.funds.lock().map(|f| f.clone()).unwrap_or(json!({}));
-    let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
     let positions = {
         let raw = rt.broker_positions.lock().map(|p| p.clone()).unwrap_or_default();
+        let legs = legs_from_rows(&raw, "exchangeSegment");
+        let ltp_map = rt.container_ltp_map(&legs);
         enrich_broker_positions(&raw, &ltp_map)
     };
     let holdings = rt.broker_holdings.lock().map(|h| h.clone()).unwrap_or_default();
@@ -27282,9 +26160,11 @@ pub async fn account_overview(State(rt): State<RealtimeState>) -> (StatusCode, J
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rt.refresh()).await;
 
     let funds = rt.funds.lock().map(|f| f.clone()).unwrap_or(json!({}));
-    let ltp_map = rt.ltp.lock().map(|m| m.clone()).unwrap_or_default();
     let raw_positions = rt.broker_positions.lock().map(|p| p.clone()).unwrap_or_default();
     let raw_holdings = rt.broker_holdings.lock().map(|h| h.clone()).unwrap_or_default();
+    let mut legs = legs_from_rows(&raw_positions, "exchangeSegment");
+    legs.extend(legs_from_rows(&raw_holdings, "exchange"));
+    let ltp_map = rt.container_ltp_map(&legs);
 
     (
         StatusCode::OK,
@@ -28215,9 +27095,9 @@ pub async fn container_get(State(rt): State<RealtimeState>) -> impl IntoResponse
 macro_rules! rt_routes {
     ($p:literal) => {
         Router::new()
-            .route(concat!($p, "/snapshot"), get(snapshot))
             .route(concat!($p, "/closed"), get(closed_get))
-            .route(concat!($p, "/settings"), post(settings_post))
+            .route(concat!($p, "/live"), get(live_get))
+            .route(concat!($p, "/settings"), get(settings_get).post(settings_post))
             .route(concat!($p, "/method"), post(method_post))
             .route(concat!($p, "/strategies"), get(strategies_get).post(strategies_post))
             .route(concat!($p, "/strategy/delete"), post(strategy_delete))
@@ -29372,6 +28252,7 @@ mod gate_tests {
             crate::market::quote_key(999_002, "NSE_EQ"),
             json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "bid_qty": 10, "ask_qty": 10, "change": 1.0, "prev_ltp": 99.0 }),
         );
+        rt.dhan.market.mark_tick_sourced(&crate::market::quote_key(999_002, "NSE_EQ"));
         let strat = Strategy {
             id: "pick:999002:CE".into(),
             name: "TESTLEG2".into(),
@@ -29463,6 +28344,7 @@ mod gate_tests {
             crate::market::quote_key(999_001, "NSE_EQ"),
             json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "bid_qty": 10, "ask_qty": 10, "change": 1.0, "prev_ltp": 99.0 }),
         );
+        rt.dhan.market.mark_tick_sourced(&crate::market::quote_key(999_001, "NSE_EQ"));
         let strat = Strategy {
             id: "pick:999001:CE".into(),
             name: "TESTLEG".into(),
@@ -29541,6 +28423,7 @@ mod gate_tests {
             crate::market::quote_key(999_003, "NSE_EQ"),
             json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "bid_qty": 10, "ask_qty": 10, "change": 1.0, "prev_ltp": 99.0 }),
         );
+        rt.dhan.market.mark_tick_sourced(&crate::market::quote_key(999_003, "NSE_EQ"));
         let strat = Strategy {
             id: "pick:999003:CE".into(),
             name: "SLAOPTIN".into(),
@@ -29604,6 +28487,7 @@ mod gate_tests {
             crate::market::quote_key(777_001, "NSE_EQ"),
             json!({ "ltp": 100.0, "bid": 99.95, "ask": 100.05, "bid_qty": 10, "ask_qty": 10, "change": 0.0, "prev_ltp": 99.0 }),
         );
+        rt.dhan.market.mark_tick_sourced(&crate::market::quote_key(777_001, "NSE_EQ"));
         let strat = Strategy {
             id: "scan:777001:CE".into(),
             name: "DELAYLEG".into(),
@@ -29999,18 +28883,29 @@ mod gate_tests {
         let market = crate::market::MarketState::new();
         let dhan = crate::broker::DhanState::new(market);
         let rt = RealtimeState::new_paper(dhan);
+        let now_ist: i64 = 7 * 86_400 + 10 * 3600;
         let log_trend = |base: f64, sign: f64| -> Vec<Candle> {
             (0..140)
                 .map(|i| {
                     let c = base + sign * 800.0 * ((i as f64) + 1.0).ln();
-                    Candle { time: i as i64 * 300_000, open: c, high: c + 1.0, low: c - 1.0, close: c, volume: 1000.0 }
+                    Candle {
+                        time: now_ist - (139 - i as i64) * 300,
+                        open: c,
+                        high: c + 1.0,
+                        low: c - 1.0,
+                        close: c,
+                        volume: 1000.0,
+                    }
                 })
                 .collect()
         };
 
         // A sustained DOWNtrend drags the BB%b line down at the right edge, so the
         // gate read is PE-location (-1) ...
-        rt.dhan.market.seed_bars(NIFTY_SEC, "IDX_I", "5min", log_trend(25000.0, -1.0));
+        let down = log_trend(25000.0, -1.0);
+        let down_last = down.last().map(|b| b.close).unwrap_or(0.0);
+        rt.dhan.market.seed_bars(NIFTY_SEC, "IDX_I", "5min", down);
+        rt.dhan.market.patch_tick(NIFTY_SEC, "IDX_I", down_last, now_ist);
         let read = rt.resolve_bbpct_trend("5min").await.expect("a falling line must read bearish");
         assert_eq!(read.2.signum(), -1);
         // ... and it never touches the committed NIFTY direction - Trend Following
@@ -30018,7 +28913,10 @@ mod gate_tests {
         assert_eq!(rt.nifty_dir.load(Ordering::Relaxed), 0);
 
         // A sustained UPtrend flips the gate read straight back to CE (+1).
-        rt.dhan.market.seed_bars(NIFTY_SEC, "IDX_I", "5min", log_trend(22000.0, 1.0));
+        let up = log_trend(22000.0, 1.0);
+        let up_last = up.last().map(|b| b.close).unwrap_or(0.0);
+        rt.dhan.market.seed_bars(NIFTY_SEC, "IDX_I", "5min", up);
+        rt.dhan.market.patch_tick(NIFTY_SEC, "IDX_I", up_last, now_ist);
         let read = rt.resolve_bbpct_trend("5min").await.expect("a rising line must read bullish");
         assert_eq!(read.2.signum(), 1);
         assert_eq!(rt.nifty_dir.load(Ordering::Relaxed), 0);
@@ -30849,90 +29747,6 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn filter_mode_snapshot_publishes_scanner_strategies_on_the_spot_run_chart() {
-        // "Running Strategies (Indicator filter based)" must list the scanner
-        // universe, not just saved strategies: filter mode runs synthetic
-        // `scan:<sid>:CE|PE` rows that never live in `d.strategies`. The
-        // snapshot publishes them with the operator's run routing (spot when
-        // "Strategy should be run in" is spot) and no premium trade leg, which
-        // belongs to the Picked Strikes list.
-        let market = crate::market::MarketState::new();
-        let dhan = crate::broker::DhanState::new(market);
-        let rt = RealtimeState::new_paper(dhan);
-        let gainer = 13061; // 360ONE (NSE_EQ EQUITY)
-        if let Ok(mut g) = rt.movers_cache.lock() {
-            *g = (now_ms(), json!({ "gainers": [{"securityId": gainer, "last": 100.0}], "losers": [] }));
-        }
-        if let Some(mut d) = rt.doc() {
-            d.settings = Settings::default();
-            d.settings.filter_mode = true;
-            d.settings.movers_on = true;
-            d.settings.filters.insert("BullSlTrend".into(), true);
-            d.strategies.clear();
-        }
-        let snap = snap_of(&rt);
-        let rows = snap["strategies"].as_array().cloned().unwrap_or_default();
-        let id = format!("scan:{}:CE", gainer);
-        let row = rows
-            .iter()
-            .find(|r| r["id"].as_str() == Some(id.as_str()))
-            .expect("scanner strategy must be published while filter mode runs it");
-        assert_eq!(row["synthetic"], json!(true));
-        assert_eq!(row["runMode"], json!("spot"), "spot routing uses the spot run chart");
-        assert_eq!(
-            row["runLeg"]["tradingSymbol"], row["tradingSymbol"],
-            "spot run leg is the underlying itself"
-        );
-        assert!(row.get("tradeLeg").is_none(), "trade chart stays in Picked Strikes");
-    }
-
-    #[tokio::test]
-    async fn picked_strikes_fill_running_strategies_when_the_run_set_is_waiting() {
-        // Paper 2's trend-owned commodities only enter `scanner_targets` after a
-        // direction commits, yet the Picked-Strikes readout already lists them.
-        // The snapshot must mirror those picked underlyings as synthetic
-        // strategies so Running Strategies is not blank on that tab.
-        let market = crate::market::MarketState::new();
-        let dhan = crate::broker::DhanState::new(market);
-        let rt = RealtimeState::new_paper2(dhan);
-        let sid = 569900; // CRUDEOIL (MCX_COMM)
-        if let Some(mut d) = rt.doc() {
-            d.settings = Settings::default();
-            d.settings.commodity_on = true;
-            d.settings.commodity_list = vec![sid];
-            d.settings.comm_trend_on = true;
-            d.settings.filters.insert("BullSlTrend".into(), true);
-            d.strategies.clear();
-        }
-        if let Ok(mut g) = rt.picked_strikes.lock() {
-            g.1 = vec![json!({
-                "securityId": 569901,
-                "underlyingSecurityId": sid,
-                "underlying": "CRUDEOIL",
-                "underlyingSegment": "MCX_COMM",
-                "underlyingInstrument": "FUTCOM",
-                "side": "CE",
-                "source": "Commodities",
-            })];
-        }
-        let snap = snap_of(&rt);
-        let rows = snap["strategies"].as_array().cloned().unwrap_or_default();
-        let id = format!("scan:{}:CE", sid);
-        let row = rows
-            .iter()
-            .find(|r| r["id"].as_str() == Some(id.as_str()))
-            .expect("a picked underlying must surface as a running strategy");
-        assert_eq!(row["synthetic"], json!(true));
-        assert_eq!(row["runMode"], json!("spot"), "comm routing follows runComm");
-        assert_eq!(row["runLeg"]["tradingSymbol"], json!("CRUDEOIL"));
-        assert!(row.get("tradeLeg").is_none(), "synthetic rows never carry a trade leg");
-        assert!(
-            rt.scanner_targets(&rt.doc().unwrap().settings).is_empty(),
-            "this test covers the waiting state: the engine run set is still empty"
-        );
-    }
-
-    #[tokio::test]
     async fn instrument_trend_pins_only_the_committed_leg() {
         // Paper 3 per-instrument trend following must never trade against its
         // own trend: a CE row arms the call leg only and a PE row the put leg
@@ -30976,14 +29790,6 @@ mod gate_tests {
         }
         let ce = format!("scan:{}:CE", sid);
         let pe = format!("scan:{}:PE", sid);
-        let ids = |snap: &Value| -> Vec<String> {
-            snap["strategies"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| r["id"].as_str().map(str::to_string))
-                .collect()
-        };
 
         // Bullish trend read: CE only.
         if let Ok(mut g) = rt.comm_trend_picks.lock() {
@@ -30992,9 +29798,6 @@ mod gate_tests {
         let out = rt.scanner_targets(&s);
         assert!(out.iter().any(|t| t.id == ce), "bullish trend must arm the CE leg");
         assert!(!out.iter().any(|t| t.id == pe), "bullish trend must never arm the PE leg");
-        let snap_ids = ids(&snap_of(&rt));
-        assert!(snap_ids.contains(&ce), "Running list must show the committed CE leg");
-        assert!(!snap_ids.contains(&pe), "Running list must not mirror the opposite PE leg");
 
         // Bearish trend read: PE only.
         if let Ok(mut g) = rt.comm_trend_picks.lock() {
@@ -31003,9 +29806,6 @@ mod gate_tests {
         let out = rt.scanner_targets(&s);
         assert!(out.iter().any(|t| t.id == pe), "bearish trend must arm the PE leg");
         assert!(!out.iter().any(|t| t.id == ce), "bearish trend must never arm the CE leg");
-        let snap_ids = ids(&snap_of(&rt));
-        assert!(snap_ids.contains(&pe), "Running list must show the committed PE leg");
-        assert!(!snap_ids.contains(&ce), "Running list must not mirror the opposite CE leg");
     }
 
     #[test]
@@ -32247,7 +31047,7 @@ mod gate_tests {
         });
         let mut quotes = HashMap::new();
         quotes.insert(13, 22560.0);
-        let v = target_lab_view(&pos, &settings, &quotes, false);
+        let v = target_lab_view_inner(&pos, &settings, &quotes, true);
         assert_eq!(v["status"], json!("ACTIVE"));
         assert_eq!(v["directionText"], json!("BUY PUT"));
         assert_eq!(v["target"], json!(22500.0));
@@ -32255,8 +31055,13 @@ mod gate_tests {
         assert_eq!(v["distance"], json!(60.0));
         assert_eq!(v["attached"], json!(true));
 
+        // Live display must NOT use the frozen stored plan: without a fresh
+        // Target Lab plan it holds at NO_PLAN.
+        let live = target_lab_view(&pos, &settings, &quotes);
+        assert_eq!(live["status"], json!("NO_PLAN"));
+
         settings.target_auto_on = false;
-        let off = target_lab_view(&pos, &settings, &quotes, false);
+        let off = target_lab_view_inner(&pos, &settings, &quotes, true);
         assert_eq!(off["status"], json!("OFF"));
     }
 
@@ -32280,8 +31085,6 @@ mod gate_tests {
             120.0,
             75.0,
             22600.0,
-            true,
-            5.0,
         );
         assert_eq!(good["ok"], json!(true));
         assert!(good["expectedProfit"].as_f64().unwrap_or(0.0) > 0.0);
@@ -32308,8 +31111,6 @@ mod gate_tests {
             0.05,
             1250.0,
             252.0,
-            true,
-            5.0,
         );
         assert_eq!(bad["ok"], json!(false));
         assert!(bad["expectedProfit"].as_f64().unwrap_or(0.0) <= 1.0);
@@ -32503,30 +31304,6 @@ mod gate_tests {
     }
 
     #[test]
-    fn charge_based_net_tp_target_freezes_mult_times_own_charges() {
-        let mut s = Settings::default();
-        assert!(!s.net_tp_charges_on);
-        assert!(net_tp_charges_target(&s, 100.0, 50.0, "BUY", "OPTIDX", "NIFTY 24000 CE").is_none());
-        s.net_tp_charges_on = true;
-        // Blank/0 multiplier means the automatic 5x of this trade's own charges.
-        let (target, charges, mult) =
-            net_tp_charges_target(&s, 100.0, 50.0, "BUY", "OPTIDX", "NIFTY 24000 CE").unwrap();
-        assert_eq!(mult, 5.0);
-        let expect = round_trip_charges(100.0, 100.0, 50.0, "BUY", "OPTIDX", "NIFTY 24000 CE", 0.0)
-            .unwrap();
-        assert!(charges > 0.0);
-        assert!((charges - round2(expect)).abs() < 0.01);
-        assert!((target - round2(5.0 * expect)).abs() < 0.01);
-        // Explicit multiplier scales the target, not the charges.
-        s.net_tp_charges_mult = 3.0;
-        let (t3, c3, m3) =
-            net_tp_charges_target(&s, 100.0, 50.0, "BUY", "OPTIDX", "NIFTY 24000 CE").unwrap();
-        assert_eq!(m3, 3.0);
-        assert_eq!(c3, charges);
-        assert!((t3 - round2(3.0 * expect)).abs() < 0.01);
-    }
-
-    #[test]
     fn trail_sl_percent_and_net_tp_are_independent_on_gross() {
         // A trade at gross 600 with peak 600: trail 20% is at 480 (hold at 600),
         // and a hard Net TP target of 550 has already fired at the touch.
@@ -32561,13 +31338,7 @@ mod gate_tests {
     }
 
     #[test]
-    fn slipped_price_is_adverse_and_never_below_floor() {
-        // BUY pays up, SELL receives down.
-        assert!(slipped_price(100.0, true, 50.0) > 100.0);
-        assert!(slipped_price(100.0, false, 50.0) < 100.0);
-        // Zero slippage is an exact price; a SELL never drops below the floor.
-        assert_eq!(slipped_price(100.0, true, 0.0), 100.0);
-        assert!(slipped_price(1.0, false, 100_000.0) >= 0.05);
+    fn paper_rejection_prng_stays_in_unit_interval() {
         // Rejection PRNG stays in [0, 1) for many seeds.
         for i in 0..1000 {
             let r = paper_rand01(paper_seed(i));
@@ -32575,30 +31346,12 @@ mod gate_tests {
         }
     }
 
-    #[test]
-    fn book_fill_lifts_the_real_ask_and_hits_the_real_bid() {
-        // BUY lifts the ASK (not the mid), SELL hits the BID, both tick-snapped
-        // after adverse slippage. No synthetic mid/cross anymore.
-        let buy = execute_at_book(99.0, 101.0, true, 0.0, 0.05).unwrap();
-        assert_eq!(buy, 101.0, "buy lifts the ask touch");
-        let sell = execute_at_book(99.0, 101.0, false, 0.0, 0.05).unwrap();
-        assert_eq!(sell, 99.0, "sell hits the bid touch");
-        // 100 bps slippage: buy 101 -> 102.01, sell 99 -> 98.01.
-        let buy_s = execute_at_book(99.0, 101.0, true, 100.0, 0.05).unwrap();
-        assert!((buy_s - 102.01).abs() < 0.051, "slipped buy {buy_s}");
-        let sell_s = execute_at_book(99.0, 101.0, false, 100.0, 0.05).unwrap();
-        assert!((sell_s - 98.01).abs() < 0.051, "slipped sell {sell_s}");
-        // A missing, zero or crossed book must refuse to fill.
-        assert!(execute_at_book(0.0, 101.0, true, 0.0, 0.05).is_none());
-        assert!(execute_at_book(99.0, 0.0, true, 0.0, 0.05).is_none());
-        assert!(execute_at_book(102.0, 101.0, true, 0.0, 0.05).is_none());
-    }
-
     fn seed_mid_ltp(rt: &RealtimeState, sid: i64, exch: &str, ltp: f64, bid: f64, ask: f64) {
         rt.dhan.market.set_quote(
             crate::market::quote_key(sid, exch),
             json!({ "ltp": ltp, "bid": bid, "ask": ask, "bid_qty": 10, "ask_qty": 10, "change": 0.0, "prev_ltp": ltp }),
         );
+        rt.dhan.market.mark_tick_sourced(&crate::market::quote_key(sid, exch));
     }
 
     fn seed_open_position(rt: &RealtimeState, id: &str, sid: i64, exch: &str, entry: f64, qty: i64, sl: f64) {
@@ -32624,83 +31377,10 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn mark_price_uses_exit_touch_for_paper_and_ltp_for_live() {
-        // One quote carries BOTH a last-traded LTP (105) and a two-sided book
-        // (108 / 112). Paper marks at the live exit-side touch: best BID for a
-        // long, best ASK for a short. Live marks at the traded LTP.
-        let paper = RealtimeState::new_paper(crate::broker::DhanState::new(
-            crate::market::MarketState::new(),
-        ));
-        seed_mid_ltp(&paper, 7_101, "NSE_FNO", 105.0, 108.0, 112.0);
-        seed_open_position(&paper, "pp1", 7_101, "NSE_FNO", 100.0, 10, 90.0);
-        assert!(
-            (paper.mark_price(7_101, "NSE_FNO", true) - 108.0).abs() < 1e-9,
-            "paper long marks to the best bid"
-        );
-        assert!(
-            (paper.open_risk_rupees() - 180.0).abs() < 1e-9,
-            "paper open risk = (bid 108 - sl 90) x 10"
-        );
-        // A short leg marks at the ask instead.
-        assert!(
-            (paper.mark_price(7_101, "NSE_FNO", false) - 112.0).abs() < 1e-9,
-            "paper short marks to the best ask"
-        );
-
-        let live = RealtimeState::new_realtime2(crate::broker::DhanState::new(
-            crate::market::MarketState::new(),
-        ));
-        seed_mid_ltp(&live, 7_101, "NSE_FNO", 105.0, 108.0, 112.0);
-        seed_open_position(&live, "pl1", 7_101, "NSE_FNO", 100.0, 10, 90.0);
-        assert!(
-            (live.mark_price(7_101, "NSE_FNO", true) - 105.0).abs() < 1e-9,
-            "live marks to last-traded LTP (same value the exits read)"
-        );
-        assert!(
-            (live.open_risk_rupees() - 150.0).abs() < 1e-9,
-            "live open risk = (ltp 105 - sl 90) x 10"
-        );
-    }
-
-    #[tokio::test]
-    async fn snapshot_marks_paper_rows_to_exit_touch_with_expected_pnl() {
-        // The displayed premium AND the running PnL use the SAME canonical mark
-        // the exit engine triggers on: the fresh exit-side touch (best BID for
-        // a long paper leg), so the row and the trigger never disagree.
-        let rt = RealtimeState::new_paper(crate::broker::DhanState::new(
-            crate::market::MarketState::new(),
-        ));
-        seed_mid_ltp(&rt, 7_201, "NSE_FNO", 105.0, 108.0, 112.0);
-        let mut s = Settings::default();
-        s.paper_slippage_bps = 10.0;
-        seed_open_position(&rt, "sp1", 7_201, "NSE_FNO", 100.0, 10, 90.0);
-        if let Some(mut d) = rt.doc() {
-            d.settings = s.clone();
-        }
-        let snap = snap_of(&rt);
-        let rows = snap["positions"].as_array().cloned().unwrap_or_default();
-        let row = rows
-            .iter()
-            .find(|r| r["id"] == json!("sp1"))
-            .expect("open position row present in snapshot");
-        let shown_ltp = row["ltp"].as_f64().unwrap_or(0.0);
-        assert!((shown_ltp - 108.0).abs() < 1e-6, "paper row shows the best bid: {shown_ltp}");
-        let expected = (108.0 - 100.0) * 10.0;
-        let shown_pnl = row["pnl"].as_f64().unwrap_or(0.0);
-        assert!(
-            (shown_pnl - expected).abs() < 0.02,
-            "paper row pnl uses the exit touch: {shown_pnl} vs {expected}"
-        );
-    }
-
-    #[tokio::test]
-    async fn paper_round_trip_books_real_book_fills_and_slippage() {
-        // End-to-end: open a paper BUY at the live best ASK then close it at the
-        // live best BID, both paying adverse slippage, tick-snapped - the same
-        // round-trip cost a real book trade pays: one full spread + 2x slippage.
-        // Book: bid 99.00 / ask 101.00 (spread 2.00) with 10 bps slippage
-        // (0.10 on 100): entry = 101.00 + 0.101 = 101.10, exit = 99.00 - 0.099
-        // = 98.90, gross = -2.20 * qty.
+    async fn paper_round_trip_books_live_ltp_fills() {
+        // End-to-end: open a paper BUY at the websocket best ASK then close it
+        // at the websocket best BID, with no extra spread/slippage adjustment.
+        // With bid 99 / ask 101 the round trip books 101 entry and 99 exit.
         let rt = RealtimeState::new_paper3(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
@@ -32713,6 +31393,7 @@ mod gate_tests {
             crate::market::quote_key(888_008, "NSE_EQ"),
             json!({ "ltp": 100.0, "bid": 99.0, "ask": 101.0, "bid_qty": 10, "ask_qty": 10, "change": 0.0, "prev_ltp": 99.0 }),
         );
+        rt.dhan.market.mark_tick_sourced(&crate::market::quote_key(888_008, "NSE_EQ"));
         let strat = Strategy {
             id: "pick:888008:CE".into(),
             name: "RTLEG".into(),
@@ -32735,7 +31416,6 @@ mod gate_tests {
             d.settings.paper_reject_pct = 0.0;
             d.settings.no_trade_sideways = false;
             d.settings.strict_entry_sla_on = false;
-            d.settings.paper_slippage_bps = 10.0;
             d.settings.broker_charges = true;
         }
         let res = rt.open_entry_inner(&strat, true, None, Some(100.0)).await;
@@ -32748,8 +31428,8 @@ mod gate_tests {
         };
         assert!(qty > 0, "position has quantity");
         assert!(
-            (entry - 101.1).abs() < 0.05,
-            "entry lifts the ask and pays slippage: {entry}"
+            (entry - 101.0).abs() < 1e-6,
+            "entry books at the live ASK: {entry}"
         );
         let res = rt.close_position(&id, "MANUAL", 100.0).await;
         assert!(res.is_ok(), "paper exit must book: {res:?}");
@@ -32766,15 +31446,14 @@ mod gate_tests {
         let net = jf(c, "netPnl");
         let charges = jf(c, "charges");
         assert!(
-            (exit - 98.9).abs() < 0.05,
-            "exit hits the bid and pays slippage: {exit}"
+            (exit - 99.0).abs() < 1e-6,
+            "exit books at the live BID: {exit}"
         );
         let expected_gross = (exit - entry) * qty as f64;
         assert!(
             (pnl - expected_gross).abs() < 0.02,
-            "pnl uses the actual book fills: {pnl} vs {expected_gross}"
+            "pnl uses the booked fill prices: {pnl} vs {expected_gross}"
         );
-        assert!(pnl < 0.0, "a flat round trip on a two-sided book costs the spread: {pnl}");
         assert!(charges >= 0.0, "charges are non-negative");
         assert!(
             net <= pnl + 0.01,
@@ -32847,16 +31526,15 @@ mod gate_tests {
     }
 
     #[tokio::test]
-    async fn paper_trigger_exit_books_fresh_bid_minus_slippage_not_trigger() {
-        // A STOP_LOSS that triggers on a gapped book must realise the real gap:
-        // the exit books at the fresh best BID - slippage, never softened back
-        // to the trigger level. Book bid 80 / ask 84, trigger 90, 10 bps.
+    async fn paper_trigger_exit_books_ws_bid_price() {
+        // A STOP_LOSS close books at the websocket-published exit-side touch
+        // (best BID for a long); the caller's price is ignored so the trigger
+        // can never book a price the live book did not offer.
         let rt = RealtimeState::new_paper(crate::broker::DhanState::new(
             crate::market::MarketState::new(),
         ));
         seed_mid_ltp(&rt, 7_301, "NSE_FNO", 84.0, 80.0, 84.0);
-        let mut s = Settings::default();
-        s.paper_slippage_bps = 10.0;
+        let s = Settings::default();
         seed_open_position(&rt, "trig1", 7_301, "NSE_FNO", 100.0, 10, 90.0);
         if let Some(mut d) = rt.doc() {
             d.settings = s;
@@ -32868,12 +31546,11 @@ mod gate_tests {
         let c = d.closed.iter().rev().find(|c| js(c, "reason") == "STOP_LOSS").expect("closed row");
         let exit = jf(c, "exit");
         assert!(
-            (exit - 79.92).abs() < 0.06,
-            "SL books the fresh bid minus slippage (gap realised), got {exit}"
+            (exit - 80.0).abs() < 1e-6,
+            "SL books the websocket best bid, got {exit}"
         );
-        assert!(exit < 90.0, "a gap through the stop must not soften to the trigger");
         let expected_pnl = (exit - 100.0) * 10.0;
-        assert!((jf(c, "pnl") - expected_pnl).abs() < 0.05, "pnl uses the gapped exit");
+        assert!((jf(c, "pnl") - expected_pnl).abs() < 0.05, "pnl uses the booked exit");
     }
 
     #[test]
@@ -32892,30 +31569,20 @@ mod gate_tests {
     }
 
     #[test]
-    fn paper_levels_anchor_to_book_fill_not_mid() {
-        // Entry fills at the real ask + slippage and every SL/TP level is built
-        // from that fill (not the mid/LTP), so a target hit stays profitable
-        // once the exit pays its own slippage from the bid.
+    fn paper_levels_anchor_to_fill_price() {
+        // Every SL/TP level is built from the booked fill price itself, not from
+        // some earlier reference price.
         let mut s = Settings::default();
-        s.paper_slippage_bps = 20.0;
         s.sl_auto = true;
         s.ai_sl = true;
         s.ai_tp_pct = true;
-        let bid = 99.8;
-        let ask = 100.2;
-        let fill = execute_at_book(bid, ask, true, s.paper_slippage_bps, 0.05).unwrap();
-        assert!(fill > ask, "entry lifts the ask and pays slippage: {fill}");
+        let fill = 100.2;
         let ai_sl = fill * 0.99;
         let (sl, tp, _, _) = levels_for(&s, &json!({}), "BUY", fill, ai_sl, fill + (fill - ai_sl) * 2.0, 0.0);
         assert!((sl - fill * 0.99).abs() < 1e-6);
         assert!((tp - (fill + (fill - sl) * 2.0)).abs() < 1e-6);
         let _ = levels_for(&s, &json!({}), "BUY", 100.0, 99.0, 102.0, 0.0);
-        assert!(tp > 102.0, "fill-anchored target sits above the mid-anchored one");
-        let exit_fill = execute_at_book(bid, ask, false, s.paper_slippage_bps, 0.05).unwrap();
-        assert!(exit_fill < bid, "exit hits the bid and pays slippage: {exit_fill}");
-        let _ = exit_fill;
-        // SL at trigger sells into the bid - slippage, never below the floor.
-        assert!(execute_at_book(bid, ask, false, 100_000.0, 0.05).unwrap() >= 0.05);
+        assert!(tp > 102.0, "fill-anchored target sits above the lower-reference one");
     }
 
     #[test]
@@ -34739,13 +33406,13 @@ mod gate_tests {
     }
 
     #[test]
-    fn paper_slice_fills_books_each_slice_at_the_slipped_mark() {
+    fn paper_slice_fills_books_each_slice_at_the_mark() {
         let (legs, avg) = paper_slice_fills(&[250, 250, 250, 250], 50.0, 100.456, 123);
         assert_eq!(legs.len(), 4);
         assert_eq!(legs[0]["qty"], json!(250));
         assert_eq!(legs[0]["lots"], json!(5.0));
         assert_eq!(legs[0]["price"], json!(100.46));
-        assert!((avg - 100.46).abs() < 1e-9, "weighted average = slipped mark");
+        assert!((avg - 100.46).abs() < 1e-9, "weighted average = mark");
         // Empty plan inert.
         let (none, avg0) = paper_slice_fills(&[], 50.0, 99.999, 0);
         assert!(none.is_empty());
@@ -35171,12 +33838,12 @@ mod gate_tests {
         assert!(rt.leg_book.lock().unwrap().contains_key(&42));
         // The saved strike is now KNOWN red in the live feed: the entry is
         // dropped so the next movers pass re-scans it.
-        if let Ok(mut q) = rt.dhan.market.quotes.lock() {
-            q.insert(
-                crate::market::quote_key(111, "NSE_FNO"),
-                json!({ "ltp": 9.0, "change": -0.5, "prev_ltp": 9.5 }),
-            );
-        }
+        let red_key = crate::market::quote_key(111, "NSE_FNO");
+        rt.dhan.market.set_quote(
+            red_key.clone(),
+            json!({ "ltp": 9.0, "change": -0.5, "prev_ltp": 9.5 }),
+        );
+        rt.dhan.market.mark_tick_sourced(&red_key);
         assert!(rt.book_leg_for(42, "2026-09-25", "CE", &green_pref).is_none());
         assert!(!rt.leg_book.lock().unwrap().contains_key(&42));
     }
@@ -35221,20 +33888,20 @@ mod gate_tests {
         // Unquoted (warming): the leg stays visible so the list is never blank.
         assert!(rt.pick_leg_readout_visible(&contract, &green_pref));
         // Genuinely +green: visible.
-        if let Ok(mut q) = rt.dhan.market.quotes.lock() {
-            q.insert(
-                crate::market::quote_key(111, "NSE_FNO"),
-                json!({ "ltp": 9.5, "change": 0.5, "prev_ltp": 9.0 }),
-            );
-        }
+        let green_key = crate::market::quote_key(111, "NSE_FNO");
+        rt.dhan.market.set_quote(
+            green_key.clone(),
+            json!({ "ltp": 9.5, "change": 0.5, "prev_ltp": 9.0 }),
+        );
+        rt.dhan.market.mark_tick_sourced(&green_key);
         assert!(rt.pick_leg_readout_visible(&contract, &green_pref));
         // Known red with "+green" enforced: hidden (the engine blocks it too).
-        if let Ok(mut q) = rt.dhan.market.quotes.lock() {
-            q.insert(
-                crate::market::quote_key(111, "NSE_FNO"),
-                json!({ "ltp": 9.0, "change": -0.5, "prev_ltp": 9.5 }),
-            );
-        }
+        let red_key = crate::market::quote_key(111, "NSE_FNO");
+        rt.dhan.market.set_quote(
+            red_key.clone(),
+            json!({ "ltp": 9.0, "change": -0.5, "prev_ltp": 9.5 }),
+        );
+        rt.dhan.market.mark_tick_sourced(&red_key);
         assert!(!rt.pick_leg_readout_visible(&contract, &green_pref));
         // No green preference: the operator's explicit ATM choice stands, red or not.
         assert!(rt.pick_leg_readout_visible(&contract, &no_pref));
@@ -35292,10 +33959,16 @@ mod gate_tests {
         assert_eq!(legs, vec![(13, "IDX_I".to_string()), (25, "IDX_I".to_string())]);
         // The key the feed cache stores indices under must match.
         assert_eq!(crate::market::quote_key(legs[0].0, &legs[0].1), "IDX_I:13");
-        // The old (buggy) NSE_EQ segment produced a plain-id key that never
-        // matched an index quote, silently dropping the user's index picks.
-        assert_eq!(crate::market::quote_key(13, "NSE_EQ"), "13");
+        // Non-index segments are namespaced by segment so an equity can never
+        // collide with an index sharing its security id.
+        assert_eq!(crate::market::quote_key(13, "NSE_EQ"), "NSE_EQ:13");
+        assert_eq!(crate::market::quote_key(13, "NSE_FNO"), "NSE_FNO:13");
         assert_ne!(crate::market::quote_key(13, "NSE_EQ"), crate::market::quote_key(13, "IDX_I"));
+        // The legacy plain-id key is still exposed as an alias for prebuilt
+        // clients, and is derived from the primary key alone.
+        assert_eq!(crate::market::legacy_quote_key(13, "NSE_EQ"), "13");
+        assert_eq!(crate::market::quote_alias("NSE_EQ:13").as_deref(), Some("13"));
+        assert_eq!(crate::market::quote_alias("IDX_I:13"), None);
     }
 
     #[test]
@@ -35818,15 +34491,6 @@ mod brain_tests {
     }
 
     #[test]
-    fn slippage_override_increases_measured_cost() {
-        let mut s = Settings::default();
-        let base = brain_plan(&trend_series(120), &s).expect("plan").cost_r;
-        s.risk_slippage_bps = 50.0;
-        let slippy = brain_plan(&trend_series(120), &s).expect("plan").cost_r;
-        assert!(slippy > base, "higher slippage must raise cost ({slippy} vs {base})");
-    }
-
-    #[test]
     fn brain_no_trade_vol_is_committed_into_settings() {
         let s = Settings::default();
         let mut plan = brain_plan(&trend_series(120), &s).expect("plan");
@@ -36285,21 +34949,6 @@ mod loss_cooldown_tests {
         }
     }
 
-    #[test]
-    fn entry_grid_reject_blocks_tick_and_spread_mismatch() {
-        // VOLTAS tick 0.05, premium 0.29, SL 10% => 0.029 pts < 0.05 tick: the
-        // exact micro-premium death the filter exists for.
-        let r = entry_grid_reject(true, 0.28, 0.29, 0.05, 10.0).expect("tick mismatch");
-        assert!(r.contains("grid mismatch"), "{r}");
-        // A healthy premium (19.30, tick 0.05, SL 10% = 1.93 pts) passes.
-        assert!(entry_grid_reject(true, 19.0, 19.30, 0.05, 10.0).is_none());
-        // Spread wider than the stop: 10% SL vs a 15% spread books a full stop
-        // on a flat premium, so it is refused before any fill.
-        let r = entry_grid_reject(true, 0.85, 1.00, 0.05, 10.0).expect("spread mismatch");
-        assert!(r.contains("spread"), "{r}");
-        // No percentage stop configured => the filter is inert.
-        assert!(entry_grid_reject(true, 0.28, 0.29, 0.05, 0.0).is_none());
-    }
 }
 
 #[cfg(test)]
@@ -36753,32 +35402,6 @@ mod closed_store_tests {
         assert_eq!(rt.doc().unwrap().closed.len(), CLOSED_RECENT_CAP);
     }
 
-    #[tokio::test]
-    async fn snapshot_ships_only_bounded_session_slice_with_full_count() {
-        let rt = RealtimeState::new_paper3(crate::broker::DhanState::new(
-            crate::market::MarketState::new(),
-        ));
-        rt.closed_store.clear();
-        for i in 0..45 {
-            rt.closed_store.append(&row(
-                &format!("sn{i}"),
-                day_start(0),
-                10.0,
-                9.0,
-                "S",
-                "MANUAL",
-            ));
-        }
-        if let Some(mut d) = rt.doc() {
-            sync_closed_doc(&mut d, &rt.closed_store);
-            d.positions.clear();
-        }
-        let snap = snap_of(&rt);
-        assert_eq!(snap["closedCount"], json!(45));
-        assert_eq!(snap["closed"].as_array().unwrap().len(), 40);
-        assert_eq!(snap["stats"]["total"], json!(45));
-    }
-
     #[test]
     fn smart_stats_uses_last_trading_day_slice_after_midnight_rollover() {
         let path = temp_archive("lastday");
@@ -36814,5 +35437,57 @@ mod closed_store_tests {
         assert_eq!(v2["realized"], json!(90.0)); // 110 - 20
         assert_eq!(v2["wins"], json!(1));
         assert_eq!(v2["losses"], json!(1));
+    }
+}
+
+#[cfg(test)]
+mod seed_queue_tests {
+    use super::*;
+
+    fn rt() -> RealtimeState {
+        let market = crate::market::MarketState::new();
+        let dhan = crate::broker::DhanState::new(market);
+        RealtimeState::new_paper(dhan)
+    }
+
+    fn queued(rt: &RealtimeState) -> Vec<(i64, bool)> {
+        let g = rt.seed_queue.lock().unwrap();
+        g.iter().map(|r| (r.sec_id, r.urgent)).collect()
+    }
+
+    #[tokio::test]
+    async fn urgent_seed_jumps_ahead_of_scanner_seeds() {
+        let rt = rt();
+        rt.request_candle_seed(101, "NSE_FNO", "OPTSTK", "5min");
+        rt.request_candle_seed(102, "NSE_FNO", "OPTSTK", "5min");
+        rt.request_candle_seed_urgent(201, "NSE_FNO", "OPTSTK", "5min");
+        assert_eq!(queued(&rt), vec![(201, true), (101, false), (102, false)]);
+    }
+
+    #[tokio::test]
+    async fn seed_requests_are_deduplicated_by_series_key() {
+        let rt = rt();
+        rt.request_candle_seed(101, "NSE_FNO", "OPTSTK", "5min");
+        rt.request_candle_seed(101, "NSE_FNO", "OPTSTK", "5min");
+        rt.request_candle_seed_urgent(101, "NSE_FNO", "OPTSTK", "5min");
+        // Still exactly ONE queued entry, now promoted to urgent.
+        assert_eq!(queued(&rt), vec![(101, true)]);
+    }
+
+    #[tokio::test]
+    async fn urgent_promotion_reorders_an_already_queued_seed() {
+        let rt = rt();
+        rt.request_candle_seed(101, "NSE_FNO", "OPTSTK", "5min");
+        rt.request_candle_seed(102, "NSE_FNO", "OPTSTK", "5min");
+        rt.request_candle_seed_urgent(102, "NSE_FNO", "OPTSTK", "5min");
+        assert_eq!(queued(&rt), vec![(102, true), (101, false)]);
+    }
+
+    #[tokio::test]
+    async fn invalid_security_id_is_ignored() {
+        let rt = rt();
+        rt.request_candle_seed(0, "NSE_FNO", "OPTSTK", "5min");
+        rt.request_candle_seed(-5, "NSE_FNO", "OPTSTK", "5min");
+        assert!(queued(&rt).is_empty());
     }
 }

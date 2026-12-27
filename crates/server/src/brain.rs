@@ -18,10 +18,9 @@ use algo_core::model::Candle;
 
 /// Round-trip cost expressed in R units (R = risk per trade in rupees).
 ///
-/// Options are the dominant case: brokerage is per order, STT lands on the sell
-/// leg, and the bid-ask spread is a real cost the backtest never sees. The model
-/// is deliberately simple and conservative - it is a gate, not an accounting
-/// ledger - so it can run inside the ranking walk.
+/// Options are the dominant case: brokerage is per order and STT lands on the
+/// sell leg. The model is deliberately simple and conservative - it is a gate,
+/// not an accounting ledger - so it can run inside the ranking walk.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CostModel {
     /// Brokerage per executed order (rupee, per leg).
@@ -32,35 +31,26 @@ pub struct CostModel {
     pub other_frac: f64,
     /// GST on (brokerage + exchange charges), e.g. 0.18.
     pub gst_frac: f64,
-    /// Expected adverse slippage per side, as a fraction of price.
-    pub slippage_frac: f64,
-    /// Half the quoted bid-ask spread, as a fraction of price.
-    pub half_spread_frac: f64,
 }
 
 impl CostModel {
-    /// Dhan-style option costs. Conservative on the spread because a wide book
-    /// is exactly where a "backtested edge" turns into a live loss.
+    /// Dhan-style option costs (brokerage, STT on sell, taxes).
     pub fn options() -> Self {
         Self {
             brokerage_per_order: 20.0,
             stt_sell_frac: 0.000625,
             other_frac: 0.0003672,
             gst_frac: 0.18,
-            slippage_frac: 0.0005,
-            half_spread_frac: 0.0008,
         }
     }
 
-    /// Futures: cheaper STT, no spread premium on liquid contracts.
+    /// Futures: cheaper STT.
     pub fn futures() -> Self {
         Self {
             brokerage_per_order: 20.0,
             stt_sell_frac: 0.0002,
             other_frac: 0.0000183,
             gst_frac: 0.18,
-            slippage_frac: 0.0004,
-            half_spread_frac: 0.0003,
         }
     }
 
@@ -79,7 +69,7 @@ impl CostModel {
         Self::futures()
     }
 
-    /// One side's all-in cost for `turnover` rupees (brokerage + tax + friction).
+    /// One side's all-in cost for `turnover` rupees (brokerage + tax).
     pub fn side_cost(&self, turnover: f64, is_sell: bool) -> f64 {
         let t = turnover.abs();
         if t <= 0.0 {
@@ -100,9 +90,7 @@ impl CostModel {
         // Entry BUY: no STT. Exit SELL: STT applies.
         let entry_c = self.side_cost(entry * q, false);
         let exit_c = self.side_cost(exit * q, true);
-        // Spread + slippage are paid on both sides as a fraction of turnover.
-        let friction = (self.slippage_frac + self.half_spread_frac) * (entry + exit) * q;
-        entry_c + exit_c + friction
+        entry_c + exit_c
     }
 
     /// Cost expressed in R units for a trade risking `risk_rupees`.
@@ -344,7 +332,7 @@ pub enum VolZone {
     Quiet,
     /// Healthy: the regime where trend systems actually work.
     Normal,
-    /// Too wild: stops get hit by noise, option spreads blow out.
+    /// Too wild: stops get hit by noise.
     Wild,
 }
 
@@ -594,23 +582,21 @@ pub struct InstrumentScore {
     pub momentum: f64,
     /// Turnover/liquidity proxy (0..1), from relative volume.
     pub liquidity: f64,
-    /// Spread penalty (0..1, 1 = tight book).
-    pub spread_quality: f64,
     /// Measured edge of the filters on THIS instrument, in R.
     pub edge_r: f64,
-    /// True when the option economics are acceptable (premium, DTE, spread).
+    /// True when the option economics are acceptable (premium, DTE).
     pub economics_ok: bool,
 }
 
 impl InstrumentScore {
-    /// Combined rank. Edge dominates, then momentum, then liquidity/spread;
+    /// Combined rank. Edge dominates, then momentum, then liquidity;
     /// an instrument that fails economics is pushed far below everything else
     /// instead of being silently dropped (so the readout still shows it).
     pub fn rank(&self) -> f64 {
         if !self.economics_ok {
             return -1.0e9;
         }
-        self.edge_r * 3.0 + self.momentum * 0.5 + self.liquidity * 0.3 + self.spread_quality * 0.2
+        self.edge_r * 3.0 + self.momentum * 0.5 + self.liquidity * 0.3
     }
 }
 
@@ -943,7 +929,6 @@ mod tests {
         let good = InstrumentScore {
             momentum: 0.5,
             liquidity: 0.8,
-            spread_quality: 0.9,
             edge_r: 0.4,
             economics_ok: true,
         };

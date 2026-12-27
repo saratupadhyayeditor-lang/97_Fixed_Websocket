@@ -123,6 +123,11 @@ impl FeedMode {
 #[derive(Debug, Clone)]
 pub enum FeedCommand {
     Subscribe(Vec<FeedSubscription>),
+    /// Re-send subscribe messages for instruments already in `subs`, so a leg
+    /// whose subscription landed silently (no ticks ever arrived) starts
+    /// streaming again on the live socket. Pure WebSocket: no reconnect, no
+    /// REST call.
+    Resubscribe(Vec<FeedSubscription>),
     Unsubscribe(Vec<FeedSubscription>),
 }
 
@@ -737,6 +742,36 @@ impl MarketFeed {
                                         .map_err(|e| DhanError::WebSocket(e.to_string()))?;
                                 }
                                 tracing_feed(&format!("feed subscribed {} more", added.len()));
+                            }
+                        }
+                        Some(FeedCommand::Resubscribe(again)) => {
+                            // Re-send the subscribe frames for instruments that
+                            // are already registered, to recover a leg whose
+                            // mid-session subscription was accepted silently
+                            // but never streamed. Deduplicated against `subs`
+                            // (keeps the registered mode) and paced like any
+                            // other subscribe so Dhan never sees a burst.
+                            let present: Vec<FeedSubscription> = subs
+                                .iter()
+                                .filter(|e| again.iter().any(|a| Self::same(e, a)))
+                                .cloned()
+                                .collect();
+                            if !present.is_empty() {
+                                let mut first = true;
+                                for msg in subscribe_grouped(&present) {
+                                    if !first {
+                                        tokio::time::sleep(SUBSCRIBE_PACE).await;
+                                    }
+                                    first = false;
+                                    write
+                                        .send(Message::Text(msg))
+                                        .await
+                                        .map_err(|e| DhanError::WebSocket(e.to_string()))?;
+                                }
+                                tracing_feed(&format!(
+                                    "feed resubscribed {} (silent-sub recovery)",
+                                    present.len()
+                                ));
                             }
                         }
                         Some(FeedCommand::Unsubscribe(old)) => {

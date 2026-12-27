@@ -2201,8 +2201,8 @@ mod tests {
     #[test]
     fn quote_ltp_uses_shared_quote_key_shape() {
         let mut q = HashMap::new();
-        q.insert("123".to_string(), json!({"ltp": 456.75}));
-        q.insert("IDX_I:9".to_string(), json!({"ltp": 100.0}));
+        q.insert(crate::market::quote_key(123, "NSE_EQ"), json!({"ltp": 456.75}));
+        q.insert(crate::market::quote_key(9, "IDX_I"), json!({"ltp": 100.0}));
         assert_eq!(quote_ltp(&q, 123, "NSE_EQ"), Some(456.75));
         assert_eq!(quote_ltp(&q, 9, "NSE_EQ"), None);
         assert_eq!(quote_ltp(&q, 9, "IDX_I"), Some(100.0));
