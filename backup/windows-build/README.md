@@ -1,8 +1,8 @@
-# Windows build — complete algo (v0.1.32, source b3472f7)
+# Windows build — complete algo (v0.1.32, source f7321da)
 
 Pre-built **Windows x86_64** binaries, cross-compiled from Linux
 (`x86_64-pc-windows-gnu`, mingw-w64) from the exact same source that is backed up
-in this repository (commit `b3472f7`, fixes `8aab2d0`). All build steps finished
+in this repository (commit `f7321da`, fixes `8aab2d0`). All build steps finished
 with **0 errors**; `cargo test --workspace` passed 612 tests (0 failed).
 
 ## Contents
@@ -16,13 +16,13 @@ with **0 errors**; `cargo test --workspace` passed 612 tests (0 failed).
 | `AlgoTradingSetup.exe` | Per-user NSIS installer (no admin/UAC) — installs the desktop app |
 | `algo-desktop-windows-x86_64-portable.exe` | Single-file launcher (self-extracts server + UI) |
 | `algo-desktop-windows-x86_64.zip` | Portable folder bundle (`algo-desktop.exe` + `algo-server.exe` + DLL + `static/`) |
-| `algo-server-windows-x86_64-b3472f7.zip` | Server-only bundle (`algo-server.exe` + `static/`) |
+| `algo-server-windows-x86_64-f7321da.zip` | Server-only bundle (`algo-server.exe` + `static/`) |
 | `static/` | The complete frontend (HTML/JS + `.gz`) that `algo-server.exe` serves |
 | `start-server.bat` | Double-click: starts the backend + opens the browser at localhost:8080 |
 | `start-desktop.bat` | Double-click: starts the native desktop window app |
 | `SHA256SUMS` | SHA-256 checksums for every file in this folder |
 
-## What changed in this build (source b3472f7 / fixes 8aab2d0)
+## What changed in this build (source f7321da / fixes 8aab2d0)
 - Full Rust workspace release build (`algo-server`, `algo-client`,
   `algo-client-generator`, `algo-desktop`) for Windows x86_64 from the latest
   source; embedded `algo-client.exe` refreshed from the new build.
@@ -30,7 +30,7 @@ with **0 errors**; `cargo test --workspace` passed 612 tests (0 failed).
   ordered background seed queue with rate-hold retry, urgent seed priority for
   entry paths/armed/selected/AI-picked underlyings, broadened ATM window
   premium pre-warm, rate-limit accounting on option expiry/chain/daily fetches.
-- Complete Rust source archive: `algodhan-rust-source-b3472f7.zip`.
+- Complete Rust source archive: `algodhan-rust-source-f7321da.zip`.
 - `cargo test --workspace`: 612 passed, 0 failed (3 ignored); release build OK.
 
 ## Carried from previous builds (source a7f6243 / 3067ad9 / 36ec25e)
@@ -75,4 +75,4 @@ with **0 errors**; `cargo test --workspace` passed 612 tests (0 failed).
   `http://<this-PC-IP>:8080`.
 - These binaries are **unsigned**. Windows SmartScreen may warn on first launch;
   choose "More info → Run anyway" (only do this because you trust this source).
-- Built from the same commit as the source backup in this repository (`b3472f7`).
+- Built from the same commit as the source backup in this repository (`f7321da`).

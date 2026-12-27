@@ -1,12 +1,12 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : b3472f7 (client-generator embedded Windows client refresh on top of 0442881)
+Source commit : f7321da (client-generator embedded Windows client refresh on top of 0442881)
 Base commit   : 0442881 (backup: complete Rust source zip for candle-warm/seed-pump fixes)
 Fix commit    : 8aab2d0 (fix(realtime): faster premium candle warming + seed queue priority and rate-hold retry)
 Version       : 0.1.32
 Created       : 2026-12-27
-Archive       : algodhan-rust-source-b3472f7.zip
+Archive       : algodhan-rust-source-f7321da.zip
 
 Included (complete Rust app, nothing missed)
 --------------------------------------------
@@ -23,7 +23,7 @@ What this snapshot adds (on top of 8aab2d0 / 0442881)
 - Windows x86_64 release binaries rebuilt from this exact source:
   algo-server.exe, algo-desktop.exe, WebView2Loader.dll, AlgoTradingSetup.exe,
   algo-desktop-windows-x86_64.zip, algo-desktop-windows-x86_64-portable.exe,
-  algo-server-windows-x86_64-b3472f7.zip, algo-client.exe,
+  algo-server-windows-x86_64-f7321da.zip, algo-client.exe,
   algo-client-generator.exe (embedded algo-client.exe refreshed).
 - Static frontend in backup/windows*/static refreshed to match current source.
 - Backup zips use correct `static/<file>` layout (no nested static/static).
