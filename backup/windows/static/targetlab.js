@@ -318,7 +318,7 @@ function saveEngine(id) {
 async function loadEngines() {
   await Promise.all(ENGINES.map(async (e) => {
     try {
-      const r = await fetch(e.base + "/snapshot", { cache: "no-store" });
+      const r = await fetch(e.base + "/settings", { cache: "no-store" });
       const d = await r.json();
       const s = (d && d.settings) || {};
       state.engine[e.id] = {

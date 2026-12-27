@@ -1,8 +1,9 @@
-# Windows build — complete algo (v0.1.32, source a7f6243)
+# Windows build — complete algo (v0.1.32, source b3472f7)
 
 Pre-built **Windows x86_64** binaries, cross-compiled from Linux
 (`x86_64-pc-windows-gnu`, mingw-w64) from the exact same source that is backed up
-in this repository (commit `a7f6243`). All build steps finished with **0 errors**.
+in this repository (commit `b3472f7`, fixes `8aab2d0`). All build steps finished
+with **0 errors**; `cargo test --workspace` passed 612 tests (0 failed).
 
 ## Contents
 | File | What it is |
@@ -15,36 +16,29 @@ in this repository (commit `a7f6243`). All build steps finished with **0 errors*
 | `AlgoTradingSetup.exe` | Per-user NSIS installer (no admin/UAC) — installs the desktop app |
 | `algo-desktop-windows-x86_64-portable.exe` | Single-file launcher (self-extracts server + UI) |
 | `algo-desktop-windows-x86_64.zip` | Portable folder bundle (`algo-desktop.exe` + `algo-server.exe` + DLL + `static/`) |
-| `algo-server-windows-x86_64-a7f6243.zip` | Server-only bundle (`algo-server.exe` + `static/`) |
+| `algo-server-windows-x86_64-b3472f7.zip` | Server-only bundle (`algo-server.exe` + `static/`) |
 | `static/` | The complete frontend (HTML/JS + `.gz`) that `algo-server.exe` serves |
 | `start-server.bat` | Double-click: starts the backend + opens the browser at localhost:8080 |
 | `start-desktop.bat` | Double-click: starts the native desktop window app |
 | `SHA256SUMS` | SHA-256 checksums for every file in this folder |
 
-## What changed in this build (source a7f6243)
-- Complete Rust application source archive (server, client, client-generator,
-  desktop, core, web, dhan + static frontend): `algodhan-rust-source-a7f6243.zip`.
-- Rebuilt Windows x86_64 release binaries from this exact source:
-  `algo-server.exe`, `algo-desktop.exe`, `WebView2Loader.dll`,
-  `AlgoTradingSetup.exe`, `algo-desktop-windows-x86_64.zip`,
-  `algo-desktop-windows-x86_64-portable.exe`,
-  `algo-server-windows-x86_64-a7f6243.zip`, `algo-client.exe`,
-  `algo-client-generator.exe` (embedded `algo-client.exe` refreshed).
-- `cargo test --workspace`: 520 server tests + core/web/dhan tests pass
-  (0 failed; 3 ignored).
+## What changed in this build (source b3472f7 / fixes 8aab2d0)
+- Full Rust workspace release build (`algo-server`, `algo-client`,
+  `algo-client-generator`, `algo-desktop`) for Windows x86_64 from the latest
+  source; embedded `algo-client.exe` refreshed from the new build.
+- Includes all candle-warm / seed-pump fixes: timeframe-aware intraday lookback,
+  ordered background seed queue with rate-hold retry, urgent seed priority for
+  entry paths/armed/selected/AI-picked underlyings, broadened ATM window
+  premium pre-warm, rate-limit accounting on option expiry/chain/daily fetches.
+- Complete Rust source archive: `algodhan-rust-source-b3472f7.zip`.
+- `cargo test --workspace`: 612 passed, 0 failed (3 ignored); release build OK.
 
-## Carried from previous builds (source 3067ad9 / 36ec25e)
-- **Closed Trades + Smart P&L sync**: both use the same last-trading-day scope;
-  per-day closed aggregates update in O(1) on close or row replace.
-- **Closed ledger pool**: `ClosedAgg::unrecord` for O(1) row replace + snapshot
-  cache invalidation on close; Trade Stats reads closed trades only.
-- **Trade Stats tab**: "Get Trade Stats Data" button — `/api/rt/stats` fetched
-  only on button press or filter change, never on the poll loop.
-- **Entry gates**: `strict_entry_sla_on` defaults OFF (opt-in via checkbox);
-  removed `trend_min_gap_pct`/`trend_knife_edge`, `same_underlying_positions`,
-  `live_reversal_block`; margin gate uses `skip_on_margin_block` only.
-- Earlier history: NDJSON closed-trades archive, real bid/ask paper fills, hidden
-  entry guards removed, auto square-off safe defaults, bounded +green strike walk.
+## Carried from previous builds (source a7f6243 / 3067ad9 / 36ec25e)
+- Closed Trades + Smart P&L sync, closed-ledger pool, Trade Stats button.
+- Entry gates options; strict entry SLA opt-in only.
+- Real bid/ask paper fills, hidden entry guards removed, auto square-off safe
+  defaults, bounded +green strike walk.
+- Dhan tick units, qty-valid two-sided book, SL grid filter, strike SL cooldown.
 
 ## How to run
 
@@ -81,4 +75,4 @@ in this repository (commit `a7f6243`). All build steps finished with **0 errors*
   `http://<this-PC-IP>:8080`.
 - These binaries are **unsigned**. Windows SmartScreen may warn on first launch;
   choose "More info → Run anyway" (only do this because you trust this source).
-- Built from the same commit as the source backup in this repository (`a7f6243`).
+- Built from the same commit as the source backup in this repository (`b3472f7`).

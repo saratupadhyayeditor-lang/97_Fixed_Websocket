@@ -16,15 +16,6 @@ Realtime ETF Trading - Dhan Algo
   .paper-banner span { color: #86c8a8; }
   .tab-content { flex: 1 1 auto; height: auto; min-height: 0; display: block; }
   #tab-realtime { overflow-y: auto; }
-  /* Bid/Ask spread: the Rs/% fields fade out when the checkbox is off, and
-     fade back in when it is on. Pure CSS driven by the checkbox state so the
-     gain is right even on a snapshot refresh that only sets `checked`. The
-     `.ba-off` class is a JS fallback for browsers without :has(). */
-  .rt-ba .rt-ba-f { transition: opacity .28s ease, filter .28s ease; }
-  .rt-ba:has(input[type="checkbox"]:not(:checked)) .rt-ba-f { opacity: .28; filter: grayscale(1); }
-  @supports not selector(:has(*)) {
-    .rt-ba.ba-off .rt-ba-f { opacity: .28; filter: grayscale(1); }
-  }
 </style>
 </head>
 <body data-tab="realtime">
@@ -168,7 +159,7 @@ Realtime ETF Trading - Dhan Algo
           if (ndAt.value) postNd({ nextDaySquareOffTime: ndAt.value });
         });
       }
-      fetch("/api/rt/snapshot")
+      fetch("/api/rt/settings")
         .then(function (r) { return r.json(); })
         .then(function (j) { syncNd(j && j.settings); })
         .catch(function () {});

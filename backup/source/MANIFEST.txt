@@ -1,32 +1,45 @@
 Algo Trading Rust application - complete source backup
 ======================================================
 
-Source commit : 8aab2d0 (fix(realtime): faster premium candle warming + seed queue priority and rate-hold retry)
-Base commit   : 8dd9157 (backup: complete Rust source zip for tick/grid/SL-cooldown fixes (source 80982a3))
+Source commit : b3472f7 (client-generator embedded Windows client refresh on top of 0442881)
+Base commit   : 0442881 (backup: complete Rust source zip for candle-warm/seed-pump fixes)
+Fix commit    : 8aab2d0 (fix(realtime): faster premium candle warming + seed queue priority and rate-hold retry)
 Version       : 0.1.32
 Created       : 2026-12-27
-Archive       : algodhan-rust-source-8aab2d0.zip
+Archive       : algodhan-rust-source-b3472f7.zip
 
-What this snapshot adds (on top of 8dd9157)
--------------------------------------------
-- Timeframe-aware intraday history (intraday_lookback_secs) so 1min/5min warm
-  fetches only the bars needed (60 bars, 30-day cap) instead of a flat 30 days.
-- Background seed pump with ordered queue (urgent entry-path/armed/selected/AI
-  picked seeds jump ahead of scanner seeds), bounded retry on Dhan rate-limit
-  holds instead of silently dropping cold series.
-- Broadened premium pre-warm: whole ATM +/- window (CE and PE) seeded for warm
-  underlyings, centre strike urgent; armed/selected underlyings promoted first.
-- Rate-limit accounting added to intraday_rows, daily_rows, fetch_daily_history,
-  fetch_option_expiries, fetch_option_chain (note_rate_limited / note_data_ok),
-  plus early exit on 429 in daily fallback.
-- Seed pump re-queues rate-limited seeds at front (preserving urgent priority).
-- New seed_queue_tests (priority, dedupe, promotion, invalid id).
-- Removed paper slippage bps & risk_slippage_bps UI/settings, Net-TP/exit suite
-  adjustments and static frontend updates included.
-- Full workspace test suite passes: 612 tests total (server 523 passed +
-  3 ignored, dhan 11, core 59, web 8, client/client-generator 5+5, doctest 1),
-  0 failed; cargo build --workspace --release succeeds.
-- Rust source backup only (no Windows .exe / desktop build artifacts, no build
-  target, no runtime data/).
-- Backup includes complete Rust app (server, client, client-generator, desktop,
-  core, web, dhan), static frontend, Cargo manifests/lock, ci, README.
+Included (complete Rust app, nothing missed)
+--------------------------------------------
+- crates/core, crates/dhan, crates/web, crates/server, crates/client,
+  crates/client-generator, desktop (own workspace)
+- Complete static frontend crates/server/static (HTML/CSS/JS + .gz)
+- Cargo.toml, Cargo.lock, desktop/Cargo.toml, desktop/Cargo.lock
+- .cargo/config.toml, .github/release-workflow.yml, ci/, README.md
+- Refreshed crates/client-generator/embedded/algo-client.exe (Windows x64)
+- data-backup-preview (small preview sample data, as tracked)
+
+What this snapshot adds (on top of 8aab2d0 / 0442881)
+-----------------------------------------------------
+- Windows x86_64 release binaries rebuilt from this exact source:
+  algo-server.exe, algo-desktop.exe, WebView2Loader.dll, AlgoTradingSetup.exe,
+  algo-desktop-windows-x86_64.zip, algo-desktop-windows-x86_64-portable.exe,
+  algo-server-windows-x86_64-b3472f7.zip, algo-client.exe,
+  algo-client-generator.exe (embedded algo-client.exe refreshed).
+- Static frontend in backup/windows*/static refreshed to match current source.
+- Backup zips use correct `static/<file>` layout (no nested static/static).
+- Full workspace test suite: 612 passed, 0 failed (3 ignored).
+- Full workspace release build succeeds; Windows x86_64 GNU cross-build succeeds.
+- Algo fixes included: timeframe-aware intraday history, ordered seed pump with
+  rate-hold retry, urgent seed priority for entry/armed/selected/AI-picked
+  underlyings, broadened ATM window premium pre-warm, rate-limit accounting on
+  intraday/daily/expiry/option-chain fetches, seed_queue_tests.
+
+Build / verification
+--------------------
+- cargo test --workspace: 612 passed, 0 failed, 3 ignored
+- cargo build --workspace --release: OK
+- cargo build --release --target x86_64-pc-windows-gnu -p algo-server: OK
+- cargo build --release --target x86_64-pc-windows-gnu -p algo-client: OK
+- cargo build --release --target x86_64-pc-windows-gnu -p algo-client-generator: OK
+- cargo build --release --target x86_64-pc-windows-gnu --manifest-path desktop/Cargo.toml: OK
+- makensis installer: OK

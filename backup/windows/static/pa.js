@@ -123,7 +123,6 @@
     { key: "max_hold_min", label: "Max Hold (min)", type: "number", step: "1" },
     { key: "iv_max_pct", label: "Max ATM IV (%)", type: "number", step: "1" },
     { key: "expiry_guard", label: "Expiry-day Guard", type: "checkbox" },
-    { key: "slippage_ticks", label: "Slippage (ticks/side)", type: "number", step: "0.5" },
     { key: "costs_on", label: "Charge Costs in P&L", type: "checkbox" }
   ];
 

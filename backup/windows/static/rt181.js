@@ -15,7 +15,7 @@ import { istTime } from "./ist.js?v=1";
 import { mountSharedMargin, realtimeEngineId } from "./sharedmargin.js?v=10";
 
 const API = {
-  snapshot: () => get("/api/rt/snapshot"),
+  live: () => get("/api/rt/live"),
   closed: () => get("/api/rt/closed"),
   pool: (force) => get("/api/rt/pool" + (force ? "?refresh=1" : "")),
   movers: () => get("/api/rt/movers"),
@@ -1430,7 +1430,7 @@ function shell() {
         <label class="rtom-f" style="color:#ffb74d"><input type="checkbox" id="rtEngPointTrailSl"> Trail SL Pts <input type="number" id="rtEngPointTrailSlPts" step="0.05" min="0" style="width:56px" placeholder="pts"></label>
         <label class="rtom-f" id="rtEngPtsFromPctWrap" style="color:#80cbc4;display:none" title="ON: Point Trail 'Pts' ko Manual Trail SL % se har strike ke premium par auto calculate kiya jayega (points = entry premium x % / 100, minimum 1 tick). Isse % hi single source ban jata hai."><input type="checkbox" id="rtEngPtsFromPct"> Pts = % (auto)</label>
         <label class="rtom-f" style="color:#ffb74d" title="Trail SL give-back (Net TP jaisa, par koi rupee floor nahi): trade net profit me aate hi arm hota hai, phir peak net-profit se itna % neeche aate hi position book ho jayegi. Loss me kabhi nahi chalta (peak profit positive hona zaroori hai). Example: peak net ₹600, Trail SL 20% -> exit ₹480. Khaali/0 = off."><input type="checkbox" id="rtEngTrailSl"> Trail SL <input type="number" id="rtEngTrailSlPct" step="0.5" min="0" style="width:56px" placeholder="%"> %</label>
-        <label class="rtom-f" style="color:#66ccff" title="Net Take-Profit (activation + guaranteed-min floor): charges aur slippage ke baad ka NET profit jab is rupee level ko cross karega, tab NET TP arm hoga. Uske baad peak net-profit se Giveback % girawat par position book ho jayegi, LEKIN exit kabhi is ₹ floor se neeche nahi book hoga (min guaranteed). Example: floor ₹500, peak ₹600, Giveback 20% (give-back line 480) -> floor ki wajah se exit ₹500 par, 480 par nahi. Peak bahut zyada ho (e.g. ₹1200) to 25% give-back (₹900) hi lagega. Paper aur real dono engines."><input type="checkbox" id="rtEngNetTp"> Net TP target <input type="number" id="rtEngNetTpMin" step="50" min="0" style="width:72px" placeholder="target ₹"> ₹</label>
+        <label class="rtom-f" style="color:#66ccff" title="Net Take-Profit (activation + guaranteed-min floor): charges ke baad ka NET profit jab is rupee level ko cross karega, tab NET TP arm hoga. Uske baad peak net-profit se Giveback % girawat par position book ho jayegi, LEKIN exit kabhi is ₹ floor se neeche nahi book hoga (min guaranteed). Example: floor ₹500, peak ₹600, Giveback 20% (give-back line 480) -> floor ki wajah se exit ₹500 par, 480 par nahi. Peak bahut zyada ho (e.g. ₹1200) to 25% give-back (₹900) hi lagega. Paper aur real dono engines."><input type="checkbox" id="rtEngNetTp"> Net TP target <input type="number" id="rtEngNetTpMin" step="50" min="0" style="width:72px" placeholder="target ₹"> ₹</label>
         <label class="rtom-f" style="color:#66ccff" title="Net TP give-back: net-profit peak jab Net TP target (₹) cross karega, tab peak se itna % neeche aate hi position book ho jayegi. SE NEECHE NAHI jaata: give-back line Net TP ₹ floor se neeche ho to exit floor par hi book hoga (min guaranteed). Example: target ₹500, peak ₹600, 20% (line 480) -> exit ₹500. Khaali/0 = auto 25%.">Giveback <input type="number" id="rtEngNetTpGiveback" step="1" min="0" max="99" style="width:56px" placeholder="25 auto"> %</label>
         <label class="rtom-f" style="color:#66ccff" title="Charge-based Net TP: ON hone par har executed trade ka Net TP target khud = (multiplier) x us trade ke total round-trip charges (entry+exit) par set ho jayega - per tab, per symbol, per lot. Global Net TP target bhi ON ho to jo chhota (pehle cross hone wala) target hai wahi floor banega. Blank/0 multiplier = default 5x. OFF = normal Net TP jaisa."><input type="checkbox" id="rtEngNetTpCharges"> Net TP = Charges × <input type="number" id="rtEngNetTpChargesMult" step="1" min="0" style="width:48px" placeholder="5 auto"> x</label>
         <label class="rtom-f" style="color:#ff5252" title="Premium-chase guard (STRICT, default OFF). ON: agar usi contract par pichhli entry se is window ke andar premium ZYADA (mehenga) ho, to nayi entry block ho jayegi - extended top par 'green-chase' loss rukega. OFF (default): guard poori tarah band, purana behaviour. Window 0 = koi time limit nahi."><input type="checkbox" id="rtEngChaseGuard"> Premium-chase guard (no re-entry at a higher premium) · Window <input type="number" id="rtEngChaseGuardWin" step="1" min="0" style="width:56px" placeholder="30"> min</label>
@@ -1486,7 +1486,6 @@ function shell() {
         <label class="rtom-f" style="color:#4fc3f7" title="Opening noise guard: session open ke baad itne minute tak koi nayi entry nahi (spreads wide, pehli candles repaint hoti hain). 0 = off.">No trade first <input type="number" data-set="entryNoTradeBeforeMin" step="1" min="0" style="width:64px" placeholder="0"> min</label>
         <label class="rtom-f" style="color:#80cbc4" title="Volatility band: ATR% ko instrument ki apni recent distribution se compare karta hai. Quiet percentile se neeche = costs dominate; Wild percentile se upar = noise se stops katte hain. Dono extreme par brain NO-TRADE kar deta hai. 0 = band off.">Vol band quiet <input type="number" data-set="volQuietPct" step="1" min="0" max="100" style="width:56px" placeholder="20"> / wild <input type="number" data-set="volWildPct" step="1" min="0" max="100" style="width:56px" placeholder="90"> %</label>
         <label class="rtom-f" style="color:#ffd54f" title="Option premium elasticity: underlying ke 1% move par PREMIUM kitne % move karta hai. Near-ATM weekly index option ~6-10x hota hai. Brain isi se cost ko R me convert karta hai (risk premium ke %, cost turnover ke %). Apne broker experience ke hisaab se set karo; 0 = 1.0 (futures jaisa).">Premium x <input type="number" data-set="brainOptionLeverage" step="1" min="0" style="width:56px" placeholder="8"> &times;</label>
-        <label class="rtom-f" style="color:#ffd54f" title="Slippage override (basis points). 0 = built-in conservative default. Cost gate yahi slippage use karta hai.">Slippage <input type="number" data-set="riskSlippageBps" step="1" min="0" style="width:56px" placeholder="auto"> bps</label>
         <span style="flex-basis:100%;height:0"></span>
         <label class="rtom-f" style="color:#4db6ac;font-weight:700" title="Brain exit suite master. ON: breakeven ratchet, partial profit, time stop aur regime-flip exit sab active. OFF: purane exits bilkul waisे hi (SL / trail / target) - kuch nahi badalta."><input type="checkbox" data-set="exitSuiteOn" style="accent-color:#4db6ac"> Brain exit suite (breakeven + partial + time stop)</label>
         <label class="rtom-f" style="color:#80cbc4" title="Kitne R profit par stop entry par (breakeven) shift ho. 0 = off.">Breakeven at <input type="number" data-set="exitBreakevenR" step="0.1" min="0" style="width:56px" placeholder="1.0">R</label>
@@ -7170,6 +7169,13 @@ function chgCell(chg, pct) {
   return { txt: `${sgn(c)}${Math.abs(c).toFixed(2)} (${sgn(p)}${Math.abs(p).toFixed(2)}%)`, col };
 }
 
+// Closed-row change cell: live change only, re-derived by the server from the
+// live container. With no live quote the cell is blank (`--`); the entry-time
+// sign is never substituted as a stale fallback.
+function closedChgCell(c) {
+  return chgCell(c && c.ltpChange, c && c.ltpChangePct);
+}
+
 let PNL_MATCH_AT = 0;
 let PNL_MATCH_BUSY = false;
 
@@ -7736,14 +7742,14 @@ function closedRowHTML(c, on) {
   const net = on && c.netPnl != null ? num(c.netPnl) : num(c.pnl);
   const cls = net >= 0 ? "rt-pos" : "rt-neg";
   const fmtT = (t) => (t ? istTime(num(t)) : "-");
-  const ch = chgCell(c.ltpChange, c.ltpChangePct);
+  const ch = closedChgCell(c);
   const slCell = slCellHTML(c.side, c.entry, c.sl, c.overallSl, c.trail, c.pointTrailLive != null ? c.pointTrailLive : c.pointTrail);
   return `<tr>
         <td>${esc(c.tradingSymbol || c.securityId)}${sliceBadge(c.slices)}${orderBadge(c.orderType, c.limitPrice)}</td>
         <td>${num(c.qty)}</td>
         <td>${num(c.entry).toFixed(2)} → ${num(c.exit).toFixed(2)}</td>
         <td>${slCell}</td>
-        <td style="color:${ch.col};white-space:nowrap">${ch.txt}</td>
+        <td data-chg-id="${esc(String(c.id || ""))}" data-chg-kind="closed" style="color:${ch.col};white-space:nowrap">${ch.txt}</td>
         <td class="${cls}">${net.toFixed(2)}</td>
         <td>${on ? charges.toFixed(2) : "--"}</td>
         <td>${esc(reasonLabel(c.reason))}</td>
@@ -7752,9 +7758,48 @@ function closedRowHTML(c, on) {
       </tr>`;
 }
 
+// Merge the live-derived change fields from the 1s snapshot's newest closed
+// slice into the cached full ledger so the closed rows track the live option
+// premium instead of freezing the entry-time sign.
+function mergeClosedLiveChg(s) {
+  const slice = (s && s.closed) || [];
+  if (!slice.length || !CLOSED_CACHE || !CLOSED_CACHE.length) return;
+  const byId = new Map();
+  for (const r of slice) {
+    if (r && r.id != null) byId.set(String(r.id), r);
+  }
+  for (const r of CLOSED_CACHE) {
+    const live = r && r.id != null ? byId.get(String(r.id)) : null;
+    if (!live) continue;
+    r.ltpChange = live.ltpChange != null ? live.ltpChange : null;
+    r.ltpChangePct = live.ltpChangePct != null ? live.ltpChangePct : null;
+    if (live.entryChange != null) r.entryChange = live.entryChange;
+    if (live.entryChangePct != null) r.entryChangePct = live.entryChangePct;
+  }
+}
+
+// Patch the visible closed-row change cells in place (no table rebuild).
+function patchClosedChgCells() {
+  const body = document.querySelector("#rtClosed tbody");
+  if (!body) return;
+  const cells = body.querySelectorAll('td[data-chg-kind="closed"]');
+  if (!cells.length) return;
+  const list = (CLOSED_CACHE || []).slice(0, 5);
+  const byId = new Map();
+  for (const c of list) if (c && c.id != null) byId.set(String(c.id), c);
+  cells.forEach((td) => {
+    const c = byId.get(td.getAttribute("data-chg-id") || "");
+    if (!c) return;
+    const ch = closedChgCell(c);
+    if (td.textContent !== ch.txt) td.textContent = ch.txt;
+    td.style.color = ch.col;
+  });
+}
+
 function renderClosed(s) {
   const body = document.querySelector("#rtClosed tbody");
   if (!body) return;
+  mergeClosedLiveChg(s);
   // Prefer the full on-demand ledger; fall back to the snapshot's newest slice
   // before the first `/closed` fetch resolves.
   const fromCache = !!(CLOSED_CACHE && CLOSED_CACHE.length);
@@ -7779,6 +7824,7 @@ function renderClosed(s) {
     closedHeadId === idOf(list[0]) &&
     closedTailId === idOf(list[list.length - 1])
   ) {
+    patchClosedChgCells();
     return;
   }
   // Newest-first + append-only ledger: a pure prepend can insert just the new
@@ -8755,7 +8801,7 @@ async function refresh() {
   refreshStartedAt = Date.now();
   const seq = ++refreshSeq;
   try {
-    const s = await API.snapshot();
+    const s = await API.live();
     // Single-flight means only one snapshot can resolve, so this holds; kept as
     // a belt-and-braces guard against any future parallel path.
     if (seq !== refreshSeq) return;
