@@ -2326,12 +2326,55 @@ pub(crate) fn resolve_net_tp_floor(
     }
 }
 
-/// Hard Net-TP hit: the GROSS running P&L (rupees, pre-charges - the number the
-/// executed-trade row shows) has touched the frozen rupee target. There is no
-/// give-back: the trade books the moment the target is reached; actual charges
-/// are deducted after the exit fills.
-pub(crate) fn net_tp_target_hit(gross_now: f64, target: f64) -> bool {
-    target > 0.0 && gross_now >= target
+/// Result of the Net-TP evaluator for one position on one tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NetTpDecision {
+    /// Rupee GROSS running P&L target that armed this exit.
+    pub target_gross: f64,
+    /// Premium price that necessarily realises `target_gross` for this qty.
+    pub target_price: f64,
+    /// `true` when the live gross P&L has reached the target this tick.
+    pub hit: bool,
+}
+
+/// Net-TP decision engine (hard target, no give-back).
+///
+/// The target is a rupee amount on the trade's running GROSS P&L. The trade
+/// exits the moment the live gross P&L reaches it; below the target it never
+/// fires (so a trade that has not reached its target can never be booked in
+/// loss or below target). `target_price` is the exact premium level that
+/// realises the target for this trade's qty, so paper booking can clamp the
+/// fill to it even if the exit-side touch lags by a tick/spread.
+///
+/// Returns `None` when the target is disabled / unusable (<= 0, bad qty or a
+/// target price that falls to zero for a short).
+pub(crate) fn net_tp_decision(
+    is_buy: bool,
+    entry: f64,
+    qty: f64,
+    gross_now: f64,
+    target_gross: f64,
+) -> Option<NetTpDecision> {
+    if !target_gross.is_finite()
+        || target_gross <= 0.0
+        || !entry.is_finite()
+        || entry <= 0.0
+        || !qty.is_finite()
+        || qty <= 0.0
+    {
+        return None;
+    }
+    let per_unit = target_gross / qty;
+    let target_price = if is_buy { entry + per_unit } else { entry - per_unit };
+    if !target_price.is_finite() || target_price <= 0.0 {
+        return None;
+    }
+    let hit = gross_now.is_finite() && gross_now >= target_gross;
+    Some(NetTpDecision {
+        target_gross,
+        target_price,
+        hit,
+    })
 }
 
 /// True when `reason` names an ENGINE-TRIGGERED level (stop / trail / target).
@@ -13596,7 +13639,7 @@ impl RealtimeState {
                 target_auto_on,
                 net_tp_on,
                 net_tp_min,
-                net_tp_giveback_pct,
+                _net_tp_giveback_pct,
                 net_tp_charges_on,
                 net_tp_charges_mult,
                 net_tp_from_sl,
@@ -13980,13 +14023,12 @@ impl RealtimeState {
             };
             let gross_now = gross_at(ltp);
             let gross_best = gross_at(best);
-            // Net Take-Profit on the screen GROSS LTP (never bid/ask): the
-            // trade arms once its running-gross rupee target is reached, then
-            // gives back the configured % of the peak (blank/0 = 25 auto).
-            // "Net TP = Charges ×" sets that target as multiplier x this
-            // trade's own estimated round-trip charges (freeze at entry, else
-            // live-computed from the same entry/qty). Whichever enabled target
-            // is lower arms first; the exit can never book below that target.
+            // Net Take-Profit: hard rupee target on the trade's running GROSS
+            // P&L. The trade exits the moment the live gross reaches the lowest
+            // enabled target; there is no give-back and no loss-side firing.
+            // "Net TP = Charges ×" sets the target as multiplier x this trade's
+            // own estimated round-trip charges. "Net TP from SL" uses a VALID
+            // stop on the protective side of entry only (never a zero/blank SL).
             let net_tp_charge_target = if net_tp_charges_on {
                 let mult = if net_tp_charges_mult > 0.0 { net_tp_charges_mult } else { 5.0 };
                 round_trip_charges(entry, entry, qty as f64, &side, &instrument, &trading_symbol, 0.0)
@@ -13995,11 +14037,8 @@ impl RealtimeState {
             } else {
                 0.0
             };
-            // "Net TP from SL": rupee target = this trade's own stop distance
-            // (anchor entry to the entry-time SL) x Target RR x qty. Blank/0
-            // RR falls back to 1:1; no SL means no target.
-            let net_tp_sl_target = if net_tp_from_sl {
-                let sl_dist = (entry - overall_sl).abs();
+            let net_tp_sl_target = if net_tp_from_sl && overall_sl > 0.0 {
+                let sl_dist = if is_buy { entry - overall_sl } else { overall_sl - entry };
                 if sl_dist > 0.0 && qty > 0.0 {
                     let rr = if rr_value > 0.0 { rr_value } else { 1.0 };
                     round2(sl_dist * rr * qty)
@@ -14014,24 +14053,19 @@ impl RealtimeState {
             } else {
                 net_tp_charge_target.max(net_tp_sl_target)
             };
-            let (net_tp_armed, net_tp_floor) = resolve_net_tp_floor(
+            let (net_tp_armed, net_tp_target) = resolve_net_tp_floor(
                 net_tp_per_trade_target > 0.0,
                 net_tp_per_trade_target,
                 net_tp_on,
                 net_tp_min,
             );
-            let hit_net_tp = if net_tp_armed && gross_best >= net_tp_floor {
-                let pct = if net_tp_giveback_pct > 0.0 && net_tp_giveback_pct < 100.0 {
-                    net_tp_giveback_pct
-                } else {
-                    25.0
-                };
-                let give = gross_best * (1.0 - pct / 100.0);
-                let floor_or_give = give.max(net_tp_floor);
-                gross_now <= floor_or_give
+            let net_tp = if net_tp_armed {
+                net_tp_decision(is_buy, entry, qty, gross_now, net_tp_target)
             } else {
-                false
+                None
             };
+            let hit_net_tp = net_tp.map(|d| d.hit).unwrap_or(false);
+            let net_tp_target_px = net_tp.map(|d| d.target_price).unwrap_or(0.0);
             // Percentage Trail SL give-back: arms once the trade is in gross
             // profit, then books when the live gross gives back the stored % of
             // its peak.
@@ -14146,10 +14180,14 @@ impl RealtimeState {
                 ""
             };
             if !reason.is_empty() {
-                // The trigger mark is the live traded LTP. Paper books the
-                // exit at the LTP captured at execution time; live keeps the
-                // broker fill mark.
-                let exit_px = ltp;
+                // NET_TP carries the exact premium that realises its target so
+                // paper booking can never fill below it. Every other exit uses
+                // the live trigger mark (paper books its fresh book touch).
+                let exit_px = if reason == "NET_TP" && net_tp_target_px > 0.0 {
+                    net_tp_target_px
+                } else {
+                    ltp
+                };
                 // Paper-only exit latency: when enabled, the exit is queued and
                 // only sent `paper_exit_delay_ms` later; it is priced at the
                 // live LTP at execution time, never a stale locked level.
@@ -18012,6 +18050,21 @@ fn apportion(total: i64, held: &BTreeMap<String, i64>, route: &[String]) -> BTre
                     let qty = v.get(if is_buy { "bid_qty" } else { "ask_qty" }).and_then(|x| x.as_i64()).unwrap_or(0);
                     if price > 0.0 && qty > 0 { Some(price) } else { None }
                 })
+            };
+            // A NET_TP exit must never book below the premium that realises its
+            // target: a stale/lagging bid can be a tick under the trigger level
+            // even though the target was hit. Clamp the booked fill to the
+            // trigger price for that engine reason (long sells >= target,
+            // short buys <= target).
+            let px = match px {
+                Some(p) if reason == "NET_TP" && exit_price > 0.0 => {
+                    if is_buy {
+                        Some(p.max(exit_price))
+                    } else {
+                        Some(p.min(exit_price))
+                    }
+                }
+                other => other,
             };
             match px {
                 Some(p) => p,
@@ -31275,14 +31328,36 @@ mod gate_tests {
     #[test]
     fn net_tp_hard_target_fires_on_gross_pnl_without_giveback() {
         // The moment gross running P&L touches the frozen target -> exit. There
-        // is no give-back band: a dip below the target after arming does not
-        // keep the trade open, and touching it books immediately.
-        assert!(!net_tp_target_hit(99.99, 100.0));
-        assert!(net_tp_target_hit(100.0, 100.0));
-        assert!(net_tp_target_hit(180.0, 100.0));
+        // is no give-back band: a dip below the target does not fire, touching
+        // it exits immediately, and the target price is the premium that
+        // realises the rupee target.
+        let d = |gross_now: f64, target: f64| {
+            net_tp_decision(true, 100.0, 10.0, gross_now, target)
+        };
+        assert!(!d(99.99, 100.0).unwrap().hit);
+        assert!(d(100.0, 100.0).unwrap().hit);
+        assert!(d(180.0, 100.0).unwrap().hit);
+        // A loss / flat trade can never trigger Net TP.
+        assert!(!d(-500.0, 100.0).unwrap().hit);
+        // Target price realises the rupee target: entry 100, qty 10, target
+        // 250 -> exit premium 125. Short mirrors: entry 100 -> 75.
+        let long = d(250.0, 250.0).unwrap();
+        assert!((long.target_price - 125.0).abs() < 1e-9);
+        let short = net_tp_decision(false, 100.0, 10.0, 250.0, 250.0).unwrap();
+        assert!((short.target_price - 75.0).abs() < 1e-9);
+        // Regression: target 1200 must never fire at 750 or in loss, and its
+        // target price must book at least 1200 gross for this qty.
+        let reg = |gross_now: f64| net_tp_decision(true, 36.30, 3750.0, gross_now, 1200.0).unwrap();
+        assert!(!reg(750.0).hit);
+        assert!(!reg(-500.0).hit);
+        assert!(reg(1200.0).hit);
+        assert!((reg(1200.0).target_price - 36.62).abs() < 1e-9);
         // Zero / negative target disables Net TP entirely.
-        assert!(!net_tp_target_hit(500.0, 0.0));
-        assert!(!net_tp_target_hit(500.0, -10.0));
+        assert!(net_tp_decision(true, 100.0, 10.0, 500.0, 0.0).is_none());
+        assert!(net_tp_decision(true, 100.0, 10.0, 500.0, -10.0).is_none());
+        // Unusable inputs cannot produce a bogus target price.
+        assert!(net_tp_decision(true, 0.0, 10.0, 500.0, 100.0).is_none());
+        assert!(net_tp_decision(true, 100.0, 0.0, 500.0, 100.0).is_none());
     }
 
     #[test]
@@ -31308,10 +31383,10 @@ mod gate_tests {
         // A trade at gross 600 with peak 600: trail 20% is at 480 (hold at 600),
         // and a hard Net TP target of 550 has already fired at the touch.
         assert!(!trail_sl_giveback_hit(600.0, 600.0, 20.0));
-        assert!(net_tp_target_hit(600.0, 550.0));
+        assert!(net_tp_decision(true, 100.0, 10.0, 600.0, 550.0).unwrap().hit);
         // At the give-back line the trail owns the exit if Net TP has not fired.
         assert!(trail_sl_giveback_hit(480.0, 600.0, 20.0));
-        assert!(!net_tp_target_hit(480.0, 550.0));
+        assert!(!net_tp_decision(true, 100.0, 10.0, 480.0, 550.0).unwrap().hit);
     }
 
     #[test]

@@ -1723,7 +1723,13 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
             settings.net_tp_on,
             settings.net_tp_min,
         );
-        let hit_net_tp = net_tp_armed && crate::realtime::net_tp_target_hit(gross_now, net_tp_target);
+        let net_tp = if net_tp_armed {
+            crate::realtime::net_tp_decision(true, t.entry_price, t.qty as f64, gross_now, net_tp_target)
+        } else {
+            None
+        };
+        let hit_net_tp = net_tp.map(|d| d.hit).unwrap_or(false);
+        let net_tp_target_px = net_tp.map(|d| d.target_price).unwrap_or(0.0);
         // Trail SL give-back: arms once the trade is in gross profit, exits
         // when the live gross gives back the set percentage of its peak.
         let hit_trail = settings.trail_sl_on
@@ -1749,7 +1755,12 @@ async fn run_cycle_inner(st: &DhanState, mode: &str) {
             None
         };
         if let Some(reason) = reason {
-            if let Err(e) = close_trade(st, mode, &t, px, reason).await {
+            let exit_px = if reason == "Net take-profit" && net_tp_target_px > 0.0 {
+                px.max(net_tp_target_px)
+            } else {
+                px
+            };
+            if let Err(e) = close_trade(st, mode, &t, exit_px, reason).await {
                 let mut s = guard(mode);
                 s.last_error = e.clone();
                 log(&mut s, format!("Exit failed for {}: {e}", t.symbol));
@@ -2301,12 +2312,15 @@ mod tests {
     #[test]
     fn net_tp_is_a_hard_target_on_gross_pnl() {
         // Touching the target exits; there is no give-back to ride past it.
-        assert!(!crate::realtime::net_tp_target_hit(99.99, 100.0));
-        assert!(crate::realtime::net_tp_target_hit(100.0, 100.0));
-        assert!(crate::realtime::net_tp_target_hit(150.0, 100.0));
+        let d = |gross_now: f64, target: f64| {
+            crate::realtime::net_tp_decision(true, 100.0, 10.0, gross_now, target)
+        };
+        assert!(!d(99.99, 100.0).unwrap().hit);
+        assert!(d(100.0, 100.0).unwrap().hit);
+        assert!(d(150.0, 100.0).unwrap().hit);
         // Zero / negative target disables the exit.
-        assert!(!crate::realtime::net_tp_target_hit(150.0, 0.0));
-        assert!(!crate::realtime::net_tp_target_hit(150.0, -5.0));
+        assert!(crate::realtime::net_tp_decision(true, 100.0, 10.0, 150.0, 0.0).is_none());
+        assert!(crate::realtime::net_tp_decision(true, 100.0, 10.0, 150.0, -5.0).is_none());
         // The lowest ENABLED target fires first (global vs per-trade).
         assert_eq!(
             crate::realtime::resolve_net_tp_floor(true, 500.0, true, 900.0),
