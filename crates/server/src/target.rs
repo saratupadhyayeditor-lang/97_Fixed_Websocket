@@ -313,9 +313,9 @@ async fn refresh_cycle(st: DhanState) -> usize {
     ok
 }
 
-/// Live series for the target plan. Analysis only ever reads the tick-built
-/// websocket series: when it is cold, one REST fetch bootstraps history into the
-/// tick store and the plan waits for the first websocket tick to mark it live.
+/// Live series for the target plan. A REST-seeded series is ready to read at
+/// once (a missing tick no longer blocks it); only a completely cold series is
+/// seeded here before the caller retries.
 async fn live_first_candles(
     st: &DhanState,
     sid: i64,
@@ -328,14 +328,26 @@ async fn live_first_candles(
             return Ok(bars);
         }
     }
-    if !st.market.bars_seeded(sid, seg, tf) {
-        if let Ok(c) = st.fetch_candles(sid, seg, inst, tf).await {
-            if c.len() >= 3 {
+    if !st.market.bars_seeded(sid, seg, tf) && st.market.seed_retry_ready(sid, seg, tf) {
+        match st.fetch_candles(sid, seg, inst, tf).await {
+            Ok(c) if c.len() >= 3 => {
                 st.market.seed_bars(sid, seg, tf, c);
+                st.market.clear_seed_failure(sid, seg, tf);
             }
+            Ok(_) => st.market.note_seed_failure(sid, seg, tf, true),
+            Err(e) => st.market.note_seed_failure(sid, seg, tf, e.is_rate_limit()),
         }
     }
-    Err("waiting for the first live tick on the seeded series".to_string())
+    if let Some(bars) = st.market.live_bars_for(sid, seg, tf) {
+        if bars.len() >= 40 {
+            return Ok(bars);
+        }
+        return Err(format!("only {} candles for the target plan", bars.len()));
+    }
+    if st.market.bars_no_data(sid, seg, tf) {
+        return Err("no historical data for this instrument".to_string());
+    }
+    Err("candle series is warming from a background seed".to_string())
 }
 
 async fn build_row(

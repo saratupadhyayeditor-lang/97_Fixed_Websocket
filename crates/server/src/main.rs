@@ -310,7 +310,42 @@ async fn async_main() {
     let index = ServeFile::new(Path::new(&static_dir).join("index.html"));
 
     let market = MarketState::new();
+    {
+        // Restore persisted candle seeds so warm series survive a restart.
+        let p = crate::realtime::candle_seed_path();
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            if let Ok(rows) = serde_json::from_str::<Vec<crate::market::PersistedSeries>>(&s) {
+                let n = market.load_seeded(&rows);
+                if n > 0 {
+                    tracing::info!("restored {n} persisted candle series from {}", p.display());
+                }
+            }
+        }
+    }
     let dhan = DhanState::new(market.clone());
+    {
+        let market = market.clone();
+        tokio::spawn(async move {
+            let mut last = market.bars_epoch();
+            let mut last_save = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let epoch = market.bars_epoch();
+                if epoch == last || last_save.elapsed() < std::time::Duration::from_secs(30) {
+                    continue;
+                }
+                last = epoch;
+                last_save = std::time::Instant::now();
+                let snap = market.snapshot_seeded();
+                if snap.is_empty() {
+                    continue;
+                }
+                if let Ok(bytes) = serde_json::to_vec(&snap) {
+                    let _ = crate::realtime::write_candle_seeds(&bytes);
+                }
+            }
+        });
+    }
     dhan.clone().spawn_positions_poller();
     dhan.spawn_watchdog();
     dhan.spawn_api_reconnect();

@@ -122,9 +122,8 @@ pub struct ManualStrikeReq {
 // ---------------------------------------------------------------------------
 
 /// Short-lived RAM cache for option chains plus a global cooldown after Dhan
-/// rate-limits us. Mirrors the old app's `_oc_cache` / `oc_rate_limited`
-/// behaviour: a fresh cache hit is served instantly; a stale entry is served
-/// with `partial: true` while the client keeps polling for the real upgrade.
+/// rate-limits us. A fresh cache hit is served instantly; an expired entry is
+/// never served.
 #[derive(Default)]
 struct OcCache {
     chains: HashMap<String, (Instant, Value)>,
@@ -272,11 +271,15 @@ fn clear_expiry_inflight(key: &str) {
     }
 }
 
-/// `(fresh, value)` for a cached chain.
-fn cache_get(key: &str) -> Option<(bool, Value)> {
+/// Fresh cached chain, or `None` when it has expired.
+fn cache_get(key: &str) -> Option<Value> {
     let g = oc_cache().lock().ok()?;
     let (at, v) = g.chains.get(key)?;
-    Some((at.elapsed() < OC_TTL, v.clone()))
+    if at.elapsed() < OC_TTL {
+        Some(v.clone())
+    } else {
+        None
+    }
 }
 
 fn cache_put(key: &str, v: Value) {
@@ -314,6 +317,7 @@ fn is_rate_limit(e: &dhan_hq::DhanError) -> bool {
 #[derive(Clone)]
 struct OptMeta {
     under: i64,
+    under_exch: String,
     strike: f64,
     expiry: String,
     is_call: bool,
@@ -325,23 +329,9 @@ fn opt_meta() -> &'static Mutex<HashMap<i64, OptMeta>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn index_spot() -> &'static Mutex<HashMap<i64, f64>> {
-    static S: OnceLock<Mutex<HashMap<i64, f64>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Remember the latest traded spot for an index underlying. Called from the live
-/// feed on every index tick and from chain registration for synthetic data.
-pub fn set_index_spot(sid: i64, price: f64) {
-    if price > 0.0 {
-        if let Ok(mut g) = index_spot().lock() {
-            g.insert(sid, price);
-        }
-    }
-}
-
 fn remember_meta(
     under: i64,
+    under_exch: &str,
     strike: f64,
     expiry: &str,
     leg: &bs::ChainLeg,
@@ -356,6 +346,7 @@ fn remember_meta(
             leg.sid,
             OptMeta {
                 under,
+                under_exch: under_exch.to_string(),
                 strike,
                 expiry: expiry.to_string(),
                 is_call,
@@ -371,16 +362,19 @@ fn remember_meta(
 /// Infer IV + delta + vega from a live option premium using Black-Scholes. Dhan's
 /// feed carries no IV, so the old app inverted it on every tick (throttled); this
 /// keeps that behaviour for subscribed strikes of a loaded chain.
-pub fn opt_greeks(sid: i64, ltp: f64) -> Option<Value> {
+pub fn opt_greeks(sid: i64, ltp: f64, market: &crate::market::MarketState) -> Option<Value> {
     let meta = opt_meta().lock().ok()?.get(&sid).cloned()?;
     if ltp <= 0.0 {
         return None;
     }
-    let spot = *index_spot()
-        .lock()
-        .ok()?
-        .get(&meta.under)
-        .unwrap_or(&0.0);
+    let spot_key = crate::market::quote_key(meta.under, &meta.under_exch);
+    if !market.is_tick_sourced(&spot_key) {
+        return None;
+    }
+    let spot = market
+        .container_get(&spot_key)
+        .and_then(|v| v.get("ltp").and_then(|x| x.as_f64()))
+        .unwrap_or(0.0);
     if spot <= 0.0 {
         return None;
     }
@@ -422,23 +416,20 @@ async fn register_chain(
     opt_seg: &str,
     under: i64,
     expiry: &str,
-    spot: f64,
+    _spot: f64,
     lot: f64,
 ) {
     let seg = opt_seg;
     let mut secs: Vec<(i64, String)> = Vec::with_capacity(rows.len() * 2);
     for r in rows {
         if r.ce.sid != 0 {
-            remember_meta(under, r.strike, expiry, &r.ce, true, lot);
+            remember_meta(under, under_exch, r.strike, expiry, &r.ce, true, lot);
             secs.push((r.ce.sid, seg.to_string()));
         }
         if r.pe.sid != 0 {
-            remember_meta(under, r.strike, expiry, &r.pe, false, lot);
+            remember_meta(under, under_exch, r.strike, expiry, &r.pe, false, lot);
             secs.push((r.pe.sid, seg.to_string()));
         }
-    }
-    if spot > 0.0 {
-        set_index_spot(under, spot);
     }
     // Subscribe the whole chain in Full mode so live ticks stream immediately.
     st.subscribe_options(&secs).await;
@@ -475,27 +466,14 @@ fn known_spot(st: &DhanState, under: i64, exch: &str, given: f64) -> f64 {
     if given > 0.0 {
         return given;
     }
-    let cached = index_spot()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&under).copied())
-        .unwrap_or(0.0);
-    if cached > 0.0 {
-        return cached;
-    }
     let key = market::quote_key(under, exch);
     if !st.market.is_tick_sourced(&key) {
         return 0.0;
     }
-    let ltp = st
-        .market
+    st.market
         .container_get(&key)
         .and_then(|v| v.get("ltp").and_then(|v| v.as_f64()))
-        .unwrap_or(0.0);
-    if ltp > 0.0 {
-        set_index_spot(under, ltp);
-    }
-    ltp
+        .unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -958,14 +936,7 @@ pub async fn option_chain(
     let key = cache_key(req.security_id, &req.exchange_segment, &expiry);
 
     // Fresh cache hit: serve instantly.
-    if let Some((true, v)) = cache_get(&key) {
-        return Json(v).into_response();
-    }
-
-    // Stale cache: serve it as-is. Live LTP/OI/Volume/IV/Greeks are pushed over
-    // the websocket feed and merged into the cached records client-side, so no
-    // REST chain refresh is needed here.
-    if let Some((_, v)) = cache_get(&key) {
+    if let Some(v) = cache_get(&key) {
         return Json(v).into_response();
     }
 
@@ -1176,7 +1147,7 @@ pub async fn option_chain_all(
     let mut errors: Vec<Value> = Vec::new();
     for expiry in &expiries {
         let key = cache_key(req.security_id, &req.exchange_segment, expiry);
-        if let Some((true, v)) = cache_get(&key) {
+        if let Some(v) = cache_get(&key) {
             chains.push(with_records(v, expiry));
             continue;
         }

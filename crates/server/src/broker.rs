@@ -645,6 +645,18 @@ impl DhanState {
                 g.push((*sid, exch.to_uppercase()));
             }
         }
+        drop(g);
+        // Open legs are pinned: neither the subscription book trim nor the
+        // candle-series eviction may drop a live trade's contract/series.
+        self.market.set_pinned_series(legs);
+        let clean: Vec<(i64, String)> = legs
+            .iter()
+            .filter(|(sid, exch)| *sid > 0 && !exch.is_empty())
+            .map(|(sid, exch)| (*sid, exch.to_uppercase()))
+            .collect();
+        if !clean.is_empty() {
+            self.register_feed_subs(&clean, FeedMode::Full);
+        }
     }
 
     /// Snapshot of the held-position legs recorded by the engines.
@@ -684,11 +696,34 @@ impl DhanState {
             }
             // Bound the dynamic book so a long session cannot grow it without
             // limit. The static catalog + recent instrument history is plenty;
-            // the scanner re-registers active ids on every pass.
+            // the scanner re-registers active ids on every pass. Open/held legs
+            // are exempt from the trim (never evicted mid-trade), and pinned
+            // series are kept even if they fell outside the trim window.
             const MAX_FEED_SUBS: usize = 4_000;
             if g.len() > MAX_FEED_SUBS {
                 let excess = g.len() - MAX_FEED_SUBS;
-                let drop_keys: Vec<(i64, String)> = g.keys().take(excess).cloned().collect();
+                // Held/open legs are exempt from the trim so a live trade's
+                // contract is never dropped to make room for scanner ids.
+                let held: std::collections::HashSet<(i64, String)> = self
+                    .held_legs
+                    .lock()
+                    .map(|h| h.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut pinned = Vec::new();
+                let mut drop_keys = Vec::new();
+                for k in g.keys() {
+                    if held.contains(k) {
+                        continue;
+                    }
+                    if pinned.len() < excess {
+                        drop_keys.push(k.clone());
+                        pinned.push(k.clone());
+                    }
+                }
+                // Keep open-leg series pinned even after the subscription trim.
+                for (sid, exch) in held {
+                    self.market.pin_series(sid, &exch);
+                }
                 for k in drop_keys {
                     g.remove(&k);
                 }
@@ -841,6 +876,34 @@ impl DhanState {
             }
         }
         queued
+    }
+
+    /// Force a Full-depth live-only re-subscribe for every given leg. Used by
+    /// the entry confirm-before-read gate when a leg's live quote stays stale
+    /// past the confirm window: the contract needs its depth packet to stream
+    /// bid/ask/qty, regardless of what mode the scanner originally registered.
+    pub fn resubscribe_feed_full_now(&self, secs: &[(i64, String)]) -> bool {
+        if secs.is_empty() {
+            return false;
+        }
+        self.register_watch(secs);
+        let mut full: Vec<FeedSubscription> = Vec::new();
+        for (sid, exch) in secs {
+            if *sid <= 0 || exch.is_empty() {
+                continue;
+            }
+            let Some(seg) = exchange_segment(exch) else { continue };
+            full.push(FeedSubscription::with_mode(seg, *sid, FeedMode::Full));
+        }
+        if full.is_empty() {
+            return false;
+        }
+        if let Ok(g) = self.feed_tx.lock() {
+            if let Some(tx) = g.as_ref() {
+                return tx.send(FeedCommand::Resubscribe(full)).is_ok();
+            }
+        }
+        false
     }
 
     /// Read and decay the adaptive hold, returning the instant the gate may next
@@ -1130,6 +1193,14 @@ impl DhanState {
         self.throttle().await;
     }
 
+    /// Background candle seed throttle: same shared slot, but ignores the
+    /// operator-activity yield so a backlog of engine seeds still drains while
+    /// the chart is being clicked (the operator request itself stays ahead
+    /// because `urgent_waiters` still gates background callers).
+    async fn seed_throttle(&self) {
+        self.throttle_impl(false).await;
+    }
+
     /// Alias kept for the portfolio call sites (shared global slot).
     async fn acct_throttle(&self) {
         self.throttle().await;
@@ -1292,16 +1363,19 @@ impl DhanState {
         let instrument = instrument_type(inst);
         let ist_now = now_secs() + 19800;
 
+        // Background seeds use the seed throttle (no operator-yield) so the
+        // warming backlog still drains; operator chart requests keep priority
+        // through the urgent waiter counter inside both paths.
         let rows: Vec<CandleRow> = match timeframe_plan(tf) {
             TfPlan::Intraday { interval, .. } => {
                 let from = ist_now - intraday_lookback_secs(tf);
                 let mut rows = self
-                    .intraday_rows(&client, sec_id, segment, instrument, interval, from, ist_now)
+                    .intraday_rows(&client, sec_id, segment, instrument, interval, from, ist_now, false)
                     .await?;
                 if rows.len() <= 2 {
                     if let Some(alt) = alt_option_instrument(instrument) {
                         if let Ok(alt_rows) = self
-                            .intraday_rows(&client, sec_id, segment, alt, interval, from, ist_now)
+                            .intraday_rows(&client, sec_id, segment, alt, interval, from, ist_now, false)
                             .await
                         {
                             if alt_rows.len() > rows.len() {
@@ -1352,6 +1426,7 @@ impl DhanState {
         interval: u32,
         from: i64,
         to: i64,
+        background: bool,
     ) -> Result<Vec<CandleRow>, DhanError> {
         let req = IntradayRequest {
             security_id: sec_id.to_string(),
@@ -1362,7 +1437,11 @@ impl DhanState {
             from_date: fmt_datetime(from),
             to_date: fmt_datetime(to),
         };
-        self.hist_throttle().await;
+        if background {
+            self.seed_throttle().await;
+        } else {
+            self.hist_throttle().await;
+        }
         match client.intraday(&req).await {
             Ok(d) => {
                 self.note_data_ok();
@@ -1777,17 +1856,6 @@ impl DhanState {
         let Some(real) = self.fetch_rest_quotes(&fetch).await else {
             return;
         };
-        // First pass: publish the underlying spot before any greek is derived.
-        let under_key = quote_key(under, under_exch);
-        if under > 0 {
-            if let Some(spot) = real
-                .get(&under_key)
-                .and_then(|v| v.get("ltp"))
-                .and_then(|v| v.as_f64())
-            {
-                crate::optionchain::set_index_spot(under, spot);
-            }
-        }
         let mut sid_by_key: HashMap<String, i64> = HashMap::with_capacity(secs.len());
         for (sid, exch) in &secs {
             sid_by_key.insert(quote_key(*sid, exch), *sid);
@@ -1796,7 +1864,7 @@ impl DhanState {
         for (key, mut v) in real {
             if let Some(sid) = sid_by_key.get(&key).copied() {
                 let ltp = v.get("ltp").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                if let Some(g) = crate::optionchain::opt_greeks(sid, ltp) {
+                if let Some(g) = crate::optionchain::opt_greeks(sid, ltp, &self.market) {
                     if let Some(obj) = v.as_object_mut() {
                         for field in ["iv", "delta", "vega", "gamma", "theta"] {
                             if let Some(val) = g.get(field) {
@@ -1936,21 +2004,14 @@ impl DhanState {
             // fall back to the slow cadence once the whole set is filled. The
             // old flat 120s sleep meant one rate-limited pass left equities at
             // "+0.00" for minutes after a restart.
-            let still_missing = {
-                let quotes = self.market.quotes.lock().ok();
-                list.iter().any(|(sid, exch)| {
-                    let key = quote_key(*sid, exch);
-                    quotes
-                        .as_ref()
-                        .and_then(|g| {
-                            g.get(&key)
-                                .and_then(|e| e.get("close"))
-                                .and_then(|c| c.as_f64())
-                        })
-                        .map(|c| c <= 0.0)
-                        .unwrap_or(true)
-                })
-            };
+            let still_missing = list.iter().any(|(sid, exch)| {
+                let key = quote_key(*sid, exch);
+                self.market
+                    .container_get(&key)
+                    .and_then(|e| e.get("close").and_then(|c| c.as_f64()))
+                    .map(|c| c <= 0.0)
+                    .unwrap_or(true)
+            });
             let wait = if still_missing && fast_retries < 8 {
                 fast_retries += 1;
                 15
@@ -3087,7 +3148,7 @@ fn live_quote(
             .unwrap_or(true);
         if due {
             iv_at.insert(key.to_string(), Instant::now());
-            if let Some(g) = crate::optionchain::opt_greeks(sid, ltp) {
+            if let Some(g) = crate::optionchain::opt_greeks(sid, ltp, market) {
                 for field in ["iv", "delta", "vega", "theta", "gamma"] {
                     if let Some(v) = g.get(field).and_then(|v| v.as_f64()) {
                         q[field] = json!(v);
@@ -3231,9 +3292,6 @@ async fn run_feed(
                             }
                             let key = quote_key(security_id as i64, exch);
                             let q = live_quote(&key, security_id as i64, ltp as f64, now, &market, 0.0, 0.0, 0.0, 0.0, 0, 0, &mut iv_at, &mut oi_base);
-                            if key.starts_with("IDX_I:") {
-                                crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
-                            }
                             market.patch_tick(security_id as i64, exch, ltp as f64, now + 19800);
                             market.mark_tick_sourced(&key);
                             market.set_quote(key.clone(), q.clone());
@@ -3253,9 +3311,6 @@ async fn run_feed(
                                 market.set_prev_close(&key, day_close as f64);
                             }
                             let q = live_quote(&key, security_id as i64, ltp as f64, now, &market, volume as f64, 0.0, 0.0, 0.0, 0, 0, &mut iv_at, &mut oi_base);
-                            if key.starts_with("IDX_I:") {
-                                crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
-                            }
                             market.patch_tick(security_id as i64, exch, ltp as f64, now + 19800);
                             market.mark_tick_sourced(&key);
                             market.set_quote(key.clone(), q.clone());
@@ -3291,9 +3346,6 @@ async fn run_feed(
                                 market.patch_oi(&key, oi as f64, oi as f64 - base);
                             }
                             let q = live_quote(&key, security_id as i64, ltp as f64, now, &market, volume as f64, oi as f64, bid, ask, bid_qty, ask_qty, &mut iv_at, &mut oi_base);
-                            if key.starts_with("IDX_I:") {
-                                crate::optionchain::set_index_spot(security_id as i64, ltp as f64);
-                            }
                             market.patch_tick(security_id as i64, exch, ltp as f64, now + 19800);
                             market.mark_tick_sourced(&key);
                             market.set_quote(key.clone(), q.clone());

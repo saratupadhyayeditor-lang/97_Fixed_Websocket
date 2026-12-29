@@ -358,9 +358,8 @@ impl PaState {
 // Price / candle helpers
 // ---------------------------------------------------------------------------
 
-/// Analysis series for the scan: ONLY the tick-built live series. A cold series
-/// returns empty so the scan waits for its first websocket tick instead of
-/// acting on REST history.
+/// Analysis series for the scan. A REST-seeded series (or a tick-built one)
+/// with at least 3 bars is ready; a completely cold series returns empty.
 async fn candles_for(_dhan: &DhanState, sid: i64, exch: &str, tf: &str) -> Vec<Candle> {
     _dhan
         .market
@@ -369,20 +368,26 @@ async fn candles_for(_dhan: &DhanState, sid: i64, exch: &str, tf: &str) -> Vec<C
 }
 
 /// Bootstrap seed for the background warmer: fetch history once and put it in
-/// the tick store so websocket ticks can advance it. The series only becomes
-/// readable by `candles_for` after the first tick marks it live.
+/// the tick store, where it is readable at once. Skips series already seeded or
+/// parked as no-data, and records failure/backoff for retry control.
 async fn seed_candles_for(dhan: &DhanState, sid: i64, exch: &str, inst: &str, tf: &str) -> Vec<Candle> {
-    if dhan.market.bars_seeded(sid, exch, tf) {
+    if dhan.market.bars_seeded(sid, exch, tf) || !dhan.market.seed_retry_ready(sid, exch, tf) {
         return Vec::new();
     }
     match dhan.fetch_candles(sid, exch, inst, tf).await {
-        Ok(c) => {
-            if c.len() >= 3 {
-                dhan.market.seed_bars(sid, exch, tf, c.clone());
-            }
+        Ok(c) if c.len() >= 3 => {
+            dhan.market.seed_bars(sid, exch, tf, c.clone());
+            dhan.market.clear_seed_failure(sid, exch, tf);
             c
         }
-        Err(_) => Vec::new(),
+        Ok(_) => {
+            dhan.market.note_seed_failure(sid, exch, tf, true);
+            Vec::new()
+        }
+        Err(e) => {
+            dhan.market.note_seed_failure(sid, exch, tf, e.is_rate_limit());
+            Vec::new()
+        }
     }
 }
 

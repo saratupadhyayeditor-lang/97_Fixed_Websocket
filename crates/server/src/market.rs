@@ -6,6 +6,7 @@
 //! contract applies.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::IntoResponse;
 use algo_core::model::Candle;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Notify};
 
@@ -490,6 +491,40 @@ pub struct MarketState {
     /// written. A close seeded before the 09:15 session open, or carried over
     /// from a previous IST day, is stale and is rejected by `prev_close_of`.
     prev_close_at: Arc<Mutex<HashMap<String, i64>>>,
+    /// Timeframes each `(exchange, security_id)` owner wants a live series for.
+    /// A tick for an owner with no seeded series yet bootstraps one of these
+    /// series on the spot, so a slow/failed REST seed can never leave the
+    /// engine without candles while live ticks are streaming.
+    wanted_tfs: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// Owners pinned against the `LIVE_BARS_CAP` eviction (open position legs
+    /// and their seeded series), so a hot series cannot be evicted mid-trade.
+    pinned_bars: Arc<Mutex<HashSet<String>>>,
+    /// Bounded seed-failure bookkeeping per series key: attempts and the
+    /// earliest instant the background pump may retry. A no-data (illiquid)
+    /// series is parked for the session so the scanner stops re-requesting it.
+    seed_fails: Arc<Mutex<HashMap<String, SeedFail>>>,
+    /// Series keys that Dhan answered with zero candles (illiquid contract).
+    /// Kept out of the seed queue for the day and surfaced as "no data".
+    seed_nodata: Arc<Mutex<HashSet<String>>>,
+    /// Monotonic bump whenever a seeded series changes (load/seed/tick), so the
+    /// persistence snapshot only rewrites when something actually changed.
+    bars_epoch: Arc<AtomicU64>,
+}
+
+/// Retry/backoff state for one failed candle seed.
+#[derive(Clone, Copy, Debug)]
+struct SeedFail {
+    attempts: u32,
+    retry_at: Instant,
+}
+
+/// One persisted candle series row (`data/candle_seeds.json`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PersistedSeries {
+    pub sec_id: i64,
+    pub exch: String,
+    pub tf: String,
+    pub candles: Vec<Candle>,
 }
 
 /// A live, tick-maintained candle series.
@@ -535,7 +570,200 @@ impl MarketState {
             quote_at: Arc::new(Mutex::new(HashMap::new())),
             tick_prov: Arc::new(Mutex::new(HashSet::new())),
             prev_close_at: Arc::new(Mutex::new(HashMap::new())),
+            wanted_tfs: Arc::new(Mutex::new(HashMap::new())),
+            pinned_bars: Arc::new(Mutex::new(HashSet::new())),
+            seed_fails: Arc::new(Mutex::new(HashMap::new())),
+            seed_nodata: Arc::new(Mutex::new(HashSet::new())),
+            bars_epoch: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Remember that `(exch, sec_id)` wants a live series for `tf`. Called when
+    /// a scan/seed asks for the series so a tick can bootstrap it even before
+    /// the REST seed lands.
+    pub fn want_bars(&self, sec_id: i64, exch: &str, tf: &str) {
+        if sec_id <= 0 || tf.is_empty() {
+            return;
+        }
+        let owner = bar_owner_key(sec_id, exch);
+        if let Ok(mut g) = self.wanted_tfs.lock() {
+            let list = g.entry(owner).or_default();
+            if !list.iter().any(|t| t == tf) {
+                if list.len() >= 8 {
+                    list.remove(0);
+                }
+                list.push(tf.to_string());
+            }
+        }
+    }
+
+    /// Pin the series of this owner so capacity eviction never drops it while a
+    /// position or entry is live on it.
+    pub fn pin_series(&self, sec_id: i64, exch: &str) {
+        if sec_id <= 0 {
+            return;
+        }
+        if let Ok(mut g) = self.pinned_bars.lock() {
+            g.insert(bar_owner_key(sec_id, exch));
+        }
+    }
+
+    /// Replace the whole pin set with the given open legs (used on position
+    /// book changes so closed legs stop being protected).
+    pub fn set_pinned_series(&self, legs: &[(i64, String)]) {
+        let mut next = HashSet::new();
+        for (sid, exch) in legs {
+            if *sid > 0 && !exch.is_empty() {
+                next.insert(bar_owner_key(*sid, exch));
+            }
+        }
+        if let Ok(mut g) = self.pinned_bars.lock() {
+            *g = next;
+        }
+    }
+
+    /// Remove a pin once the position is closed and the series can age out.
+    pub fn unpin_series(&self, sec_id: i64, exch: &str) {
+        if let Ok(mut g) = self.pinned_bars.lock() {
+            g.remove(&bar_owner_key(sec_id, exch));
+        }
+    }
+
+    /// Whether the seed pump may attempt this series now (no failure yet, or
+    /// its exponential backoff has elapsed).
+    pub fn seed_retry_ready(&self, sec_id: i64, exch: &str, tf: &str) -> bool {
+        let key = bar_series_key(sec_id, exch, tf);
+        if self
+            .seed_nodata
+            .lock()
+            .map(|g| g.contains(&key))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        self.seed_fails
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).map(|f| Instant::now() >= f.retry_at))
+            .unwrap_or(true)
+    }
+
+    /// Whether Dhan returned zero candles for this series (illiquid contract):
+    /// the engine treats it as "no data" instead of a warming series.
+    pub fn bars_no_data(&self, sec_id: i64, exch: &str, tf: &str) -> bool {
+        let key = bar_series_key(sec_id, exch, tf);
+        self.seed_nodata
+            .lock()
+            .map(|g| g.contains(&key))
+            .unwrap_or(false)
+    }
+
+    /// Record a failed candle fetch. Empty data parks the series as no-data for
+    /// the session; other errors back off exponentially (5s -> 120s cap).
+    pub fn note_seed_failure(&self, sec_id: i64, exch: &str, tf: &str, no_data: bool) {
+        if sec_id <= 0 || tf.is_empty() {
+            return;
+        }
+        let key = bar_series_key(sec_id, exch, tf);
+        if no_data {
+            if let Ok(mut g) = self.seed_nodata.lock() {
+                g.insert(key);
+            }
+            return;
+        }
+        if let Ok(mut g) = self.seed_fails.lock() {
+            let attempts = g.get(&key).map(|f| f.attempts).unwrap_or(0) + 1;
+            let secs = (5u64 << (attempts.saturating_sub(1)).min(5)).min(120);
+            g.insert(
+                key,
+                SeedFail {
+                    attempts,
+                    retry_at: Instant::now() + Duration::from_secs(secs),
+                },
+            );
+        }
+    }
+
+    /// Sleep until the current backoff for this series elapses (bounded). Used
+    /// by the seed pump to retry a failed seed on its own.
+    pub async fn seed_retry_wait(&self, sec_id: i64, exch: &str, tf: &str) {
+        let key = bar_series_key(sec_id, exch, tf);
+        let mut wait = Duration::from_millis(500);
+        if let Ok(g) = self.seed_fails.lock() {
+            if let Some(f) = g.get(&key) {
+                let now = Instant::now();
+                if f.retry_at > now {
+                    wait = (f.retry_at - now).min(Duration::from_secs(60));
+                } else {
+                    wait = Duration::from_millis(50);
+                }
+            }
+        }
+        tokio::time::sleep(wait).await;
+    }
+
+    /// Clear failure/no-data state after a successful seed.
+    pub fn clear_seed_failure(&self, sec_id: i64, exch: &str, tf: &str) {
+        let key = bar_series_key(sec_id, exch, tf);
+        if let Ok(mut g) = self.seed_fails.lock() {
+            g.remove(&key);
+        }
+        if let Ok(mut g) = self.seed_nodata.lock() {
+            g.remove(&key);
+        }
+    }
+
+    /// Current bars epoch (bumped on every seed/tick write).
+    pub fn bars_epoch(&self) -> u64 {
+        self.bars_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot the seeded series for disk persistence, capped to the newest
+    /// 600 candles per series so the file stays small. Series with no seed are
+    /// skipped.
+    pub fn snapshot_seeded(&self) -> Vec<PersistedSeries> {
+        let Ok(bars) = self.live_bars.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (key, lb) in bars.iter() {
+            if lb.seeded_at.is_none() || lb.candles.is_empty() {
+                continue;
+            }
+            let mut parts = key.rsplitn(3, ':');
+            let tf = parts.next().unwrap_or("").to_string();
+            let sid = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let exch = parts.next().unwrap_or("").to_string();
+            if sid <= 0 || tf.is_empty() || exch.is_empty() {
+                continue;
+            }
+            let start = lb.candles.len().saturating_sub(600);
+            out.push(PersistedSeries {
+                sec_id: sid,
+                exch,
+                tf,
+                candles: lb.candles[start..].to_vec(),
+            });
+        }
+        out
+    }
+
+    /// Load persisted candle series back into the tick store after a restart,
+    /// so warm series survive a reboot without waiting for a fresh REST seed.
+    /// Existing in-memory series are never overwritten.
+    pub fn load_seeded(&self, rows: &[PersistedSeries]) -> usize {
+        let mut n = 0usize;
+        for r in rows {
+            if r.sec_id <= 0 || r.candles.len() < 3 {
+                continue;
+            }
+            if self.bars_seeded(r.sec_id, &r.exch, &r.tf) {
+                continue;
+            }
+            self.seed_bars(r.sec_id, &r.exch, &r.tf, r.candles.clone());
+            n += 1;
+        }
+        n
     }
 
     /// Seed (or refresh) a live candle series from a one-time REST fetch. After
@@ -549,7 +777,22 @@ impl MarketState {
         let evict: Option<String> = {
             let Ok(bars) = self.live_bars.lock() else { return };
             if bars.len() >= LIVE_BARS_CAP && !bars.contains_key(&key) {
-                bars.iter().min_by_key(|(_, b)| b.updated).map(|(k, _)| k.clone())
+                let pinned = self
+                    .pinned_bars
+                    .lock()
+                    .map(|p| p.clone())
+                    .unwrap_or_default();
+                let owner_of = |k: &String| -> String {
+                    let mut it = k.rsplitn(3, ':');
+                    let _tf = it.next();
+                    let sid = it.next().unwrap_or("");
+                    let ex = it.next().unwrap_or("");
+                    format!("{}:{}", ex, sid)
+                };
+                bars.iter()
+                    .filter(|(k, _)| !pinned.contains(&owner_of(k)))
+                    .min_by_key(|(_, b)| b.updated)
+                    .map(|(k, _)| k.clone())
             } else {
                 None
             }
@@ -570,12 +813,18 @@ impl MarketState {
             }
         }
         if let Ok(mut bars) = self.live_bars.lock() {
+            let keep_live = bars.get(&key).map(|b| b.live).unwrap_or(false);
+            let pinned = self
+                .pinned_bars
+                .lock()
+                .map(|p| p.contains(&owner))
+                .unwrap_or(false);
             bars.insert(
                 key.clone(),
                 LiveBars {
                     candles,
                     updated: Instant::now(),
-                    live: false,
+                    live: keep_live || pinned,
                     seeded_at: Some(Instant::now()),
                 },
             );
@@ -586,19 +835,21 @@ impl MarketState {
                 list.push(key);
             }
         }
+        self.bars_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Live series for `(sec_id, exch, tf)` built from REST seed + websocket
-    /// ticks. Only a series a websocket tick has actually advanced is live:
-    /// a series that merely carries a REST seed is history/bootstrap and is
-    /// not served, so an analysis decision never acts on stored history.
-    /// There is no time-based freshness gate: the first tick that lands makes
-    /// the series live and every later tick advances it.
+    /// ticks. A REST-seeded series (at least 3 candles) is ready to serve: the
+    /// seed is real market history and the ready state must not hard-depend on
+    /// a websocket tick ever arriving (ticks are optional updates after the
+    /// seed). Live-quote safety comes from the fresh-quote gate, not here.
+    /// A series bootstrapped purely from ticks (no REST seed) is served once it
+    /// holds at least 3 bars.
     pub fn live_bars_for(&self, sec_id: i64, exch: &str, tf: &str) -> Option<Vec<Candle>> {
         let key = bar_series_key(sec_id, exch, tf);
         let bars = self.live_bars.lock().ok()?;
         let lb = bars.get(&key)?;
-        if lb.live && lb.candles.len() >= 3 {
+        if lb.candles.len() >= 3 && (lb.seeded_at.is_some() || lb.live) {
             Some(lb.candles.clone())
         } else {
             None
@@ -606,7 +857,7 @@ impl MarketState {
     }
 
     /// Whether this series has been seeded from REST so a background seed does
-    /// not need to be re-queued while its first websocket tick is awaited.
+    /// not need to be re-queued. A tick-bootstrapped series is not "seeded".
     pub fn bars_seeded(&self, sec_id: i64, exch: &str, tf: &str) -> bool {
         let key = bar_series_key(sec_id, exch, tf);
         self.live_bars
@@ -628,6 +879,12 @@ impl MarketState {
 
     /// Advance every live series tracking `sec_id` with a fresh trade price.
     /// `now_ist` is the IST wall-clock second the candle timestamps use.
+    ///
+    /// A seeded series is updated (same bucket = update the bar, newer bucket =
+    /// open a new bar, older bucket e.g. a bar-end/clock-offset tick = still
+    /// update the last bar instead of silently dropping it). When no series
+    /// exists yet for a wanted timeframe the tick bootstraps one from the trade
+    /// price, so a failed/slow REST seed can never deadlock the series.
     pub fn patch_tick(&self, sec_id: i64, exch: &str, price: f64, now_ist: i64) {
         if sec_id <= 0 || price <= 0.0 {
             return;
@@ -639,13 +896,111 @@ impl MarketState {
         let keys = match self.bar_index.lock() {
             Ok(idx) => match idx.get(&owner) {
                 Some(k) if !k.is_empty() => k.clone(),
-                _ => {
-                    self.tick_notify.notify_waiters();
-                    return;
-                }
+                _ => Vec::new(),
             },
             Err(_) => return,
         };
+        let mut created: Vec<String> = Vec::new();
+        if keys.is_empty() {
+            // No series yet: bootstrap from the tick for every wanted tf.
+            let wanted = self
+                .wanted_tfs
+                .lock()
+                .map(|g| g.get(&owner).cloned().unwrap_or_default())
+                .unwrap_or_default();
+            if wanted.is_empty() {
+                self.tick_notify.notify_waiters();
+                return;
+            }
+            if let Ok(mut bars) = self.live_bars.lock() {
+                for tf in wanted {
+                    let step = tf_bucket_secs(&tf);
+                    if step <= 0 {
+                        continue;
+                    }
+                    let key = bar_series_key(sec_id, exch, &tf);
+                    let bucket = now_ist - now_ist.rem_euclid(step);
+                    match bars.get_mut(&key) {
+                        Some(lb) => {
+                            match lb.candles.last_mut() {
+                                Some(last) if last.time == bucket => {
+                                    last.close = price;
+                                    if price > last.high {
+                                        last.high = price;
+                                    }
+                                    if price < last.low {
+                                        last.low = price;
+                                    }
+                                }
+                                Some(last) if bucket > last.time => {
+                                    lb.candles.push(Candle {
+                                        time: bucket,
+                                        open: price,
+                                        high: price,
+                                        low: price,
+                                        close: price,
+                                        volume: 0.0,
+                                    });
+                                }
+                                Some(last) => {
+                                    last.close = price;
+                                    if price > last.high {
+                                        last.high = price;
+                                    }
+                                    if price < last.low {
+                                        last.low = price;
+                                    }
+                                }
+                                None => {
+                                    lb.candles.push(Candle {
+                                        time: bucket,
+                                        open: price,
+                                        high: price,
+                                        low: price,
+                                        close: price,
+                                        volume: 0.0,
+                                    });
+                                }
+                            }
+                            lb.live = true;
+                            lb.updated = Instant::now();
+                        }
+                        None => {
+                            bars.insert(
+                                key.clone(),
+                                LiveBars {
+                                    candles: vec![Candle {
+                                        time: bucket,
+                                        open: price,
+                                        high: price,
+                                        low: price,
+                                        close: price,
+                                        volume: 0.0,
+                                    }],
+                                    updated: Instant::now(),
+                                    live: true,
+                                    seeded_at: None,
+                                },
+                            );
+                            created.push(key);
+                        }
+                    }
+                }
+            }
+            if !created.is_empty() {
+                if let Ok(mut idx) = self.bar_index.lock() {
+                    let list = idx.entry(owner).or_default();
+                    for k in created {
+                        if !list.contains(&k) {
+                            list.push(k);
+                        }
+                    }
+                }
+            }
+            self.bars_epoch.fetch_add(1, Ordering::Relaxed);
+            self.tick_notify.notify_waiters();
+            return;
+        }
         if let Ok(mut bars) = self.live_bars.lock() {
             for key in keys {
                 let tf = key.rsplit(':').next().unwrap_or("");
@@ -681,11 +1036,25 @@ impl MarketState {
                         }
                         lb.live = true;
                     }
-                    _ => {}
+                    Some(last) => {
+                        // Bucket older than the last bar (bar-end / clock skew):
+                        // still update the newest bar instead of dropping the
+                        // tick silently.
+                        last.close = price;
+                        if price > last.high {
+                            last.high = price;
+                        }
+                        if price < last.low {
+                            last.low = price;
+                        }
+                        lb.live = true;
+                    }
+                    None => {}
                 }
                 lb.updated = Instant::now();
             }
         }
+        self.bars_epoch.fetch_add(1, Ordering::Relaxed);
         self.tick_notify.notify_waiters();
     }
 
@@ -1227,14 +1596,6 @@ pub async fn quotes_post(
                     // The 1s index poll is now the primary index source on
                     // accounts whose WS never pushes IDX_I; keep the option
                     // chain's spot in step with it too.
-                    if let Some(sid) = k
-                        .strip_prefix("IDX_I:")
-                        .and_then(|s| s.parse::<i64>().ok())
-                    {
-                        if ltp > 0.0 {
-                            crate::optionchain::set_index_spot(sid, ltp);
-                        }
-                    }
                     accepted.insert(k.clone(), v.clone());
                     // Also rebroadcast the legacy plain-id alias that prebuilt
                     // web clients (WASM chart / option chain / sidebar) read.
@@ -1393,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn live_bars_serve_only_after_a_websocket_tick() {
+    fn seeded_series_is_ready_without_waiting_for_a_tick() {
         let m = MarketState::new();
         let seed = vec![
             Candle { time: 86_400 + ist(9, 15), open: 100.0, high: 101.0, low: 99.0, close: 100.5, volume: 0.0 },
@@ -1403,8 +1764,9 @@ mod tests {
         m.seed_bars(7, "NSE_EQ", "1min", seed.clone());
         assert!(m.bars_seeded(7, "NSE_EQ", "1min"));
         assert!(!m.bars_live(7, "NSE_EQ", "1min"));
-        // A REST-only seed is history/bootstrap: analysis must not read it.
-        assert!(m.live_bars_for(7, "NSE_EQ", "1min").is_none());
+        // A REST-seeded series is real market history: it is served at once.
+        let ready = m.live_bars_for(7, "NSE_EQ", "1min").expect("seeded series ready");
+        assert_eq!(ready.len(), 3);
         m.patch_tick(7, "NSE_EQ", 106.0, 86_400 + ist(9, 18));
         assert!(m.bars_live(7, "NSE_EQ", "1min"));
         let after = m.live_bars_for(7, "NSE_EQ", "1min").unwrap();
@@ -1419,13 +1781,98 @@ mod tests {
             Candle { time: 86_400 + ist(9, 16), open: 101.0, high: 101.5, low: 100.5, close: 101.2, volume: 0.0 },
             Candle { time: 86_400 + ist(9, 17), open: 101.0, high: 101.5, low: 100.5, close: 101.2, volume: 0.0 },
         ];
-        m.seed_bars(7, "NSE_EQ", "1min", seed.clone());
+        m.seed_bars(7, "NSE_EQ", "1min", seed);
         // Pre-market tick must not advance or mark the series live.
         m.patch_tick(7, "NSE_EQ", 555.0, 86_400 + ist(9, 5));
-        assert!(m.live_bars_for(7, "NSE_EQ", "1min").is_none());
+        assert!(!m.bars_live(7, "NSE_EQ", "1min"));
         m.patch_tick(7, "NSE_EQ", 106.0, 86_400 + ist(9, 18));
         let after = m.live_bars_for(7, "NSE_EQ", "1min").unwrap();
         assert_eq!(after.last().unwrap().close, 106.0);
+    }
+
+    #[test]
+    fn patch_tick_bootstraps_a_wanted_series_without_any_seed() {
+        let m = MarketState::new();
+        m.want_bars(77, "NSE_FNO", "1min");
+        // No REST seed: ticks build the series from scratch.
+        m.patch_tick(77, "NSE_FNO", 10.0, 86_400 + ist(9, 18));
+        assert!(m.bars_live(77, "NSE_FNO", "1min"));
+        // Fewer than 3 bars is still too short to serve.
+        assert!(m.live_bars_for(77, "NSE_FNO", "1min").is_none());
+        m.patch_tick(77, "NSE_FNO", 10.5, 86_400 + ist(9, 18) + 30);
+        m.patch_tick(77, "NSE_FNO", 11.0, 86_400 + ist(9, 19));
+        m.patch_tick(77, "NSE_FNO", 12.0, 86_400 + ist(9, 20));
+        let bars = m.live_bars_for(77, "NSE_FNO", "1min").expect("tick-bootstrapped series");
+        assert_eq!(bars.len(), 3);
+        assert_eq!(bars[0].close, 10.5);
+        assert_eq!(bars[1].close, 11.0);
+        assert_eq!(bars[2].close, 12.0);
+    }
+
+    #[test]
+    fn patch_tick_updates_last_bar_when_bucket_is_older() {
+        let m = MarketState::new();
+        let seed = vec![
+            Candle { time: 86_400 + ist(9, 15), open: 100.0, high: 101.0, low: 99.0, close: 100.5, volume: 0.0 },
+            Candle { time: 86_400 + ist(9, 16), open: 100.5, high: 102.0, low: 100.0, close: 101.0, volume: 0.0 },
+            Candle { time: 86_400 + ist(9, 17), open: 101.0, high: 101.5, low: 100.5, close: 101.2, volume: 0.0 },
+        ];
+        m.seed_bars(8, "NSE_EQ", "1min", seed);
+        // Tick bucket is older than the last bar (clock skew / bar-end): the
+        // tick must still update the last bar instead of being dropped.
+        m.patch_tick(8, "NSE_EQ", 108.0, 86_400 + ist(9, 16) + 30);
+        let bars = m.live_bars_for(8, "NSE_EQ", "1min").unwrap();
+        assert_eq!(bars.len(), 3);
+        assert_eq!(bars.last().unwrap().close, 108.0);
+        assert_eq!(bars.last().unwrap().high, 108.0);
+    }
+
+    #[test]
+    fn seed_failure_backoff_and_no_data_state() {
+        let m = MarketState::new();
+        assert!(m.seed_retry_ready(9, "NSE_FNO", "1min"));
+        m.note_seed_failure(9, "NSE_FNO", "1min", false);
+        assert!(!m.seed_retry_ready(9, "NSE_FNO", "1min"));
+        assert!(!m.bars_no_data(9, "NSE_FNO", "1min"));
+        m.clear_seed_failure(9, "NSE_FNO", "1min");
+        assert!(m.seed_retry_ready(9, "NSE_FNO", "1min"));
+        m.note_seed_failure(9, "NSE_FNO", "1min", true);
+        assert!(m.bars_no_data(9, "NSE_FNO", "1min"));
+        assert!(!m.seed_retry_ready(9, "NSE_FNO", "1min"));
+    }
+
+    #[test]
+    fn pinned_series_survives_capacity_eviction() {
+        let m = MarketState::new();
+        let seed = |t: i64| vec![
+            Candle { time: t, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 0.0 },
+            Candle { time: t + 60, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 0.0 },
+            Candle { time: t + 120, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 0.0 },
+        ];
+        m.pin_series(1, "NSE_FNO");
+        m.seed_bars(1, "NSE_FNO", "1min", seed(86_400 + ist(9, 15)));
+        for sid in 1000..1000 + LIVE_BARS_CAP as i64 + 10 {
+            m.seed_bars(sid, "NSE_EQ", "1min", seed(86_400 + ist(9, 15)));
+        }
+        assert!(m.live_bars_for(1, "NSE_FNO", "1min").is_some());
+        m.unpin_series(1, "NSE_FNO");
+    }
+
+    #[test]
+    fn persisted_snapshot_round_trips() {
+        let m = MarketState::new();
+        let seed = vec![
+            Candle { time: 86_400 + ist(9, 15), open: 100.0, high: 101.0, low: 99.0, close: 100.5, volume: 0.0 },
+            Candle { time: 86_400 + ist(9, 16), open: 100.5, high: 102.0, low: 100.0, close: 101.0, volume: 0.0 },
+            Candle { time: 86_400 + ist(9, 17), open: 101.0, high: 101.5, low: 100.5, close: 101.2, volume: 0.0 },
+        ];
+        m.seed_bars(7, "NSE_EQ", "1min", seed);
+        let snap = m.snapshot_seeded();
+        assert_eq!(snap.len(), 1);
+        let m2 = MarketState::new();
+        assert_eq!(m2.load_seeded(&snap), 1);
+        assert!(m2.bars_seeded(7, "NSE_EQ", "1min"));
+        assert_eq!(m2.live_bars_for(7, "NSE_EQ", "1min").unwrap().len(), 3);
     }
 
     #[test]
@@ -1439,8 +1886,10 @@ mod tests {
         m.seed_bars(13, "IDX_I", "1min", nifty.clone());
         // An ABB tick must not mark or advance the NIFTY series.
         m.patch_tick(13, "NSE_EQ", 6854.0, 86_400 + ist(9, 18));
-        assert!(m.live_bars_for(13, "IDX_I", "1min").is_none());
+        assert!(!m.bars_live(13, "IDX_I", "1min"));
+        assert!(m.live_bars_for(13, "NSE_EQ", "1min").is_none());
         m.patch_tick(13, "IDX_I", 22_930.0, 86_400 + ist(9, 18));
+        assert!(m.bars_live(13, "IDX_I", "1min"));
         let n = m.live_bars_for(13, "IDX_I", "1min").unwrap();
         assert_eq!(n.last().unwrap().close, 22_930.0);
         assert!(m.live_bars_for(13, "NSE_EQ", "1min").is_none());

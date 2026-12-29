@@ -1478,6 +1478,18 @@ function shell() {
         <span style="font-size:9px;color:#666">Overall SL / Trail SL "Risk &amp; Quantity" row me hain (upar), AI Stop-Loss / AI TP% "Engine controls" me. Take Profit ya to Risk:Reward ya AI TP% se lagta hai.</span>
       </div>
 
+      <div class="rt-engine-row" id="rtExecFilterRow" style="border-color:#b388ff">
+        <b class="rt-cap" style="color:#b388ff">Execution filters (real-market):</b>
+        <label class="rtom-f" style="color:#b388ff" title="Per-underlying spread filter. Live BID/ASK width must stay within the tighter of the % cap and the tick cap below, else the entry is skipped (fails closed on a stale or one-sided quote). 0 = no limit. Both 0 = filter off.">Max spread <input type="number" data-set="maxSpreadPct" min="0" step="0.05" style="width:62px" placeholder="0"> % / <input type="number" data-set="maxSpreadTicks" min="0" step="1" style="width:56px" placeholder="0"> ticks</label>
+        <label class="rtom-f" style="color:#b388ff" title="Top-of-book depth guard. When ON, an entry's qty may not exceed the live best-touch depth x multiplier (top depth 1 lot x 1.0 = max 1 lot). OFF = no depth cap. Manual orders are always exempt."><input type="checkbox" data-set="depthGuardOn" style="accent-color:#b388ff"> Depth guard</label>
+        <label class="rtom-f" style="color:#b388ff" title="Depth guard multiplier: allowed qty = live best-touch qty x this value (minimum 1.0).">x <input type="number" data-set="depthGuardMult" min="1" step="0.5" style="width:56px" placeholder="1"></label>
+        <span style="flex-basis:100%;height:0"></span>
+        <label class="rtom-f" style="color:#ffb74d" title="Configured re-entry cooldown (seconds) after a full exit, keyed by engine + underlying + strike + side. 0 = off; any positive value is clamped 30-60s. Blocks only NEW entries, never exits.">Re-entry cooldown <input type="number" data-set="reentryCooldownSecs" min="0" max="60" step="5" style="width:62px" placeholder="0"> s</label>
+        <label class="rtom-f" style="color:#ffb74d" title="Per-minute entry rate cap (whole number). Counts entries in the last 60s per engine and per underlying; cap hit blocks new entries. 0 = off.">Max entries / min <input type="number" data-set="maxEntriesPerMin" min="0" step="1" style="width:56px" placeholder="0"></label>
+        <label class="rtom-f" style="color:#ffb74d" title="Opposite-leg guard: block a new CE while the same strike/expiry PE is already running (and vice versa). Existing positions are never closed by this guard. Manual orders exempt."><input type="checkbox" data-set="oppositeLegGuardOn" style="accent-color:#ffb74d"> Opposite-leg guard</label>
+        <span style="font-size:9px;color:#666;flex-basis:100%">Spread/depth filters gate entries only (manual orders exempt). Re-entry cooldown + rate cap pause new entries; exits/SL/trail keep running.</span>
+      </div>
+
       <div class="rt-engine-row" id="rtBrainRiskRow" style="border-color:#26a69a">
         <b class="rt-cap" style="color:#26a69a">Brain Risk &amp; Protection:</b>
         <label class="rtom-f" style="color:#ef5350" title="Daily loss cap (rupees). Din ka NET realised loss is amount tak pahunchte hi brain agle IST din tak koi nayi entry nahi kholta. 0 = off. Ye sirf nayi entries rokte hain - chal rahi trades apne SL / trail / target par protected rehti hain.">Daily loss cap <input type="number" data-set="riskDailyLossCap" step="500" min="0" style="width:80px" placeholder="0"> &#8377;</label>

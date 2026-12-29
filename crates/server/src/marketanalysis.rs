@@ -70,14 +70,6 @@ fn cache_get(key: &str, ttl: Duration) -> Option<Value> {
     }
 }
 
-/// Last cached value for `key` regardless of age. Used as a stale fallback so a
-/// slow/dead upstream (or a Dhan rate-limit hold) never blanks a section that
-/// had rendered before.
-fn cache_get_stale(key: &str) -> Option<Value> {
-    let g = cache().lock().ok()?;
-    g.get(key).map(|e| e.data.clone())
-}
-
 fn cache_put(key: &'static str, data: Value) {
     if let Ok(mut g) = cache().lock() {
         g.insert(key, Entry { at: Instant::now(), data });
@@ -97,17 +89,6 @@ where
         Ok(v) => v,
         Err(_) => json!({ "ok": false, "error": format!("{label} timed out") }),
     }
-}
-
-/// Fall back to the last cached copy of a section when the fresh attempt
-/// failed or timed out, so a rendered tab never blanks out during an upstream
-/// hiccup / Dhan rate-limit hold. Stale data is clearly better than an empty
-/// section, and the section keeps its previous `ok` flag.
-fn or_stale(key: &str, v: Value) -> Value {
-    if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
-        return v;
-    }
-    cache_get_stale(key).unwrap_or(v)
 }
 
 /// Return the cached section when fresh, otherwise run `f` and cache an
@@ -1724,41 +1705,29 @@ pub async fn analysis(State(dhan): State<DhanState>) -> impl IntoResponse {
         if let Some(v) = cache_get("india", Duration::from_secs(60)) {
             return v;
         }
-        // While Dhan's adaptive data gate is holding (a rate-limit penalty that
-        // can last up to two minutes), skip the REST call entirely and serve the
-        // last good copy. Waiting out the hold would make Refresh feel dead.
-        if dhan.rate_limited() {
-            if let Some(v) = cache_get_stale("india") {
-                return v;
-            }
-        }
         // Short deadline for the same reason: the India block rides on Dhan's
         // shared data gate, which a busy engine can keep shut for a long time.
         // 15s covers the a warm session's 6 index quote + backfill calls at
         // Dhan's ~1-2/s data budget without letting a dead gate hang the tab.
         let v = bounded("India indices", 15, fetch_india(&dhan)).await;
-        let v = or_stale("india", v);
         if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
             cache_put("india", v.clone());
         }
         v
     };
     let (fiidii, participant, global, india, news) = tokio::join!(
-        async { or_stale("fiidii", bounded("FII/DII", 12, cached_or("fiidii", Duration::from_secs(300), &cl, fetch_fiidii)).await) },
+        async { bounded("FII/DII", 12, cached_or("fiidii", Duration::from_secs(300), &cl, fetch_fiidii)).await },
         async {
-            or_stale(
-                "participant",
-                bounded(
-                    "Participant OI",
-                    12,
-                    cached_or("participant", Duration::from_secs(3600), &cl, fetch_participant),
-                )
-                .await,
+            bounded(
+                "Participant OI",
+                12,
+                cached_or("participant", Duration::from_secs(3600), &cl, fetch_participant),
             )
+            .await
         },
-        async { or_stale("global", bounded("Global indices", 12, cached_or("global", Duration::from_secs(60), &cl, fetch_global)).await) },
+        async { bounded("Global indices", 12, cached_or("global", Duration::from_secs(60), &cl, fetch_global)).await },
         india_fut,
-        async { or_stale("news", bounded("News", 12, cached_or("news", Duration::from_secs(600), &cl, fetch_news)).await) },
+        async { bounded("News", 12, cached_or("news", Duration::from_secs(600), &cl, fetch_news)).await },
     );
     let prediction = predict(&fiidii, &participant, &global, &india);
     if prediction.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
